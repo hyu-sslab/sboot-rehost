@@ -2,7 +2,10 @@
 # tests/parts/pipeline_family.sh - workflows/pipeline.js: 계열 자료, BLOCKED_ARCH 의미, 목표 사다리,
 # 관측 채널, 검증 호출과 음성 시험, Build 준비(트리 복원·코어 패치·매체 판정), 회차 번호,
 # kernel_alive 의 배너 근거(UART 는 "미검증"), 정지 시 검증 우회 건수, 커널 로그 경로, 콘솔 필터(NUL·비 UTF-8),
-# 음성 콘솔과 실제 verify.py 의 접합, 토큰 파일의 칸 이름 대조.
+# 음성 콘솔과 실제 verify.py 의 접합, 토큰 파일의 칸 이름 대조, 계열 자료·템플릿 경로가 절대 경로이고
+# 실제로 열리는가(P1), 아키텍처 도출과 BLOCKED_ARCH(P2), 커널 자산 적재(P3), 재개 시 회차 번호(P4),
+# 관측 문서의 kernel_log·host_log(P5), 커널 태스크 정규식 파일(P6), 담당 열의 build(P7),
+# BLOCKED_KO(P8), 머신 빌드 프롬프트의 선독(P9).
 #
 # pipeline.js 는 에이전트를 부르는 스크립트라 실제로는 돌릴 수 없다. 여기서는 node 로 같은 소스를
 # 그대로 컴파일하고 `agent` 만 대본으로 바꿔 끝까지 돌린다 (플러그인 저장소에 이런 하니스가 없어
@@ -48,7 +51,9 @@ function load(pipelinePath, mutations) {
     src = next
   }
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
-  return new AsyncFunction('args', 'log', 'agent', 'phase', 'budget', src)
+  const f = new AsyncFunction('args', 'log', 'agent', 'phase', 'budget', src)
+  f.source = src                      // what was actually compiled (mutations included): static checks read this
+  return f
 }
 
 /* run(pipeline, args, respond) -> { result, calls, logs } ; respond(call) returns the
@@ -105,10 +110,31 @@ const MUTATIONS = {
   'stop-reports-no-verification-bypass': [['rung_states: rungStates(goals, observedRungs, stopBypass.count ?? 0)', 'rung_states: rungStates(goals, observedRungs, 0)']],
   'round-cap-reports-no-verification-bypass': [['rung_states: rungStates(goals, observedRungs, capBypass.count ?? 0)', 'rung_states: rungStates(goals, observedRungs, 0)']],
   'stop-journal-counts-the-advanced-index': [['도달 ${observedCount()}/${goals.length} · 회차 ${round}', '도달 ${goalIndex}/${goals.length} · 회차 ${round}']],
-  'kernel-log-path-not-given': [["if (kernelLog && (memdumpPlanKnown || ch?.kernel_lines > 0)) {", "if (false) {"]],
+  'kernel-log-path-not-given': [["if (kernelLog && (named('kernel_log') || memdumpPlanKnown || ch?.kernel_lines > 0)) {", "if (false) {"]],
   'guest-filter-reads-console-as-text': [['LC_ALL=C grep -a -v -E', 'grep -v -E']],
   'negative-console-keeps-kernel-timestamps': [src => src.replace(/LC_ALL=C sed -E '[^']*' "\$WD\/07_logs\/kernel_\$N\.log"/, 'cat "$WD/07_logs/kernel_$N.log"')],
   'token-names-never-checked': [["if (stageRungEntries.length) {\n  let tokenAnswer", "if (false) {\n  let tokenAnswer"]],
+  // the guide pass: one promise each of P1-P9
+  'family-lines-relative': [["familyKnowledge.map(abs).join(', ')", "familyKnowledge.join(', ')"]],
+  'detected-arch-ignored': [["if (exitOk && ARCHES.includes(found)) {", "if (false) {"]],
+  'unknown-arch-never-blocks': [["if (why) blockers.push(archBlocker(why))", "if (false) blockers.push(archBlocker(why))"]],
+  'explicit-arch-derived-anyway': [["const archGiven = ARCHES.includes(archInput)", "const archGiven = false"]],
+  'kernel-assets-never-staged': [["if (target !== 'F1') {\n  assetStaging = await shell(", "if (false) {\n  assetStaging = await shell("]],
+  'staging-exit-4-reads-as-failure': [['4) STATE="partial";;', '4) STATE="failed";;']],
+  'provisional-arch-kept-silently': [["if (archUnresolved) {\n  log(`[분석] 아키텍처는 도출되지 않았고", "if (false) {\n  log(`[분석] 아키텍처는 도출되지 않았고"]],
+  'round-restarts-at-one': [["let round = roundBase ", "let round = 0 "]],
+  'round-cap-counts-the-absolute-number': [["round - roundBase < ROUND_CAP) {", "round < ROUND_CAP) {"]],
+  'round-base-ignores-the-logs': [['if [ -d "$WD/07_logs" ]; then', 'if false; then']],
+  'round-base-counts-the-negative-range': [['LIM=${NEGATIVE_RUN_BASE}', 'LIM=99999']],
+  'null-kernel-log-becomes-a-path': [["const kernelLog = reported('kernel_log') ?", "const kernelLog = false ?"]],
+  'kernel-task-regex-by-environment': [["write ${workdir}/kernel_task_regex.txt: its first", "set the KERNEL_TASK_REGEX environment variable: its first"]],
+  'owner-column-excludes-build': [["literal word build. build is", "literal word none. none is"]],
+  'ko-without-an-emitter': [["if (target !== 'F1' && String(prior?.storage_driver?.form ?? '').toLowerCase() === 'absent') {", "if (false) {"]],
+  'build-prompt-not-told-to-read': [["READ FIRST. Before you write", "NOTE. Before you write"]],
+  'run-schema-lacks-the-log-fields': [["    kernel_log: { type: ['string', 'null'] },\n", ""]],
+  'plugin-root-trailing-slash-kept': [["String(PLUGIN).replace(/\\/+$/, '')", "String(PLUGIN)"]],
+  'registry-and-templates-relative': [src => src.split("abs('fixers/registry.yaml')").join("'fixers/registry.yaml'").split("abs('templates/machine_mixed_arch.c.tmpl')").join("'templates/machine_mixed_arch.c.tmpl'")],
+  'blocked-asset-hides-the-staging': [["`적재 결과: ${assetStagingText(assetStaging)}. ` +\n", ""]],
 }
 const fn = load(PJ, MUTATIONS[MUT] || null)
 if (MUT && !MUTATIONS[MUT]) { console.log('FAIL unknown mutation ' + MUT); process.exit(0) }
@@ -151,8 +177,11 @@ function fakePlugin(extra) {
 }
 
 const KIT = realKit(repo, 'mediatek')
-const FAM_LINE = 'Family knowledge: ' + (KIT.knowledge || []).join(', ')
-const RB_LINE = 'Runbook: ' + (KIT.runbook || '(none)')
+// the pipeline hands agents ABSOLUTE paths (the plugin root joined with family_kit.py's relative ones);
+// BASE_ARGS names '/plug' as the plugin root
+const plugAbs = p => '/plug/' + p
+const FAM_LINE = 'Family knowledge: ' + (KIT.knowledge || []).map(plugAbs).join(', ')
+const RB_LINE = 'Runbook: ' + (KIT.runbook ? plugAbs(KIT.runbook) : '(none)')
 const COMMON = ['knowledge/faults_unified.md', 'knowledge/faults_storage.md', 'knowledge/kernel_gates.md']
 const OK = { ok: true }
 function mkObs(o = {}) {
@@ -186,6 +215,10 @@ function responder(cfg) {
     if (L === 'check-version') return { ok: true, state: 'ok' }
     if (L === 'check-env') return { ok: true, os: 'darwin' }
     if (L === 'family-kit') return ('kit' in cfg) ? cfg.kit : realKit(repo, family)
+    // P2: stage_map.py --detect-arch; P3: extract_boot_assets.sh staging; P4: where a resumed workspace left off
+    if (L === 'detect-arch') return ('detect' in cfg) ? cfg.detect : { arch: 'arm32', entry_signature: 'gfh', basis: ['synthetic basis line'], confidence: 'derived', exit_code: 0 }
+    if (L === 'stage-assets') return ('assets' in cfg) ? cfg.assets : { staging: 'staged', exit_code: 0, image: true, dtb: true, initrd: true, super: false, super_source: 'none' }
+    if (L === 'round-base') return ('roundBase' in cfg) ? (typeof cfg.roundBase === 'function' ? cfg.roundBase() : cfg.roundBase) : { last_round: 0, rounds_jsonl: 0, logs: 0 }
     if (L === 'analyze') return cfg.prior ?? MT_PRIOR
     if (L === 'milestone-token-check' || L === 'milestone-token-recheck') return (typeof cfg.tokens === 'function' ? cfg.tokens(L) : cfg.tokens) ?? { tokens_file: 'present', unknown_rungs: [], first_rung_token: true }
     if (L === 'stop-bypass-count') return cfg.stopBypass ?? { f_rows: 0, ledger: 'present' }
@@ -362,7 +395,7 @@ async function main() {
     const cls = r.calls.filter(c => c.agentType === 'static-analyzer')[0]
     check('C: family with no profile lists reads (none)', has(cls.prompt, 'Family knowledge: (none)') && has(cls.prompt, 'Runbook: (none)'), cls.prompt.slice(0, 500))
     const build = byLabel(r, /^build$/)[0]
-    check('C: aarch64 chain builds from machine_full + storage_hci (medium unknown)', has(build.prompt, 'templates/machine_full.c.tmpl plus templates/storage_hci.c.tmpl') && !has(build.prompt, 'machine_mixed_arch.c.tmpl" ') , '')
+    check('C: aarch64 chain builds from machine_full + storage_hci (medium unknown)', has(build.prompt, '/plug/templates/machine_full.c.tmpl plus /plug/templates/storage_hci.c.tmpl') && !has(build.prompt, 'machine_mixed_arch.c.tmpl" ') , '')
     check('C: F1 build does not call patch_kernel', !has(build.prompt, 'patch_kernel.py'), '')
     check('C: F1 never runs a negative test or a memdump derive', !r.calls.some(c => /^verify-negative-round|^memdump-plan-/.test(c.label)), '')
     check('C: F1 result carries no verify_ok state', r.result && r.result.grade === 'F1', r.result && r.result.grade)
@@ -388,7 +421,7 @@ async function main() {
     const r3 = await run(fn, BASE_ARGS, responder({ kit: { family: 'mediatek', knowledge: ['knowledge/family_a.md', 'knowledge/nope.md'], runbook: 'knowledge/gone.md', missing: ['knowledge/nope.md', 'knowledge/gone.md'], note: 'n' },
       obs: () => mkObs(), prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] } }))
     const p3 = byLabel(r3, /^analyze$/)[0]
-    check('D: files the plugin does not have are dropped from the lists', has(p3.prompt, 'Family knowledge: knowledge/family_a.md\n') && has(p3.prompt, 'Runbook: (none)'), p3.prompt.slice(p3.prompt.indexOf('Family knowledge'), p3.prompt.indexOf('Family knowledge') + 200))
+    check('D: files the plugin does not have are dropped from the lists', has(p3.prompt, 'Family knowledge: /plug/knowledge/family_a.md\n') && has(p3.prompt, 'Runbook: (none)'), p3.prompt.slice(p3.prompt.indexOf('Family knowledge'), p3.prompt.indexOf('Family knowledge') + 200))
     check('D: a decision is journaled for the family kit', byLabel(r3, /^family-decision$/).length === 1 && has(byLabel(r3, /^family-decision$/)[0].prompt, 'decision'), '')
   })
 
@@ -558,7 +591,7 @@ async function main() {
     }
     for (const [k, c] of Object.entries(kinds)) check('M: ' + k + ' prompt exists and carries the family kit', !!c && need(c), c ? c.prompt.slice(0, 200) : 'no such call')
     const cls = kinds['fault-classifier']
-    check('M: classifier Knowledge tables = common three + the family table', cls && has(cls.prompt, 'Knowledge tables: ' + COMMON.concat(KIT.knowledge).join(', ') + '.'), cls && cls.prompt.slice(cls.prompt.indexOf('Knowledge tables'), cls.prompt.indexOf('Knowledge tables') + 220))
+    check('M: classifier Knowledge tables = common three + the family table', cls && has(cls.prompt, 'Knowledge tables: ' + COMMON.concat(KIT.knowledge).map(plugAbs).join(', ') + '.'), cls && cls.prompt.slice(cls.prompt.indexOf('Knowledge tables'), cls.prompt.indexOf('Knowledge tables') + 220))
     check('M: classifier prompt is no longer the broken "Do not match against the a class" sentence', cls && !has(cls.prompt, 'against the\na class') && !has(cls.prompt, 'against the a class'), '')
     const allDelegated = delegated(r).filter(c => c.agentType !== 'verifier' && c.label !== 'package')
     const lacking = allDelegated.filter(c => !need(c))
@@ -1065,6 +1098,331 @@ async function main() {
     check('T: an unknown name is reported once however often it appears', lines(o4).filter(x => x === 'unknown_rung=lk').length === 1 && has(o4.stdout, 'unknown_rung=BL_2'), o4.stdout)
   })
 
+  // ---------------------------------------------------------------- P1: family files are handed over as absolute paths that open
+  await block('P1', async () => {
+    const cfg = { prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] },
+      obs: () => mkObs({ milestone: 'none', escalate_to_analyst: true }),
+      supervisor: n => ({ route: n === 1 ? 'static-analyzer' : 'fault-classifier', prescribed_fixer: 'fixer-memory' }),
+      classify: () => ({ category: 'mmc_partition_scan_failed', fixer_ranking: [{ fixer: 'fixer-storage', rank: 1 }, { fixer: 'fixer-kernel', rank: 2 }] }),
+      fixer: { fixer: 'x', not_mine: true, no_new_change: false },
+      plan: { present: true, derived: true, plan: { region_base: '0x2', region_size: 8192, console_size: 2048 } } }
+    const r = await run(fn, { ...BASE_ARGS, plugin_dir: repo, runtime_round_cap: 2 }, responder(cfg))
+    const pathsOf = (prompt, key) => { const m = new RegExp('^' + key + ': (.*)$', 'm').exec(prompt); return m ? m[1].split(', ') : [] }
+    const sites = delegated(r).filter(c => c.agentType !== 'verifier' && c.label !== 'package')
+    const bad = []
+    for (const c of sites) for (const p of pathsOf(c.prompt, 'Family knowledge').concat(pathsOf(c.prompt, 'Runbook'))) {
+      if (p !== '(none)' && !(path.isAbsolute(p) && fs.existsSync(p))) bad.push(c.label + ' -> ' + p)
+    }
+    check('P1: every path on the Family knowledge / Runbook lines of every delegated prompt (' + sites.length + ') is absolute and opens', sites.length >= 8 && bad.length === 0, bad.join(' | '))
+    check('P1: the lines are not vacuous (the real mediatek profile names a table and a runbook)', pathsOf(sites[0].prompt, 'Family knowledge').some(p => p.startsWith(repo + '/knowledge/')) && pathsOf(sites[0].prompt, 'Runbook')[0].startsWith(repo + '/knowledge/'), sites[0].prompt.slice(0, 200))
+    check('P1: family_kit.py itself still answers plugin-relative paths (the join is the pipeline\'s)', (KIT.knowledge || []).concat([KIT.runbook]).every(p => !path.isAbsolute(p)), JSON.stringify(KIT))
+    const cls = byLabel(r, /^classify-1$/)[0], sup = byLabel(r, /^supervisor-1$/)[0], an = byLabel(r, /^analyze$/)[0], bd = byLabel(r, /^build$/)[0]
+    const tables = ((/Knowledge tables: (.*?)\. Do not match/.exec(cls.prompt) || [])[1] || '').split(', ').filter(Boolean)
+    check('P1: the classifier\'s knowledge tables are absolute and open (' + tables.length + ')', tables.length >= 4 && tables.every(p => path.isAbsolute(p) && fs.existsSync(p)), tables.join(' | '))
+    const reg = (/Registry: (\S+) - only these/.exec(cls.prompt) || [])[1], reg2 = (/domains in (\S+) - read it/.exec(sup.prompt) || [])[1], prof = (/Profile hints: (\S+) /.exec(an.prompt) || [])[1]
+    check('P1: the registry (classifier, supervisor) and the profile hints (analyst) are absolute and open', [reg, reg2, prof].every(p => p && path.isAbsolute(p) && fs.existsSync(p)), JSON.stringify([reg, reg2, prof]))
+    const tpl = bd.prompt.match(/\/[^\s:]*\/(?:templates|examples)\/[A-Za-z0-9_.-]+\/?/g) || []
+    check('P1: the machine-build prompt names its templates and the example as absolute, existing paths (' + tpl.length + ')', tpl.length >= 3 && tpl.every(p => p.startsWith(repo + '/') && fs.existsSync(p)), tpl.join(' | '))
+    const rs = await run(fn, { ...BASE_ARGS, plugin_dir: repo + '/', runtime_round_cap: 1 }, responder({ ...cfg, obs: () => mkObs() }))
+    check('P1: a plugin root given with a trailing slash does not double it', !/\/\//.test(pathsOf(byLabel(rs, /^analyze$/)[0].prompt, 'Runbook')[0]), pathsOf(byLabel(rs, /^analyze$/)[0].prompt, 'Runbook')[0])
+  })
+
+  // ---------------------------------------------------------------- P2: the architecture is derived, never defaulted
+  await block('P2', async () => {
+    const NOARCH = { ...BASE_ARGS, runtime_round_cap: 1 }; delete NOARCH.arch
+    const DET = (arch, o = {}) => ({ arch, entry_signature: arch === 'arm32' ? 'gfh' : 'vector_table', basis: ['synthetic: header declares the entry', 'synthetic: second basis line'], confidence: 'cross_checked', exit_code: 0, ...o })
+    const UNK = { arch: 'unknown', entry_signature: 'none', basis: ['synthetic: no header and no vector table'], confidence: 'unconfirmed', exit_code: 0 }
+    const go = (args, cfg) => run(fn, args, responder({ obs: () => mkObs(), prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, ...cfg }))
+    const labels = r => r.calls.map(c => c.label)
+    const detCalls = r => byLabel(r, /^detect-arch$/)
+    // (1) derived arm32: used (the stage looks AArch64, so only the derived arch can pick the mixed template), journaled with its basis
+    const r1 = await go(NOARCH, { detect: DET('arm32'), prior: { ...MT_PRIOR, stages: [A64_STAGE] } })
+    const an1 = byLabel(r1, /^analyze$/)[0], bd1 = byLabel(r1, /^build$/)[0], dec1 = byLabel(r1, /^arch-decision$/)[0]
+    check('P2: an absent arch runs stage_map.py --detect-arch on the container, once, with the path as ONE argument', detCalls(r1).length === 1 && has(detCalls(r1)[0].prompt, "stage_map.py --detect-arch '/fw/pre.img'") && has(detCalls(r1)[0].prompt, 'detect_arch_exit='), detCalls(r1)[0] && detCalls(r1)[0].prompt)
+    check('P2: ... before the analyst, and the analyst is handed the derived arch with its basis', labels(r1).indexOf('detect-arch') >= 0 && labels(r1).indexOf('detect-arch') < labels(r1).indexOf('analyze') && has(an1.prompt, 'arch=arm32') && has(an1.prompt, '--arch arm32 --profile mediatek') && has(an1.prompt, 'derived by stage_map.py --detect-arch') && has(an1.prompt, 'synthetic: header declares the entry'), an1.prompt.slice(0, 400))
+    check('P2: the derived arm32 builds the mixed-arch machine (not the AArch64 template) and no BLOCKED_ARCH', has(bd1.prompt, 'STRUCTURE ONLY') && r1.result?.stop_reason !== 'BLOCKED_ARCH', bd1.prompt.slice(0, 300))
+    check('P2: the decision is journaled with the signature and the basis lines', dec1 && has(dec1.prompt, 'journal.sh') && has(dec1.prompt, 'decision') && has(dec1.prompt, 'gfh') && has(dec1.prompt, 'synthetic: header declares the entry'), dec1 && dec1.prompt)
+    // (2) derived arm64
+    const r2 = await go(NOARCH, { detect: DET('arm64'), prior: { ...MT_PRIOR, stages: [A64_STAGE] } })
+    check('P2: a derived arm64 passes --arch arm64 and builds the single-architecture machine', has(byLabel(r2, /^analyze$/)[0].prompt, '--arch arm64 --profile mediatek') && !has(byLabel(r2, /^build$/)[0].prompt, 'STRUCTURE ONLY'), '')
+    // (3) unknown, and the stage map then succeeds: arm64 is kept, said to be provisional, never silent
+    const r3 = await go(NOARCH, { detect: UNK, prior: { ...MT_PRIOR, stages: [A64_STAGE] } })
+    const an3 = byLabel(r3, /^analyze$/)[0], dec3 = byLabel(r3, /^arch-decision$/)[0]
+    check('P2: unknown + a successful stage map continues with arm64 - as PROVISIONAL, with the basis and the instruction not to switch', r3.result?.stop_reason !== 'BLOCKED_ARCH' && r3.calls.some(c => c.label === 'build') && has(an3.prompt, 'arm64 is PROVISIONAL') && has(an3.prompt, 'synthetic: no header and no vector table') && has(an3.prompt, 'do not switch to another'), an3.prompt.slice(an3.prompt.indexOf('Architecture:'), an3.prompt.indexOf('Architecture:') + 700))
+    check('P2: ... and the journal says unknown, not "arm64"', dec3 && has(dec3.prompt, 'unknown') && has(dec3.prompt, 'synthetic: no header and no vector table') && !has(dec3.prompt, "'arm64 (도출"), dec3 && dec3.prompt)
+    const kept3 = byLabel(r3, /^arch-provisional-kept$/)[0]
+    check('P2: ... and once the stage map succeeded the journal says arm64 stayed provisional (a working guess is not read as a derivation)', kept3 && has(kept3.prompt, 'decision') && has(kept3.prompt, 'arm64 임시 유지') && byLabel(r1, /^arch-provisional-kept$/).length === 0, kept3 && kept3.prompt)
+    check('P2: ... and the log says out loud that the architecture was not derived', r3.logs.some(l => has(l, '아키텍처를 도출하지 못했습니다') && has(l, 'synthetic: no header and no vector table')), r3.logs.join('\n'))
+    // (4)(5)(6) unknown, and the guess did not carry the derivation: BLOCKED_ARCH naming the basis, before any build
+    const checkStop = (name, r, wantWhy) => {
+      const d = r.result?.detail
+      check('P2: unknown + ' + name + ' -> BLOCKED_ARCH that names the detect-arch basis (never BLOCKED_CARVE), nothing is built', r.result?.stop_reason === 'BLOCKED_ARCH' && has(d, 'synthetic: no header and no vector table') && has(d, 'arm64 로 임시') && has(d, wantWhy) && !r.calls.some(c => c.label === 'build' || c.label === 'qemu-tree-reset'), JSON.stringify(r.result))
+      check('P2: ... recorded as a blocker row, and the note says an explicit arch resumes it', r.calls.some(c => c.label === 'record-blocker' && has(c.prompt, 'code=BLOCKED_ARCH') && has(c.prompt, 'synthetic: no header')) && has(d, 'arch 입력으로'), '')
+    }
+    checkStop('no entry signature (arch_supported=false)', await go(NOARCH, { detect: UNK, prior: { ...MT_PRIOR, arch_supported: false, stages: [] } }), '진입 시그니처')
+    checkStop('a carve verdict', await go(NOARCH, { detect: UNK, prior: { ...MT_PRIOR, carve_is_full: false, stages: [A64_STAGE] } }), 'carve 판정')
+    checkStop('an empty stage map', await go(NOARCH, { detect: UNK, prior: { ...MT_PRIOR, stages: [] } }), '스테이지 지도가 비어')
+    checkStop('no analyst answer at all (nothing shows the stage map succeeded)', await go(NOARCH, { detect: UNK, override: async c => (c.label === 'analyze' ? null : undefined) }), '확인할 수 없습니다')
+    // (7) a resolved arch keeps the old verdicts: a carve is a carve
+    const r7 = await go(NOARCH, { detect: DET('arm64'), prior: { ...MT_PRIOR, carve_is_full: false, stages: [A64_STAGE] } })
+    check('P2: with a derived arch a carve verdict stays BLOCKED_CARVE', r7.result?.stop_reason === 'BLOCKED_CARVE', JSON.stringify(r7.result))
+    // (8) an explicit arch wins, is journaled as given, and nothing is derived
+    const r8 = await go({ ...BASE_ARGS, runtime_round_cap: 1 }, { detect: DET('arm64') })
+    check('P2: an explicit arch is used as given: no detect-arch call, journaled as an input', detCalls(r8).length === 0 && has(byLabel(r8, /^analyze$/)[0].prompt, '--arch arm32') && has(byLabel(r8, /^analyze$/)[0].prompt, 'was given as an input') && has((byLabel(r8, /^arch-decision$/)[0] || {}).prompt, '입력으로 지정') && byLabel(r8, /^arch-provisional-kept$/).length === 0, labels(r8).slice(0, 12).join(' '))
+    // (9) auto / unknown / an unrecognised value all mean "derive"
+    for (const v of ['auto', 'unknown', 'AUTO', 'x86']) {
+      const r = await go({ ...NOARCH, arch: v }, { detect: DET('arm32') })
+      check('P2: arch input "' + v + '" is derived, not taken', detCalls(r).length === 1 && has(byLabel(r, /^analyze$/)[0].prompt, '--arch arm32') && (v !== 'x86' || r.logs.some(l => has(l, '"x86"') && has(l, '쓰지 않고 도출'))), labels(r).slice(0, 10).join(' '))
+    }
+    // (10) a failed or senseless detection is "unknown", with its own reason in the basis
+    const rx = await go(NOARCH, { detect: { exit_code: 2 } })
+    check('P2: detect-arch exit 2 (unreadable image) is unknown with that reason, never a default', has(byLabel(rx, /^analyze$/)[0].prompt, 'arm64 is PROVISIONAL') && has(byLabel(rx, /^analyze$/)[0].prompt, '종료코드 2'), byLabel(rx, /^analyze$/)[0].prompt.slice(0, 300))
+    const rn = await go(NOARCH, { detect: null })
+    check('P2: no detect-arch answer at all is unknown with that reason', has(byLabel(rn, /^analyze$/)[0].prompt, 'arm64 is PROVISIONAL') && has(byLabel(rn, /^analyze$/)[0].prompt, '결과를 얻지 못했습니다'), '')
+    const rw = await go(NOARCH, { detect: DET('riscv') })
+    check('P2: an answer that is not arm32 / arm64 / unknown is unknown', has(byLabel(rw, /^analyze$/)[0].prompt, 'arm64 is PROVISIONAL') && has(byLabel(rw, /^analyze$/)[0].prompt, 'riscv'), '')
+    check('P2: session-open does not claim an architecture it has not derived', has(byLabel(r1, /^session-open$/)[0].prompt, 'arch=auto') && !has(byLabel(r1, /^session-open$/)[0].prompt, 'arch=arm64'), byLabel(r1, /^session-open$/)[0].prompt.slice(0, 200))
+  })
+
+  // ---------------------------------------------------------------- P3: the kernel assets are staged by the pipeline, before the analyst
+  await block('P3', async () => {
+    const go = (args, cfg) => run(fn, args, responder({ obs: () => mkObs(), prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, ...cfg }))
+    const labels = r => r.calls.map(c => c.label)
+    const A2 = { ...BASE_ARGS, runtime_round_cap: 1 }
+    const r1 = await go(A2, {})
+    const st = byLabel(r1, /^stage-assets$/), an = byLabel(r1, /^analyze$/)[0]
+    check('P3: a default (F2) run stages the kernel assets with extract_boot_assets.sh, once, before the analyst', st.length === 1 && labels(r1).indexOf('stage-assets') < labels(r1).indexOf('analyze') && has(st[0].prompt, 'scripts/extract_boot_assets.sh') && has(st[0].prompt, '02_unpacked'), st[0] && st[0].prompt.slice(0, 300))
+    check('P3: the analyst is told what was staged and that nobody has to extract anything', has(an.prompt, 'staged from 02_unpacked/boot.img by scripts/extract_boot_assets.sh (Image yes, dtb yes, initrd yes, super no)') && has(an.prompt, 'The PIPELINE staged them') && has(an.prompt, 'never tell the user to run that script') && !has(an.prompt, 'if already staged'), an.prompt.slice(an.prompt.indexOf('Boot assets'), an.prompt.indexOf('Boot assets') + 500))
+    const dec = byLabel(r1, /^assets-decision$/)[0]
+    check('P3: the staging result is journaled', dec && has(dec.prompt, 'journal.sh') && has(dec.prompt, '커널 자산 적재') && has(dec.prompt, 'staged from 02_unpacked/boot.img'), dec && dec.prompt)
+    check('P3: staged assets are not a blocker (assets_ok true / null)', r1.result?.stop_reason !== 'BLOCKED_ASSET', JSON.stringify(r1.result?.stop_reason))
+    // F1: nothing to stage
+    const rf = await go({ ...A2, target: 'F1' }, {})
+    check('P3: F1 stages nothing and says why', byLabel(rf, /^stage-assets$/).length === 0 && has(byLabel(rf, /^analyze$/)[0].prompt, 'not staged: the target is F1'), '')
+    // the package truly lacks them after staging -> BLOCKED_ASSET, with what staging did
+    const rb = await go(A2, { assets: { staging: 'no_boot_img', exit_code: null, image: false, dtb: false, initrd: false, super: false }, prior: { ...MT_PRIOR, assets_ok: false, stages: [MT_STAGES[0]] } })
+    check('P3: assets absent AFTER staging -> BLOCKED_ASSET that reports the staging result, before any build', rb.result?.stop_reason === 'BLOCKED_ASSET' && has(rb.result?.detail, '적재한 뒤에도') && has(rb.result?.detail, 'NOT staged: the package has no 02_unpacked/boot.img') && !rb.calls.some(c => c.label === 'build'), JSON.stringify(rb.result))
+    check('P3: ... and its note no longer asks a person to extract anything', has(rb.result?.note, '파이프라인이 02_unpacked 에서 적재') && !has(rb.result?.note, '자산을 확보한 뒤'), rb.result?.note)
+    const rfail = await go(A2, { assets: { staging: 'failed', exit_code: 7, image: false, dtb: false, initrd: false, super: false, log: '/wd/08_docs/assets_staging.txt' }, prior: { ...MT_PRIOR, assets_ok: false, stages: [MT_STAGES[0]] } })
+    check('P3: a failed staging is reported with its exit code and log', rfail.result?.stop_reason === 'BLOCKED_ASSET' && has(rfail.result?.detail, 'staging FAILED (exit 7; log /wd/08_docs/assets_staging.txt)'), JSON.stringify(rfail.result))
+    const rnone = await go(A2, { assets: null })
+    check('P3: no staging answer is warned about and the analyst still judges the assets itself', rnone.logs.some(l => has(l, '적재 결과를 얻지 못했습니다')) && has(byLabel(rnone, /^analyze$/)[0].prompt, 'could not report the staging result'), '')
+    const rpar = await go(A2, { assets: { staging: 'partial', exit_code: 4, image: true, dtb: true, initrd: true, super: false, log: '/wd/08_docs/assets_staging.txt' } })
+    check('P3: a super that could not be unpacked is a PARTIAL staging (the kernel side is there) - told to the analyst, not a blocker by itself', has(byLabel(rpar, /^analyze$/)[0].prompt, 'staged PARTIALLY') && has(byLabel(rpar, /^analyze$/)[0].prompt, 'Image yes') && rpar.result?.stop_reason !== 'BLOCKED_ASSET', byLabel(rpar, /^analyze$/)[0].prompt.slice(byLabel(rpar, /^analyze$/)[0].prompt.indexOf('Boot assets'), byLabel(rpar, /^analyze$/)[0].prompt.indexOf('Boot assets') + 300))
+    const rsum = await go(A2, { assets: { staging: 'staged', exit_code: 0, image: true, dtb: false, initrd: true, super: true, summary: 'assets: image=1 dtb=0 initrd=1 super=sparse' } })
+    check('P3: the script\'s own summary line reaches the analyst (a sparse super that was not converted is visible)', has(byLabel(rsum, /^analyze$/)[0].prompt, 'script: assets: image=1 dtb=0 initrd=1 super=sparse'), '')
+  })
+
+  // ---------------------------------------------------------------- X8: the staging command, executed (stand-in script, then the real one)
+  await block('X8', async () => {
+    const STAND = '#!/usr/bin/env bash\necho "$# $1|$2|$3|$4" >> "$1/calls.txt"\nif [ -n "$FAKE_FAIL" ]; then echo boom; exit 7; fi\nmkdir -p "$1/fw"; printf K > "$1/fw/Image"; printf D > "$1/fw/board.dtb"\nif [ -n "$3" ]; then printf S > "$1/fw/super.img"; fi\necho "assets: image=1 dtb=1 initrd=0 super=raw"\nexit ${FAKE_EXIT:-0}\n'
+    const plug = fakePlugin({ 'extract_boot_assets.sh': STAND })
+    const wd = mktmp('ws')
+    const r = await run(fn, { ...BASE_ARGS, workdir: wd, plugin_dir: plug, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs() }))
+    const call = r.calls.find(c => c.label === 'stage-assets')
+    check('P3: the staging command parses as bash', !!call && bashSyntax(call) === '', call && bashSyntax(call))
+    const kv = o => Object.fromEntries(o.stdout.split('\n').filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+    const calls = () => (fs.existsSync(path.join(wd, 'calls.txt')) ? fs.readFileSync(path.join(wd, 'calls.txt'), 'utf8').split('\n').filter(Boolean) : [])
+    const boot = path.join(wd, '02_unpacked', 'boot.img')
+    const o0 = sh(cmdOf(call), wd)
+    check('P3: no boot.img in 02_unpacked -> assets_staging=no_boot_img and the script is not called', kv(o0).assets_staging === 'no_boot_img' && calls().length === 0 && kv(o0).staged_image === 'no', o0.stdout + o0.stderr)
+    W(boot, 'BOOT'); W(path.join(wd, '02_unpacked', 'super.img'), 'SUPER'); W(path.join(wd, '02_unpacked', 'x.dtb'), 'DTB')
+    const o1 = sh(cmdOf(call), wd), k1 = kv(o1)
+    check('P3: boot.img + super + dtb -> the script gets <workdir> <boot.img> <super> <dtb>, and the result is reported', k1.assets_staging === 'staged' && k1.assets_exit === '0' && calls().length === 1 && calls()[0] === ['4 ' + wd, boot, path.join(wd, '02_unpacked', 'super.img'), path.join(wd, '02_unpacked', 'x.dtb')].join('|') && k1.staged_image === 'yes' && k1.staged_dtb === 'yes' && k1.staged_super === 'yes' && k1.staged_initrd === 'no', o1.stdout + o1.stderr + JSON.stringify(calls()))
+    check('P3: the unpack output is kept in 08_docs/assets_staging.txt, and the script\'s own last line is relayed', fs.existsSync(path.join(wd, '08_docs', 'assets_staging.txt')) && k1.staging_log === path.join(wd, '08_docs', 'assets_staging.txt') && k1.script_summary === 'assets: image=1 dtb=1 initrd=0 super=raw', JSON.stringify(k1))
+    const o2 = sh(cmdOf(call), wd)
+    check('P3: it is run every time (the script is the idempotent one): a second run stages again and still reports', kv(o2).assets_staging === 'staged' && calls().length === 2 && kv(o2).staged_image === 'yes', o2.stdout + o2.stderr)
+    fs.rmSync(path.join(wd, '02_unpacked', 'super.img')); fs.rmSync(path.join(wd, '02_unpacked', 'x.dtb'))
+    W(path.join(wd, '02_unpacked', 'super.img.lz4'), 'LZ4')
+    const o4 = sh(cmdOf(call), wd)
+    check('P3: a super.img.lz4 is handed over as the super; a missing dtb is an empty argument', calls().length === 3 && calls()[2].endsWith('|' + path.join(wd, '02_unpacked', 'super.img.lz4') + '|') && kv(o4).super_source === path.join(wd, '02_unpacked', 'super.img.lz4'), JSON.stringify(calls()))
+    fs.rmSync(path.join(wd, '02_unpacked', 'super.img.lz4'))
+    const o6 = sh(cmdOf(call), wd)
+    check('P3: neither super nor dtb -> two empty arguments, and super_source says none', calls().length === 4 && calls()[3].endsWith('||') && kv(o6).super_source === 'none', JSON.stringify(calls()))
+    const o5 = sh(cmdOf(call), wd, { FAKE_FAIL: '1' }), k5 = kv(o5)
+    check('P3: a failing script -> assets_staging=failed with its exit code and the log tail on stderr', k5.assets_staging === 'failed' && k5.assets_exit === '7' && has(o5.stderr, 'boom'), o5.stdout + o5.stderr)
+    const o7 = sh(cmdOf(call), wd, { FAKE_EXIT: '4' }), k7 = kv(o7)
+    check('P3: exit 4 (the super could not be unpacked, the boot side is staged) -> partial, not failed', k7.assets_staging === 'partial' && k7.assets_exit === '4' && k7.staged_image === 'yes', o7.stdout + o7.stderr)
+  })
+  await block('R3', async () => {
+    // the emitted staging command against the REAL extract_boot_assets.sh, on a synthetic Android boot image (header v0, python fallback)
+    const wd = mktmp('ws')
+    const ps = 4096, kernel = Buffer.from('synthetic-kernel-bytes-'.padEnd(64, 'x'))
+    const hdr = Buffer.alloc(ps); hdr.write('ANDROID!', 0, 'latin1'); hdr.writeUInt32LE(kernel.length, 0x08); hdr.writeUInt32LE(0, 0x10); hdr.writeUInt32LE(ps, 0x24); hdr.writeUInt32LE(0, 0x28)
+    fs.mkdirSync(path.join(wd, '02_unpacked'), { recursive: true })
+    fs.writeFileSync(path.join(wd, '02_unpacked', 'boot.img'), Buffer.concat([hdr, kernel, Buffer.alloc(ps - kernel.length)]))
+    const r = await run(fn, { ...BASE_ARGS, workdir: wd, plugin_dir: repo, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs() }))
+    const call = r.calls.find(c => c.label === 'stage-assets')
+    const o = sh(cmdOf(call), wd, { UNPACK_BOOTIMG: '/nonexistent/unpack_bootimg', PYTHONDONTWRITEBYTECODE: '1' })
+    check('R: the emitted staging command, run against the real extract_boot_assets.sh, stages the kernel from a boot image', has(o.stdout, 'assets_staging=staged') && has(o.stdout, 'staged_image=yes') && fs.existsSync(path.join(wd, 'fw', 'Image')) && fs.readFileSync(path.join(wd, 'fw', 'Image')).equals(kernel), o.stdout + o.stderr)
+    check('R: the real script\'s own last line is relayed', has(o.stdout, 'script_summary=assets: image=1'), o.stdout)
+    const o2 = sh(cmdOf(call), wd, { UNPACK_BOOTIMG: '/nonexistent/unpack_bootimg' })
+    check('R: a second run over the same workspace stages again without harm (the script is idempotent)', has(o2.stdout, 'assets_staging=staged') && fs.readFileSync(path.join(wd, 'fw', 'Image')).equals(kernel), o2.stdout + o2.stderr)
+    // a file that is not an Android boot image: the script says so (exit 3), the pipeline reports failed and keeps fw/ as it was
+    W(path.join(wd, '02_unpacked', 'boot.img'), 'this is not a boot image'.padEnd(8192, 'x'))
+    const o3 = sh(cmdOf(call), wd, { UNPACK_BOOTIMG: '/nonexistent/unpack_bootimg' })
+    check('R: a boot.img that is not one -> failed with the script\'s exit 3, and the earlier fw/Image is kept', has(o3.stdout, 'assets_staging=failed') && has(o3.stdout, 'assets_exit=3') && fs.readFileSync(path.join(wd, 'fw', 'Image')).equals(kernel), o3.stdout + o3.stderr)
+  })
+
+  await block('R4', async () => {
+    // the emitted detect-arch command against the REAL stage_map.py, on synthetic images (no firmware bytes), and
+    // what the pipeline then does with the real answers
+    const wd = mktmp('ws')
+    if (!fs.readFileSync(path.join(repo, 'scripts', 'stage_map.py'), 'utf8').includes('--detect-arch')) {
+      out.push('NOTE R4: scripts/stage_map.py has no --detect-arch - the seam with the real script was not checked')
+      return
+    }
+    const w32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b }
+    const stub = Buffer.concat([0x14000001, 0x10000000, 0xD5384241, 0xD51EC000].map(w32))
+    const plain = n => Buffer.concat(Array.from({ length: n / 4 }, () => w32(0xA9BF7BFD)))
+    const a64 = path.join(wd, "pre loader's a64.bin"), noise = path.join(wd, 'noise.bin'), nothing = path.join(wd, "no such 'file'.bin")
+    fs.writeFileSync(a64, Buffer.concat([stub, plain(0x8000 - 16), stub, plain(0x8000 - 16)]))
+    fs.writeFileSync(noise, Buffer.alloc(4096, 0x78))
+    const mkArgs = file => { const a = { ...BASE_ARGS, workdir: wd, plugin_dir: repo, bootloader_path: file, runtime_round_cap: 1 }; delete a.arch; return a }
+    const cfgOf = det => ({ detect: det, prior: { ...MT_PRIOR, stages: [A64_STAGE] }, obs: () => mkObs() })
+    const emitted = async file => cmdOf((await run(fn, mkArgs(file), responder(cfgOf(undefined)))).calls.find(c => c.label === 'detect-arch'))
+    const exec = async file => { const o = sh(await emitted(file), wd, { PYTHONDONTWRITEBYTECODE: '1' }); const j = o.stdout.split('\n').find(l => l.startsWith('{')); return { o, json: j ? JSON.parse(j) : null } }
+    const A = await exec(a64), N = await exec(noise), X = await exec(nothing)
+    check('R: the real --detect-arch answers the contract through the emitted command (a path with a space and a quote is ONE argument)', A.json && ['arm32', 'arm64', 'unknown'].includes(A.json.arch) && typeof A.json.entry_signature === 'string' && Array.isArray(A.json.basis) && A.json.basis.length > 0 && ['derived', 'cross_checked', 'unconfirmed'].includes(A.json.confidence) && has(A.o.stdout, 'detect_arch_exit=0'), A.o.stdout + A.o.stderr)
+    check('R: a synthetic AArch64 start-up stub reads as arm64; noise reads as unknown with exit 0 (unknown is an answer, not a failure)', A.json && A.json.arch === 'arm64' && N.json && N.json.arch === 'unknown' && has(N.o.stdout, 'detect_arch_exit=0'), JSON.stringify([A.json && A.json.arch, N.json && N.json.arch]))
+    check('R: an unreadable file prints no JSON and the command reports exit 2', X.json === null && has(X.o.stdout, 'detect_arch_exit=2'), X.o.stdout + X.o.stderr)
+    // the real answers, relayed the way the agent would relay them, drive the pipeline
+    const rA = await run(fn, mkArgs(a64), responder(cfgOf({ ...A.json, exit_code: 0 })))
+    check('R: the real arm64 answer is used (--arch arm64, no provisional note)', has(byLabel(rA, /^analyze$/)[0].prompt, '--arch arm64 --profile mediatek') && !has(byLabel(rA, /^analyze$/)[0].prompt, 'PROVISIONAL'), '')
+    const rN = await run(fn, mkArgs(noise), responder(cfgOf({ ...N.json, exit_code: 0 })))
+    check('R: the real "unknown" answer is provisional, carries the real basis, and the stage map decides', has(byLabel(rN, /^analyze$/)[0].prompt, 'arm64 is PROVISIONAL') && has(byLabel(rN, /^analyze$/)[0].prompt, N.json.basis[N.json.basis.length - 1].slice(0, 20)) && rN.calls.some(c => c.label === 'build'), byLabel(rN, /^analyze$/)[0].prompt.slice(0, 200))
+    const rX = await run(fn, mkArgs(nothing), responder({ ...cfgOf({ exit_code: 2 }), prior: { ...MT_PRIOR, arch_supported: false, stages: [] } }))
+    check('R: an unreadable container with no stage map -> BLOCKED_ARCH naming the exit', rX.result?.stop_reason === 'BLOCKED_ARCH' && has(rX.result?.detail, '종료코드 2'), JSON.stringify(rX.result))
+  })
+
+  // ---------------------------------------------------------------- P4: a resumed workspace numbers its rounds on
+  await block('P4', async () => {
+    const seen = []
+    const mk = (base, cap, extra) => run(fn, { ...BASE_ARGS, runtime_round_cap: cap }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] },
+      roundBase: base, obs: n => { seen.push(n); return mkObs({ milestone: 'none' }) }, ...extra }))
+    const runs = r => r.calls.filter(c => /^run-\d+$/.test(c.label)).map(c => c.label)
+    const r1 = await mk({ last_round: 5, rounds_jsonl: 5, logs: 4 }, 2)
+    check('P4: a workspace that holds rounds up to 5 continues at run-6 (nothing earlier is overwritten)', JSON.stringify(runs(r1)) === JSON.stringify(['run-6', 'run-7']), runs(r1).join(','))
+    check('P4: the runtime cap counts THIS invocation\'s rounds (2), not the absolute number', r1.result?.stop_reason === 'RUNTIME_ROUND_CAP' && r1.result?.rounds_this_invocation === 2 && r1.result?.rounds_run === 7 && r1.result?.round_start === 6, JSON.stringify(r1.result && [r1.result.stop_reason, r1.result.rounds_this_invocation, r1.result.rounds_run, r1.result.round_start]))
+    const rb = byLabel(r1, /^round-base-decision$/)[0]
+    check('P4: the resume is logged and journaled with the reason', r1.logs.some(l => has(l, '재개') && has(l, '회차 6 부터')) && rb && has(rb.prompt, 'journal.sh') && has(rb.prompt, '6 부터 이어서') && has(rb.prompt, '덮고'), rb && rb.prompt)
+    check('P4: the number is read once per invocation, before the first round', byLabel(r1, /^round-base$/).length === 1 && r1.calls.findIndex(c => c.label === 'round-base') < r1.calls.findIndex(c => c.label === 'run-6'), r1.calls.map(c => c.label).join(' '))
+    const r0 = await mk({ last_round: 0, rounds_jsonl: 0, logs: 0 }, 2)
+    check('P4: a fresh workspace starts at run-1 and journals no resume', JSON.stringify(runs(r0)) === JSON.stringify(['run-1', 'run-2']) && byLabel(r0, /^round-base-decision$/).length === 0 && r0.result?.round_start === 1, runs(r0).join(','))
+    const rn = await mk(null, 1)
+    check('P4: an unreadable round number is warned about (earlier logs may be overwritten) and starts at 1', JSON.stringify(runs(rn)) === JSON.stringify(['run-1']) && rn.logs.some(l => has(l, '마지막 회차 번호를 읽지 못했습니다')), rn.logs.join('\n'))
+    const rnl = await mk({ last_round: null }, 1)
+    check('P4: a null last_round is "could not read it", not round 0', JSON.stringify(runs(rnl)) === JSON.stringify(['run-1']) && rnl.logs.some(l => has(l, '마지막 회차 번호를 읽지 못했습니다')), rnl.logs.join('\n'))
+    const rz = await mk({ last_round: 9004 }, 1)
+    check('P4: a number in the negative-test range is not a round number', JSON.stringify(runs(rz)) === JSON.stringify(['run-1']), runs(rz).join(','))
+    // an input-starved round is re-run under the same number and does not eat the cap
+    let calls = 0
+    const rs = await run(fn, { ...BASE_ARGS, runtime_round_cap: 2 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, roundBase: { last_round: 3 },
+      obs: n => { calls++; return mkObs({ milestone: 'none', input_starved: calls === 1, rx_polls: 10 }) } }))
+    check('P4: a starved round is repeated under its own number and the cap still counts two real rounds', JSON.stringify(runs(rs)) === JSON.stringify(['run-4', 'run-4', 'run-5']) && rs.result?.rounds_this_invocation === 2, runs(rs).join(',') + ' ' + JSON.stringify(rs.result && rs.result.rounds_this_invocation))
+  })
+  await block('X9', async () => {
+    // the emitted round-base command, executed against a workspace made by the REAL record.py and real log names
+    const wd = mktmp('ws')
+    const r = await run(fn, { ...BASE_ARGS, workdir: wd, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs() }))
+    const call = r.calls.find(c => c.label === 'round-base')
+    check('P4: the round-base command parses as bash', !!call && bashSyntax(call) === '', call && bashSyntax(call))
+    const kv = o => Object.fromEntries(o.stdout.split('\n').filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+    const o0 = sh(cmdOf(call), wd)
+    check('P4: an empty workspace is round 0', kv(o0).last_round === '0' && kv(o0).rounds_jsonl === '0' && kv(o0).logs === '0', o0.stdout + o0.stderr)
+    const rec = n => spawnSync('python3', [path.join(repo, 'scripts', 'record.py'), wd, 'round', 'round=' + n, 'goal=x', 'category=c'], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } })
+    ;[1, 2, 4, 9001].forEach(rec)
+    const o1 = sh(cmdOf(call), wd)
+    check('P4: rows written by the real record.py: the highest below 9000 (the negative round 9001 is not a round)', kv(o1).rounds_jsonl === '4' && kv(o1).last_round === '4', o1.stdout + o1.stderr)
+    for (const f of ['console_5.txt', 'kernel_5.log', 'host_5.txt', 'run_5.summary.txt', 'origin_5.txt', 'console_9001.txt', 'avb_negative.txt', 'qemu_negative.stderr.txt', 'memdump_scan_3.json']) W(path.join(wd, '07_logs', f), 'x')
+    const o2 = sh(cmdOf(call), wd)
+    check('P4: a round that left logs but no row (it died before it was recorded) still counts: logs 5 beats rows 4', kv(o2).logs === '5' && kv(o2).rounds_jsonl === '4' && kv(o2).last_round === '5', o2.stdout + o2.stderr)
+    W(path.join(wd, '07_logs', 'console_8999.txt'), 'x'); W(path.join(wd, '07_logs', 'console_9000.txt'), 'x')
+    const o3 = sh(cmdOf(call), wd)
+    check('P4: 8999 is a round, 9000 and above are the negative range', kv(o3).logs === '8999' && kv(o3).last_round === '8999', o3.stdout + o3.stderr)
+    fs.rmSync(path.join(wd, '07_logs'), { recursive: true })
+    const o4 = sh(cmdOf(call), wd)
+    check('P4: rounds.jsonl alone is enough', kv(o4).last_round === '4' && kv(o4).logs === '0', o4.stdout + o4.stderr)
+    const ws2 = mktmp('ws'); W(path.join(ws2, '07_logs', 'console_7.txt'), 'x')
+    const o5 = sh(cmdOf(call).split(wd).join(ws2), ws2)
+    check('P4: logs alone are enough', kv(o5).last_round === '7' && kv(o5).rounds_jsonl === '0', o5.stdout + o5.stderr)
+  })
+
+  // ---------------------------------------------------------------- P5: the observation names its own log files
+  await block('P5', async () => {
+    const planOn = { present: true, derived: true, plan: { region_base: '0x1', region_size: 4096, console_size: 1024, source: 'lk_log', evidence: 'e' } }
+    const base = { prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, plan: planOn, supervisor: () => ({ route: 'fault-classifier' }),
+      classify: () => ({ category: 'mmc_partition_scan_failed', fixer_ranking: [{ fixer: 'fixer-storage', rank: 1 }] }), fixer: { fixer: 'x', not_mine: true, no_new_change: false } }
+    const obsP = o => () => mkObs({ milestone: 'none', escalate_to_analyst: true, ...o })
+    const sitesOf = r => ({ supervisor: byLabel(r, /^supervisor-1$/)[0], classifier: byLabel(r, /^classify-1$/)[0], analyst: byLabel(r, /^escalate-1$/)[0] })
+    // a null in the observation is an answer: this round wrote no kernel log, and no path is invented for it
+    const rNull = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ ...base, obs: obsP({ kernel_log: null, host_log: null }) }))
+    const sn = sitesOf(rNull)
+    check('P5: observation kernel_log=null with the channel on -> "none", no kernel_1.log path is invented (supervisor, classifier, analyst)', Object.values(sn).every(c => c && has(c.prompt, 'kernel log: none') && has(c.prompt, 'kernel_log is null') && !has(c.prompt, 'kernel_1.log')), JSON.stringify(Object.entries(sn).map(([k, c]) => [k, c && has(c.prompt, 'kernel log: none')])))
+    check('P5: host_log=null names no host log either', Object.values(sn).every(c => c && !has(c.prompt, 'host log:') && !has(c.prompt, 'host_1.txt')), '')
+    // paths in the observation win - also for a host log the channel counters do not count
+    const rP = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ ...base, obs: obsP({ channels: { uart_bytes: 4, kernel_lines: 5, host_lines: 0 }, kernel_log: '/elsewhere/k.log', host_log: '/elsewhere/h.txt' }) }))
+    const sp = sitesOf(rP)
+    check('P5: kernel_log / host_log paths carried by the observation are the ones named, in all three prompts, with the field named', Object.values(sp).every(c => c && has(c.prompt, 'kernel log: /elsewhere/k.log') && has(c.prompt, 'host log: /elsewhere/h.txt') && has(c.prompt, 'observation.json field kernel_log') && has(c.prompt, 'observation.json field host_log') && !has(c.prompt, 'kernel_1.log')), JSON.stringify(Object.entries(sp).map(([k, c]) => [k, c && c.prompt.slice(c.prompt.indexOf('kernel log'), c.prompt.indexOf('kernel log') + 120)])))
+    // an observation without the keys (an older run_round.sh) keeps the per-round default
+    const rOld = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ ...base, obs: obsP({ channels: { uart_bytes: 4, kernel_lines: 9, host_lines: 2 } }) }))
+    check('P5: no kernel_log / host_log key in the observation -> the per-round default paths (fallback kept)', Object.values(sitesOf(rOld)).every(c => c && has(c.prompt, 'kernel log: /wd/07_logs/kernel_1.log') && has(c.prompt, 'host log: /wd/07_logs/host_1.txt')), '')
+    const sv = sn.supervisor, cl = sn.classifier
+    check('P5: supervisor and classifier are told where the files are listed (observation.json: kernel_log, host_log)', has(sv.prompt, 'named in observation.json as kernel_log and host_log') && has(cl.prompt, 'named in observation.json as kernel_log and host_log'), '')
+    check('P5: the run relay is told to relay a null as null', has(byLabel(rNull, /^run-1$/)[0].prompt, 'relay a null as null'), '')
+    const schema = /const RUN_SCHEMA = \{([\s\S]*?)\n\}\n/.exec(fn.source)[1]
+    check('P5: RUN_SCHEMA carries kernel_log and host_log as path-or-null', /^\s{4}kernel_log: \{ type: \['string', 'null'\] \}/m.test(schema) && /^\s{4}host_log: \{ type: \['string', 'null'\] \}/m.test(schema), '')
+  })
+
+  // ---------------------------------------------------------------- P6 / P7 / P9: analyst and build prompt rules
+  await block('P6', async () => {
+    const r = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs() }))
+    const an = byLabel(r, /^analyze$/)[0].prompt
+    check('P6: the analyst is told to write <workdir>/kernel_task_regex.txt (first non-empty line, first capture group = the task)', has(an, '/wd/kernel_task_regex.txt') && has(an, 'first\n   non-empty line is ONE regular expression') && has(an, 'first\n   capture group is the task name'), an.slice(an.indexOf('The scan accepts'), an.indexOf('The scan accepts') + 700))
+    check('P6: it is told NOT to set an environment variable (and the identifier is not offered as a knob)', has(an, 'Do NOT set an\n   environment variable') && !has(an, 'KERNEL_TASK_REGEX'), '')
+    check('P6: no delegated prompt tells anyone to set KERNEL_TASK_REGEX', !delegated(r).some(c => has(c.prompt, 'KERNEL_TASK_REGEX')), '')
+  })
+  await block('P7', async () => {
+    const r = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs({ escalate_to_analyst: true }) }))
+    const esc = byLabel(r, /^escalate-1$/)[0].prompt
+    check('P7: the owning-fixer column allows the six fixers or the literal word build (K6)', has(esc, 'one of the six fixer names (fixer-memory, fixer-el3, fixer-bootflow, fixer-secureboot, fixer-storage, fixer-kernel) or the literal word build'), esc.slice(esc.indexOf('The owning-fixer'), esc.indexOf('The owning-fixer') + 400))
+    check('P7: build is explained as a build-layer row that no fixer can reach', has(esc, 'build-layer row') && has(esc, 'no fixer can reach'), '')
+    check('P7: the old "must be one of <fixers>" rule that excluded build is gone', !has(esc, 'Owning fixer must be one of'), '')
+  })
+  await block('P9', async () => {
+    const mixed = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs() }))
+    const single = await run(fn, { ...BASE_ARGS, soc_family: 'exynos', arch: 'arm64', target: 'F1', runtime_round_cap: 1 }, responder({ family: 'exynos', prior: { ...MT_PRIOR, bl_surface: 'shell', stages: [A64_STAGE] }, obs: () => mkObs() }))
+    const reb = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ prior: { ...MT_PRIOR, stages: [MT_STAGES[0]] }, obs: () => mkObs(),
+      supervisor: () => ({ route: 'rebuild', layer: 'build', build_change: { change_key: 'entry-pc', change: 'enter at the derived entry', reason: 'wrong premise' } }) }))
+    const READ = 'READ FIRST. Before you write or change anything, open every file named on the "Family knowledge:"'
+    for (const [name, r, label] of [['mixed-arch', mixed, /^build$/], ['single-arch', single, /^build$/], ['rebuild', reb, /^rebuild-1$/]]) {
+      const b = byLabel(r, label)[0]
+      check('P9: the ' + name + ' machine-build prompt tells the agent to read the Family knowledge files and the Runbook before it acts', b && has(b.prompt, READ) && has(b.prompt, 'and "Runbook:" lines above') && b.prompt.indexOf('READ FIRST') < b.prompt.indexOf('1. Record the phase') && b.prompt.indexOf('Family knowledge:') < b.prompt.indexOf('READ FIRST'), b && b.prompt.slice(0, 500))
+    }
+    check('P9: ... saying they hold shapes and order, never values', has(byLabel(mixed, /^build$/)[0].prompt, 'never values') && has(byLabel(mixed, /^build$/)[0].prompt, "come only from STATIC.md and /wd/stage_map.json"), '')
+  })
+
+  // ---------------------------------------------------------------- P8: BLOCKED_KO has an emitter
+  await block('P8', async () => {
+    const go = (args, sd) => run(fn, args, responder({ obs: () => mkObs(), prior: { ...MT_PRIOR, stages: [MT_STAGES[0]], storage_driver: sd } }))
+    const absent = { form: 'absent', evidence: 'synthetic: no vendor module, no driver strings in the kernel image' }
+    const r = await go({ ...BASE_ARGS, runtime_round_cap: 1 }, absent)
+    check('P8: storage_driver.form=absent -> BLOCKED_KO with the analyst\'s evidence, before any build', r.result?.stop_reason === 'BLOCKED_KO' && has(r.result?.detail, 'storage_driver.form=absent') && has(r.result?.detail, 'synthetic: no vendor module') && !r.calls.some(c => c.label === 'build' || c.label === 'qemu-tree-reset'), JSON.stringify(r.result))
+    const rec = byLabel(r, /^record-blocker$/)[0]
+    check('P8: ... recorded as a blockers.jsonl row the way BLOCKED_CARVE is (record.py blocker code= detail=, plus a journal note)', rec && has(rec.prompt, 'record.py "/wd" blocker code=BLOCKED_KO') && has(rec.prompt, 'detail=') && has(rec.prompt, 'journal.sh'), rec && rec.prompt)
+    check('P8: ... and the note says what to do', has(r.result?.note, '드라이버가 모듈로도 빌트인으로도 없어'), r.result?.note)
+    for (const form of ['builtin', 'module']) {
+      const rr = await go({ ...BASE_ARGS, runtime_round_cap: 1 }, { form, evidence: 'synthetic' })
+      check('P8: form=' + form + ' is not a blocker (a missing .ko with a built-in driver is a reachable run)', rr.result?.stop_reason !== 'BLOCKED_KO' && rr.calls.some(c => c.label === 'build'), JSON.stringify(rr.result?.stop_reason))
+    }
+    const rn = await go({ ...BASE_ARGS, runtime_round_cap: 1 }, null)
+    check('P8: no storage_driver report is not a blocker', rn.result?.stop_reason !== 'BLOCKED_KO', '')
+    const r1 = await go({ ...BASE_ARGS, target: 'F1', runtime_round_cap: 1 }, absent)
+    check('P8: F1 does not need the kernel side, so absent does not stop it', r1.result?.stop_reason !== 'BLOCKED_KO' && r1.calls.some(c => c.label === 'build'), JSON.stringify(r1.result?.stop_reason))
+    const rc = await run(fn, { ...BASE_ARGS, runtime_round_cap: 1 }, responder({ obs: () => mkObs(), prior: { ...MT_PRIOR, carve_is_full: false, stages: [MT_STAGES[0]], storage_driver: absent } }))
+    check('P8: the existing blockers keep their precedence (a carve is reported before BLOCKED_KO)', rc.result?.stop_reason === 'BLOCKED_CARVE', JSON.stringify(rc.result?.stop_reason))
+  })
+
   // ---------------------------------------------------------------- S: static facts about the source
   await block('S', async () => {
     const src = fs.readFileSync(PJ, 'utf8')
@@ -1127,7 +1485,13 @@ catch (e) { console.log("SYNTAX " + e.message) }' "$PJ" 2>&1)
           uart-alive-reads-as-banner-observed stop-reports-no-verification-bypass round-cap-reports-no-verification-bypass
           stop-journal-counts-the-advanced-index kernel-log-path-not-given
           guest-filter-reads-console-as-text negative-console-keeps-kernel-timestamps
-          token-names-never-checked"
+          token-names-never-checked
+          family-lines-relative detected-arch-ignored unknown-arch-never-blocks explicit-arch-derived-anyway
+          kernel-assets-never-staged staging-exit-4-reads-as-failure provisional-arch-kept-silently round-restarts-at-one
+          round-cap-counts-the-absolute-number round-base-ignores-the-logs round-base-counts-the-negative-range
+          null-kernel-log-becomes-a-path kernel-task-regex-by-environment owner-column-excludes-build
+          ko-without-an-emitter build-prompt-not-told-to-read run-schema-lacks-the-log-fields
+          plugin-root-trailing-slash-kept registry-and-templates-relative blocked-asset-hides-the-staging"
     # 변조 사본마다 시나리오 전체를 돌리므로(수 초) 몇 개씩 묶어 병렬로 돌린다. 각 실행은 자기 임시
     # 폴더만 쓰고, 결과는 순서대로 읽는다.
     running=0

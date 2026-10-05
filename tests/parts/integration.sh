@@ -234,6 +234,8 @@ chk "observation.json 의 waiting_for_input 이 하니스 판정 그대로" "$(i
 hdr "integration 6. C12: observation.json 의 새 키를 파이프라인 스키마가 안다"
 chk "run_round.sh 가 쓰는 C12 키 (channels · kernel_alive_evidence · guest_reset_signal)" \
     "$(it_f "$IT/obs_parked.json" 'all(k in d for k in ("channels","kernel_alive_evidence","guest_reset_signal","waiting_for_input"))')" "True"
+chk "run_round.sh 가 쓰는 K3 키 (kernel_log · host_log: 경로 문자열 또는 null)" \
+    "$(it_f "$IT/obs_parked.json" 'all(k in d and (d[k] is None or isinstance(d[k], str)) for k in ("kernel_log","host_log"))')" "True"
 PY_SCHEMA=$(python3 - "$REPO/workflows/pipeline.js" <<'PY'
 import re, sys
 s = open(sys.argv[1], encoding="utf-8").read()
@@ -241,7 +243,7 @@ m = re.search(r"const RUN_SCHEMA = \{(.*?)\n\}\n", s, re.S)
 print(" ".join(sorted(set(re.findall(r"^\s{4}([a-z_]+):", m.group(1), re.M)))))
 PY
 )
-for k in channels kernel_alive_evidence guest_reset_signal waiting_for_input kernel_last_time kernel_uniq kernel_moving early_exit; do
+for k in channels kernel_alive_evidence guest_reset_signal waiting_for_input kernel_last_time kernel_uniq kernel_moving early_exit kernel_log host_log; do
     case " $PY_SCHEMA " in *" $k "*) ok "RUN_SCHEMA 에 $k" ;; *) bad "RUN_SCHEMA 에 $k" "파이프라인 스키마에 없음" ;; esac
 done
 chk "RUN_SCHEMA 의 모든 키를 run_round.sh 가 쓴다 (없는 키를 기다리지 않는다)" \
@@ -503,5 +505,96 @@ SRC_OUT=$(env HOME="$TH" TRACE_DIR="$IT/elsewhere/_traces" ROOT="$IT/src_root" \
 chk "  부모가 시험용 폴더를 정했으면 그대로 쓴다 (smoke.sh 의 경우)" "$SRC_RC:$SRC_OUT" "0:TD=$IT/elsewhere/_traces"
 chk "  거절한 뒤에도 사용자의 폴더는 그대로" "$(ls -1 "$TH/rehost/_traces" | tr '\n' ' ')" "$TH_BEFORE"
 rm -rf "$TH" "$IT/probe_root" "$IT/src_root" "$IT/probe_part.sh" "$IT/probe_out.txt"
+
+hdr "integration 17. pipeline.js 와 상대 영역의 계약: K1 detect-arch · K5 정규식 파일 · K6 담당 열 · K8 자산 적재"
+PJS="$REPO/workflows/pipeline.js"
+# K1: 파이프라인이 읽는 키와 stage_map.py --detect-arch 가 실제로 내는 것
+K1=$(python3 - "$S" "$IT" "$PJS" <<'PY'
+import json, re, subprocess, sys
+S, IT, PJS = sys.argv[1:4]
+src = open(PJS, encoding="utf-8").read()
+m = re.search(r"const DETECT_ARCH_SCHEMA = \{(.*?)\n\}\n", src, re.S)
+want = set(re.findall(r"^\s{4}([a-z_]+):", m.group(1), re.M)) - {"exit_code"}
+arches = set(re.findall(r"'([a-z0-9]+)'", re.search(r"const ARCHES\s*=\s*\[([^\]]*)\]", src).group(1)))
+sm = open(S + "/stage_map.py", encoding="utf-8").read()
+choices = set(re.findall(r'"([a-z0-9]+)"', re.search(r'"--arch",[^)]*choices=\(([^)]*)\)', sm).group(1)))
+open(IT + "/noise_arch.bin", "wb").write(b"x" * 4096)
+def det(path):
+    p = subprocess.run([sys.executable, S + "/stage_map.py", "--detect-arch", path],
+                       capture_output=True, text=True)
+    return p.returncode, p.stdout.strip()
+res = {}
+for name in ("a64.bin", "noise_arch.bin"):
+    rc, o = det(IT + "/" + name)
+    j = json.loads(o)
+    # [contract keys the pipeline does not read, keys the pipeline reads that the script does not give]
+    res[name] = (rc, j["arch"], [sorted({"arch", "entry_signature", "basis", "confidence"} - want), sorted(want - set(j))], j.get("confidence"))
+rc, o = det(IT + "/does_not_exist.bin")
+print(json.dumps({"a64": res["a64.bin"], "noise": res["noise_arch.bin"], "unreadable": [rc, o],
+                  "pipeline_arches": sorted(arches), "stage_map_arch_choices": sorted(choices)}))
+PY
+)
+chk "K1: 파이프라인이 계약의 네 키(arch · entry_signature · basis · confidence)를 모두 읽고, 그 키를 실제 --detect-arch 가 모두 낸다" \
+    "$(echo "$K1" | it_j '(d["a64"][2], d["noise"][2])')" "([[], []], [[], []])"
+chk "  합성 AArch64 스텁은 arm64, 서명 없는 바이트는 unknown, 둘 다 종료코드 0 (unknown 은 실패가 아니다)" \
+    "$(echo "$K1" | it_j '(d["a64"][0], d["a64"][1], d["noise"][0], d["noise"][1])')" "(0, 'arm64', 0, 'unknown')"
+chk "  읽을 수 없는 파일은 종료코드 2 이고 stdout 에 아무것도 없다 (파이프라인은 그것을 unknown 으로 읽는다)" \
+    "$(echo "$K1" | it_j 'd["unreadable"]')" "[2, '']"
+chk "  파이프라인이 받아들이는 arch 값 = stage_map.py --arch 의 선택지 (arm32 · arm64)" \
+    "$(echo "$K1" | it_j '(d["pipeline_arches"], d["stage_map_arch_choices"])')" "(['arm32', 'arm64'], ['arm32', 'arm64'])"
+# K5: 분석가에게 쓰라고 하는 파일 이름을 run_full.sh 가 읽고, 파이프라인은 환경변수를 권하지 않는다
+chk "K5: 파이프라인이 분석가에게 쓰라는 kernel_task_regex.txt 를 run_full.sh 가 읽는다" \
+    "$(grep -c 'kernel_task_regex\.txt' "$PJS" | sed 's/^0$/no/;s/^[1-9].*/yes/'):$(grep -c 'kernel_task_regex\.txt' "$S/run_full.sh" | sed 's/^0$/no/;s/^[1-9].*/yes/')" "yes:yes"
+chk "  파이프라인 프롬프트 어디에도 KERNEL_TASK_REGEX 환경변수를 설정하라는 말이 없다 (회차 명령은 변수를 나르지 못한다)" \
+    "$(grep -c 'KERNEL_TASK_REGEX' "$PJS")" "0"
+# K6: 담당 열 규칙이 세 곳에서 같다 — 여섯 fixer 이름 전부와 build 라는 낱말
+chk "K6: static-analyzer.md · faults_unified.md 의 담당 열 규칙이 여섯 fixer 이름 전부와 literal build 를 말한다 (pipeline.js 와 같은 규칙)" \
+    "$(python3 - "$PJS" "$REPO/agents/static-analyzer.md" "$REPO/knowledge/faults_unified.md" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+fixers = re.findall(r"'(fixer-[a-z0-9]+)'", re.search(r"KNOWN_FIXERS = \[([^\]]*)\]", src).group(1))
+res = []
+res.append(len(fixers) == 6 and "literal word build" in src and "six fixer names" in src)
+for f in sys.argv[2:]:
+    t = open(f, encoding="utf-8").read()
+    m = re.search(r"literal\s+word\s+`?build`?", t)
+    win = t[max(0, m.start() - 700): m.end()] if m else ""
+    res.append(bool(m) and all(x in win for x in fixers))
+print(res)
+PY
+)" "[True, True, True]"
+# K8: 파이프라인이 부르는 인자 · 종료코드 · 마지막 줄을 스크립트가 실제로 그렇게 낸다
+chk "K8: 파이프라인이 extract_boot_assets.sh 를 <workdir> <boot.img> <super> <dtb> 네 인자로 부르고, 스크립트 머리말이 같은 사용법과 종료코드 4 (super)를 말한다" \
+    "$(grep -c 'extract_boot_assets\.sh" "\$WD" "\$BOOT" "\$SUPER" "\$DTB"' "$PJS"):$(grep -c '<workdir> <boot.img> \[super.img.lz4|super.img\] \[dtb\]' "$S/extract_boot_assets.sh" | sed 's/^[1-9].*/1/'):$(grep -c '^#   4  super' "$S/extract_boot_assets.sh")" "1:1:1"
+python3 - "$IT/boot_v0.img" <<'PY'
+import struct, sys
+ps = 4096; kernel = b"synthetic-kernel-bytes-".ljust(64, b"x")
+hdr = bytearray(ps); hdr[0:8] = b"ANDROID!"
+struct.pack_into("<I", hdr, 0x08, len(kernel)); struct.pack_into("<I", hdr, 0x10, 0)
+struct.pack_into("<I", hdr, 0x24, ps); struct.pack_into("<I", hdr, 0x28, 0)
+open(sys.argv[1], "wb").write(bytes(hdr) + kernel + b"\0" * (ps - len(kernel)))
+PY
+XW="$IT/xassets"; rm -rf "$XW"; mkdir -p "$XW"
+UNPACK_BOOTIMG=/nonexistent/unpack_bootimg bash "$S/extract_boot_assets.sh" "$XW" "$IT/boot_v0.img" "" "" > "$IT/xassets.out" 2>&1; XRC=$?
+chk "  super 와 dtb 를 빈 문자열로 불러도 종료 0, 마지막 줄 형식 'assets: image=1 dtb=0 initrd=0 super=none' (파이프라인이 grep '^assets: ' 로 읽는다)" \
+    "$XRC:$(tail -n 1 "$IT/xassets.out")" "0:assets: image=1 dtb=0 initrd=0 super=none"
+UNPACK_BOOTIMG=/nonexistent/unpack_bootimg bash "$S/extract_boot_assets.sh" "$XW" "$IT/boot_v0.img" "" "" > "$IT/xassets2.out" 2>&1
+chk "  같은 인자로 다시 불러도 같다 (멱등)" "$(tail -n 1 "$IT/xassets2.out")" "assets: image=1 dtb=0 initrd=0 super=none"
+printf 'not a boot image' > "$IT/bad_boot.img"
+UNPACK_BOOTIMG=/nonexistent/unpack_bootimg bash "$S/extract_boot_assets.sh" "$XW" "$IT/bad_boot.img" "" "" > /dev/null 2>&1; BRC=$?
+chk "  boot.img 가 아니면 종료 3 이고 이전 fw/Image 는 그대로다 (파이프라인은 failed 로 읽는다)" \
+    "$BRC:$(head -c 10 "$XW/fw/Image" | tr -d '\0')" "3:synthetic-"
+chk "K8: static-analyzer.md 는 더 이상 사용자에게 스크립트를 가리키라고 하지 않는다" \
+    "$(grep -c 'Point the user at' "$REPO/agents/static-analyzer.md")" "0"
+# 계열 자료: family_kit.py 의 상대 경로가 플러그인 루트 아래에서 실제로 열린다 (파이프라인이 그 앞에 루트를 붙인다)
+chk "K9: family_kit.py 가 답한 지식표·진행 가이드(상대 경로)가 플러그인 루트 아래에 실제로 있다 — 파이프라인이 붙이는 절대 경로가 열린다" \
+    "$(python3 "$S/family_kit.py" mediatek | python3 -c "
+import json, os, sys
+d = json.load(sys.stdin)
+rel = d['knowledge'] + [d['runbook']]
+print(all(not os.path.isabs(p) and os.path.isfile(os.path.join(sys.argv[1], p)) for p in rel) and len(rel) >= 2)" "$REPO")" "True"
+chk "K9: pipeline.js 는 그 상대 경로 앞에 플러그인 루트를 붙여 에이전트에게 준다 (familyContext 의 지식표·진행 가이드, 분류기의 지식표)" \
+    "$(grep -c 'familyKnowledge.map(abs).join' "$PJS"):$(grep -c 'abs(familyRunbook)' "$PJS"):$(grep -c 'all.map(abs).join' "$PJS")" "1:1:1"
+rm -rf "$XW" "$IT/boot_v0.img" "$IT/bad_boot.img" "$IT/xassets.out" "$IT/xassets2.out" "$IT/noise_arch.bin"
 
 parts_finish
