@@ -20,18 +20,48 @@ So this writes a real GPT disk - protective MBR, primary and backup headers, a
 
 Usage:
   build_lu.py <workdir> [--out <img>] [--block-size 4096|512] [--manifest <json>]
+                        [--medium emmc|ufs]
 
-Manifest:
+Manifest (angle brackets mark values the agent derives from the firmware):
   {
-    "block_size": 4096,
+    "medium": "emmc",                          (optional; ufs when absent)
+    "block_size": 512,                         (optional; 512 for emmc, 4096 for ufs)
     "partitions": [
       {"name": "boot",       "source": "fw/boot.img"},
-      {"name": "vbmeta",     "source": "fw/vbmeta.img"},
-      {"name": "keystorage", "source": "02_unpacked/keystorage.bin"}
+      {"name": "<name>",     "kind": "zero", "size": <bytes>},
+      {"name": "<name>",     "kind": "synthesized", "source": "fw/<built file>",
+                             "lba": <block>, "vendor": "<vendor>"},
+      {"name": "<name>",     "kind": "forged", "source": "fw/<forged file>"}
     ]
   }
 
-Prints one JSON object describing what was written.
+Entry fields:
+  kind    where the bytes come from - recorded in lu_provenance.json so the
+          verifier can tell firmware bytes from ours. Absent = firmware.
+            firmware     bytes taken from the firmware as they are
+            zero         zero fill, no source (the bootloader only checks the NAME)
+            synthesized  a structure we built (partition table, boot parameters ...)
+            forged       a forged structure (e.g. an AVB chain footer)
+            modified     firmware bytes we edited (record it in bypasses.md as I)
+  size    partition size in bytes. A zero entry needs it (nothing else says how big
+          the zero area is; absent = one block, reported). For the others it pads a
+          smaller source up to that size; a larger source is an error, because
+          firmware bytes are never truncated.
+  lba     FIXED start position, in logical blocks OF THIS MEDIUM (512 B for emmc).
+          Entries are laid out in manifest order and a fixed one moves the cursor
+          there; going backwards (overlap) is an error. Derive the value from the
+          bootloader - a made-up position is a partition it never finds.
+  vendor  label for a vendor-specific structure. Only recorded; this tool never
+          builds vendor structures (partition tables, boot parameters, chain
+          partitions) - the agent writes them per firmware and passes them in as
+          synthesized/forged.
+
+To hit a pinned "total_bytes" exactly, end the manifest with a zero entry sized to
+the remainder (the backup partition table takes its own blocks at the very end); a
+total that differs from the pinned one is only reported.
+
+Prints one JSON object describing what was written. Next to the image it also
+writes lu_provenance.json (partition name -> kind, plus where each one sits).
 """
 import argparse
 import binascii
@@ -48,6 +78,18 @@ ENTRY_COUNT = 128
 # per-partition guess that would be fiction.
 TYPE_GUID = b"\xa2\xa0\xd0\xeb\xe5\xb9\x33\x44\x87\xc0\x68\xb6\xb7\x26\x99\xc7"
 
+# Where an entry's bytes come from. Absent in a manifest = firmware, so manifests
+# written before this field existed keep working.
+KINDS = ("firmware", "zero", "synthesized", "forged", "modified")
+# When one name is listed twice, the provenance keeps the kind we trust least: our
+# own bytes must never be counted as firmware because of a duplicate.
+TRUST_ORDER = ("firmware", "modified", "zero", "synthesized", "forged")
+
+# The medium decides the logical block. eMMC sectors are 512 B; UFS may be either,
+# and 4096 is what this tool has always produced.
+MEDIA = ("emmc", "ufs")
+MEDIUM_BLOCK = {"emmc": 512, "ufs": 4096}
+
 # Used only when no manifest exists. Reported as defaults, never as derived.
 DEFAULT_LAYOUT = [
     ("boot", ["fw/boot.img", "02_unpacked/boot.img"]),
@@ -61,6 +103,14 @@ DEFAULT_LAYOUT = [
     ("vendor", ["fw/vendor.img"]),
     ("super", ["fw/super.img"]),
 ]
+# Names in the list above that come from a Samsung/Exynos bootloader. They are a
+# guess for any other bootloader, so an eMMC build without a manifest leaves them out
+# (the result says names were not derived either way).
+VENDOR_DEFAULT_NAMES = ("keystorage", "param", "up_param")
+
+
+class LayoutError(Exception):
+    """The manifest asks for a layout that cannot be written faithfully."""
 
 
 def guid_for(name):
@@ -81,15 +131,32 @@ def align_up(value, block):
 
 
 def build_entries(parts, block):
-    """Lay partitions out back to back and return (entry_array, total_lbas)."""
+    """Lay partitions out in order and return (entry_array, placed, first_usable, next_lba).
+
+    Back to back, except that an entry with a fixed "lba" moves the cursor there.
+    """
+    if len(parts) > ENTRY_COUNT:
+        raise LayoutError(f"파티션 {len(parts)} 개가 GPT 엔트리 수({ENTRY_COUNT})를 넘습니다")
     entries = bytearray(ENTRY_SIZE * ENTRY_COUNT)
     array_lbas = align_up(ENTRY_SIZE * ENTRY_COUNT, block) // block
     first_usable = 2 + array_lbas
     lba = first_usable
     placed = []
     for i, p in enumerate(parts):
-        size = os.path.getsize(p["path"])
-        n = max(1, align_up(size, block) // block)
+        data = os.path.getsize(p["path"]) if p.get("path") else 0
+        declared = p.get("declared_size")
+        if p["kind"] != "zero" and declared is not None and declared < data:
+            raise LayoutError(
+                f'{p["name"]}: size({declared:,}) 가 원본({data:,} B)보다 작습니다 — '
+                "펌웨어 바이트는 잘라 쓰지 않습니다")
+        if p.get("lba") is not None:
+            if p["lba"] < lba:
+                raise LayoutError(
+                    f'{p["name"]}: 고정 lba {p["lba"]} 가 앞 파티션과 겹칩니다 '
+                    f"(여기까지 쓴 위치 {lba}, 첫 사용 가능 {first_usable})")
+            lba = p["lba"]
+        extent = max(data, declared or 0)
+        n = max(1, align_up(extent, block) // block)
         start, end = lba, lba + n - 1
         off = i * ENTRY_SIZE
         entries[off:off + 16] = TYPE_GUID
@@ -98,7 +165,7 @@ def build_entries(parts, block):
         nm = p["name"].encode("utf-16-le")[:70]
         entries[off + 56:off + 56 + len(nm)] = nm
         placed.append({**p, "start_lba": start, "end_lba": end,
-                       "size": size, "lbas": n})
+                       "size": data, "lbas": n})
         lba = end + 1
     return bytes(entries), placed, first_usable, lba
 
@@ -171,34 +238,134 @@ def load_cmdline_plan(workdir):
     return plan.get("uart"), path
 
 
-def resolve(workdir, manifest):
-    """Return (partitions, derived, missing, sparse).
+def entry_errors(p):
+    """Why one manifest entry cannot be used, as a list of messages."""
+    name = p.get("name")
+    label = name if isinstance(name, str) and name else "(이름 없음)"
+    errs = []
+    if not isinstance(name, str) or not name:
+        errs.append("name 이 비었거나 문자열이 아닙니다")
+    kind = p.get("kind", "firmware")
+    if kind not in KINDS:
+        errs.append(f'kind "{kind}" 는 {"|".join(KINDS)} 중 하나여야 합니다')
+    for key, floor in (("lba", 0), ("size", 1)):
+        v = p.get(key)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < floor):
+            errs.append(f"{key} 는 {floor} 이상의 정수여야 합니다 (받은 값: {v!r})")
+    if p.get("vendor") is not None and not isinstance(p.get("vendor"), str):
+        errs.append("vendor 는 문자열이어야 합니다")
+    if kind == "zero" and p.get("source"):
+        errs.append("kind=zero 는 source 를 가질 수 없습니다 — 원본이 있으면 firmware 입니다")
+    return [f"{label}: {e}" for e in errs]
 
-    Missing sources are skipped loudly; sparse ones stop the build outright."""
-    parts, missing, sparse = [], [], []
+
+def resolve(workdir, manifest, medium="ufs"):
+    """Return (partitions, derived, missing, sparse, errors).
+
+    Missing sources are skipped loudly; sparse ones stop the build outright; an
+    entry that is malformed is an error, not something to guess around."""
+    parts, missing, sparse, errors = [], [], [], []
     if manifest:
         for p in manifest.get("partitions") or []:
+            bad = entry_errors(p)
+            if bad:
+                errors.extend(bad)
+                continue
+            kind = p.get("kind", "firmware")
+            entry = {"name": p["name"], "path": None, "source": p.get("source"),
+                     "kind": kind, "lba": p.get("lba"), "vendor": p.get("vendor"),
+                     "declared_size": p.get("size")}
+            if kind == "zero":
+                parts.append(entry)
+                continue
             src = os.path.join(workdir, p.get("source", ""))
             if os.path.isfile(src):
                 if is_sparse(src):
                     sparse.append(f'{p.get("name")} <- {p.get("source")}')
                     continue
-                parts.append({"name": p["name"], "path": src,
-                              "source": p.get("source")})
+                entry["path"] = src
+                parts.append(entry)
             else:
                 missing.append(f'{p.get("name")} <- {p.get("source")}')
-        return parts, True, missing, sparse
+        return parts, True, missing, sparse, errors
 
     for name, candidates in DEFAULT_LAYOUT:
+        if medium == "emmc" and name in VENDOR_DEFAULT_NAMES:
+            continue
         for rel in candidates:
             src = os.path.join(workdir, rel)
             if os.path.isfile(src):
                 if is_sparse(src):
                     sparse.append(f"{name} <- {rel}")
                     break
-                parts.append({"name": name, "path": src, "source": rel})
+                parts.append({"name": name, "path": src, "source": rel,
+                              "kind": "firmware", "lba": None, "vendor": None,
+                              "declared_size": None})
                 break
-    return parts, False, missing, sparse
+    return parts, False, missing, sparse, errors
+
+
+def pick_medium(cli, manifest):
+    """(medium, where it came from, problem). CLI beats the manifest beats the default."""
+    if cli:
+        return cli, "cli", None
+    declared = (manifest or {}).get("medium")
+    if declared in MEDIA:
+        return declared, "manifest", None
+    if declared in (None, "unknown"):
+        # "unknown" is what detect_medium.py prints when nothing decided; it must not
+        # turn into a silent guess about the block size, so the result flags it.
+        note = ('매니페스트 medium 이 "unknown" 입니다 — 종류를 정하지 못한 채 기본값 '
+                'ufs(4096 B)로 만들었습니다') if declared else None
+        return "ufs", "default", note
+    return None, "manifest", f'매니페스트 medium "{declared}" 는 {"|".join(MEDIA)} 중 하나여야 합니다'
+
+
+def write_provenance(out, block, medium, total_bytes, placed, injected):
+    """lu_provenance.json beside the image: partition name -> kind, and where each sits.
+
+    The verifier reads it to tell firmware bytes from bytes we made. Written after
+    the image, so a provenance file never describes an image that was not built."""
+    kinds = {}
+    for p in placed:
+        prev = kinds.get(p["name"])
+        if prev is None or TRUST_ORDER.index(p["kind"]) > TRUST_ORDER.index(prev):
+            kinds[p["name"]] = p["kind"]
+    details = []
+    for p in placed:
+        d = {"name": p["name"], "kind": p["kind"]}
+        if p.get("vendor"):
+            d["vendor"] = p["vendor"]
+        if p.get("source"):
+            d["source"] = p["source"]
+        d.update({"start_lba": p["start_lba"], "end_lba": p["end_lba"],
+                  "offset": p["start_lba"] * block, "lbas": p["lbas"],
+                  "bytes": p["size"], "fixed_lba": p.get("lba") is not None})
+        details.append(d)
+    doc = {
+        "version": 1,
+        "image": os.path.basename(out),
+        "medium": medium,
+        "block_size": block,
+        "total_bytes": total_bytes,
+        "partitions": kinds,
+        "counts": {k: sum(1 for p in placed if p["kind"] == k) for k in KINDS},
+        "details": details,
+        "injected": injected,
+    }
+    path = os.path.join(os.path.dirname(os.path.abspath(out)), "lu_provenance.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    return path
+
+
+def fail(reason, **extra):
+    print(json.dumps({"ok": False, "reason": reason, **extra},
+                     ensure_ascii=False, indent=2))
+    return 1
 
 
 def main():
@@ -208,14 +375,24 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--block-size", type=int, default=None, choices=(512, 4096))
     ap.add_argument("--manifest", default=None)
+    ap.add_argument("--medium", default=None, choices=MEDIA,
+                    help="emmc = 512 B logical blocks; ufs (default) = 4096 B")
     args = ap.parse_args()
 
     wd = args.workdir
     manifest, manifest_path = load_manifest(wd, args.manifest)
-    block = args.block_size or (manifest or {}).get("block_size") or 4096
+    medium, medium_src, medium_note = pick_medium(args.medium, manifest)
+    if medium is None:
+        return fail(medium_note, manifest=manifest_path)
+    block = args.block_size or (manifest or {}).get("block_size") or MEDIUM_BLOCK[medium]
+    if medium == "emmc" and block != MEDIUM_BLOCK["emmc"]:
+        return fail(f"eMMC 의 논리 블록은 {MEDIUM_BLOCK['emmc']} B 입니다 (받은 값: {block})",
+                    hint="--block-size / 매니페스트 block_size 를 빼거나 medium 을 바로잡으십시오.")
     out = args.out or os.path.join(wd, "fw", "lu0.img")
 
-    parts, derived, missing, sparse = resolve(wd, manifest)
+    parts, derived, missing, sparse, errors = resolve(wd, manifest, medium)
+    if errors:
+        return fail("매니페스트 항목이 올바르지 않습니다", errors=errors, manifest=manifest_path)
     if sparse:
         print(json.dumps({
             "ok": False,
@@ -236,7 +413,10 @@ def main():
         }, ensure_ascii=False, indent=2))
         return 1
 
-    entries, placed, first_usable, next_lba = build_entries(parts, block)
+    try:
+        entries, placed, first_usable, next_lba = build_entries(parts, block)
+    except LayoutError as exc:
+        return fail("파티션을 배치하지 못했습니다", detail=str(exc), block_size=block)
     array_lbas = align_up(ENTRY_SIZE * ENTRY_COUNT, block) // block
     last_usable = next_lba - 1
     total_lbas = next_lba + array_lbas + 1          # backup array + backup header
@@ -268,6 +448,8 @@ def main():
         fh.write(entries)
 
         for p in placed:
+            if not p["path"]:
+                continue                     # zero fill: the truncated file already is
             fh.seek(p["start_lba"] * block)
             with open(p["path"], "rb") as src:
                 while True:
@@ -292,6 +474,19 @@ def main():
         fh.write(header(block, total_lbas - 1, 1, first_usable, last_usable,
                         backup_array_lba, ecrc))
 
+    injected = []
+    if cmdline and param_lba is not None:
+        injected.append({"partition": "param", "what": "cmdline",
+                         "offset": param_lba * block, "bytes": len(cmdline.encode()) + 1,
+                         "source": os.path.basename(cmdline_src)})
+    try:
+        prov_path = write_provenance(out, block, medium, total_lbas * block,
+                                     placed, injected)
+    except OSError as exc:
+        # Without it the verifier would fall back to treating the whole image as
+        # firmware, which is the looser reading - so this is a failure, not a warning.
+        return fail("출처 기록(lu_provenance.json)을 쓰지 못했습니다", detail=str(exc))
+
     actual = os.path.getsize(out)
     size_warning = None
     if pinned and actual != pinned:
@@ -308,7 +503,13 @@ def main():
         "manifest": manifest_path if derived else None,
         "partitions": [{"name": p["name"], "source": p["source"],
                         "start_lba": p["start_lba"], "lbas": p["lbas"],
-                        "bytes": p["size"]} for p in placed],
+                        "bytes": p["size"], "kind": p["kind"],
+                        **({"vendor": p["vendor"]} if p.get("vendor") else {}),
+                        **({"fixed_lba": True} if p.get("lba") is not None else {})}
+                       for p in placed],
+        "medium": medium,
+        "medium_source": medium_src,
+        "provenance": prov_path,
         "missing_sources": missing,
         "cmdline_written": bool(cmdline),
         "cmdline": cmdline,
@@ -326,6 +527,21 @@ def main():
             "파티션 이름을 도출하지 않고 **문서화된 기본값**을 썼습니다. 펌웨어가 다른 "
             "이름으로 찾으면 그 파티션은 없는 것과 같습니다 — static-analyzer 가 "
             "부트로더 문자열에서 이름을 도출해 lu_manifest.json 을 쓰게 하십시오.")
+        if medium == "emmc":
+            result["warning"] += (f" (eMMC: Exynos 기본 이름 {list(VENDOR_DEFAULT_NAMES)} 은 "
+                                  "추측이라 뺐습니다)")
+    if medium_note:
+        result["warning_medium"] = medium_note
+    dup = sorted({p["name"] for p in placed if sum(q["name"] == p["name"] for q in placed) > 1})
+    if dup:
+        result["warning_duplicate_names"] = (
+            f"같은 이름이 여러 번 있습니다: {dup} — 부트로더는 이름으로 찾으므로 어느 쪽이 "
+            "선택될지 불확실하고, 출처 기록에는 가장 덜 믿는 종류를 남겼습니다")
+    unsized = [p["name"] for p in placed if p["kind"] == "zero" and p.get("declared_size") is None]
+    if unsized:
+        result["warning_zero_size"] = (
+            f"size 가 없는 zero 항목은 1 블록으로 만들었습니다: {unsized} — 크기를 "
+            "도출했다면 매니페스트에 적으십시오")
     if missing:
         result["warning_missing"] = (
             f"매니페스트가 지정한 원본 {len(missing)} 개가 없어 건너뛰었습니다: {missing}")
