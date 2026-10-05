@@ -31,7 +31,29 @@ if ! declare -F chk >/dev/null 2>&1; then
     printf '#!/usr/bin/env bash\nshift; exec "$@"\n' > "$BIN/timeout"; chmod +x "$BIN/timeout"
   fi
   export PATH="$BIN:$PATH"
+  # run_full.sh 는 TRACE_DIR 이 없으면 ~/rehost/_traces 에 쓰고, 최근 TRACE_KEEP 개를 넘는 옛
+  # run_*.log · memdump_* 를 지운다. 단독 실행은 smoke.sh 가 export 하던 값이 없으므로 여기서
+  # 시험 폴더로 돌린다. 호출자의 환경에서 받은 값은 쓰지 않는다 (smoke.sh 가 하는 것과 같다).
+  export TRACE_DIR="$ROOT/_traces"
 fi
+
+# 어떤 경로로 로드되든(단독 실행 · smoke.sh 의 source) 시험이 사용자의 실제 트레이스 폴더에
+# 쓰게 되면 시작 전에 거절한다. 값이 없으면 run_full.sh 가 ~/rehost/_traces 로 가므로, 부모가
+# ROOT 를 정해 두었다면 그 안으로 돌리고 아니면 같은 이유로 거절한다.
+parts_trace_guard() {
+  [ -n "${HOME:-}" ] || return 0
+  if [ -z "${TRACE_DIR:-}" ] && [ -n "${ROOT:-}" ]; then export TRACE_DIR="$ROOT/_traces"; fi
+  local td="${TRACE_DIR:-$HOME/rehost/_traces}" real_td real_home
+  real_td=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$td" 2>/dev/null) || real_td="$td"
+  real_home=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$HOME/rehost" 2>/dev/null) || real_home="$HOME/rehost"
+  case "$real_td" in
+    "$real_home"|"$real_home"/*)
+      printf '\033[31m거절\033[0m 시험의 TRACE_DIR(%s)이 실제 작업 폴더(%s) 안이다 - 옛 트레이스가 지워진다.\n' "$td" "$HOME/rehost" >&2
+      printf '       TRACE_DIR 을 시험용 임시 폴더로 지정하거나 비워서 다시 실행한다.\n' >&2
+      exit 2 ;;
+  esac
+}
+parts_trace_guard
 
 parts_finish() {   # 단독 실행일 때만 요약과 종료코드를 낸다
   [ -n "${PARTS_STANDALONE:-}" ] || return 0

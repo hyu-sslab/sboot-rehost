@@ -17,7 +17,10 @@
  *   |                       -> (check_change verify) -> (ninja)            |
  *   +---------------------------------------------------------------------+
  *        |
- *   (verify.py stage 1) -> [verifier stage 2] -> VERIFIED | UNVERIFIED
+ *   (verify_prep.py) -> (verify.py stage 1) -> [negative round on a damaged
+ *   medium copy, F2+ and only after a passing stage 1] -> (verify.py again)
+ *        |
+ *   [verifier stage 2] -> VERIFIED | UNVERIFIED  (+ verification-bypass count)
  *
  * Goal advancement is decided by MEASUREMENT, not by the supervisor's claim:
  * only a milestone that the run script observed (and that passed the
@@ -30,11 +33,27 @@
  * first is reached by the firmware's own code, so there is no track parameter:
  * `target` alone says how far up the chain to go (F1 / F2 / F3).
  *
+ * Family kit. soc_family picks a profile, and the profile names the family's own
+ * knowledge tables and run guide (scripts/family_kit.py, the only reader). Both
+ * are put into EVERY delegated prompt as `Family knowledge:` and `Runbook:`, so a
+ * new family is a profile line, not a prompt edit.
+ *
+ * Goal ladder. Every rung has a state: reached / reached_bypassed / not_reached.
+ * `reached_goals` lists only rungs the run observed; a rung the loop stepped over
+ * because a higher one was observed is `passed_over`, not reached. The surface
+ * rung is optional: a bootloader that boots on without input (surface "none")
+ * gets no surface rung, and BLOCKED_NO_INPUT_PATH is raised only when a round is
+ * OBSERVED waiting for input.
+ *
  * args: {
  *   workdir, target (F1|F2|F3), model, plugin_dir,
  *   bootloader_path     (the bootloader container; bl3_path also accepted),
- *   soc_family, arch, bl_surface, has_super,
+ *   soc_family, arch, bl_surface (shell|fastboot|none), has_super,
  *   runtime_round_cap   (default 120 - runtime limit, not a stop reason),
+ *   max_exceptions      (default 0 = off: cut a round once its trace holds this many exceptions),
+ *   negative_test       (default true: after a passing verification, one more round on a
+ *                        medium with a byte flipped - see Verify for the cost),
+ *   input_wait_rounds / input_wait_min_polls   (see waitingForInput),
  *   invoked_with        (the user's own words, recorded verbatim; see Analyze),
  * }
  */
@@ -73,6 +92,25 @@ const ROUND_CAP = Number(args?.runtime_round_cap ?? 120)
 // to walk to its surface, not a constant: on S921N the prompt landed between 5.2
 // and 8.0 seconds of wall time, so the old fixed 8 made reaching it a coin flip.
 const RUN_TIMEOUT = Number(args?.run_timeout_s ?? 200)
+// A round is cut short once its trace holds this many exceptions. Off by default: a
+// round then runs to its timeout, as it always did. The MediaTek kit spent three hours
+// inside one exception storm, which is what this exists for - opt in with a number.
+const MAX_EXCEPTIONS = Number.isFinite(Number(args?.max_exceptions))
+  ? Math.max(0, Math.floor(Number(args?.max_exceptions))) : 0
+// After a passing verification, one more round on a medium with a byte flipped (see
+// Verify). It costs a round and a copy of the medium, so it can be switched off - and
+// when it is, the report says the firmware's own verification is unproven.
+const NEGATIVE_TEST = args?.negative_test !== false
+// A negative round must never share a number with a real round: its files would
+// overwrite that round's, and a verifier looking for "the latest round" would pick
+// it. Far above ROUND_CAP, so the two cannot meet.
+const NEGATIVE_RUN_BASE = 9000
+// A round counts as "waiting for input" only after this many consecutive rounds did,
+// and only when the firmware polled the console at least this many times. One poll
+// at boot is a key check, not a wait - so the default errs towards going on: a false
+// stop on "no input path" ends a run that a fixer could still have moved.
+const INPUT_WAIT_ROUNDS = Math.max(1, Number(args?.input_wait_rounds ?? 2))
+const INPUT_WAIT_MIN_POLLS = Math.max(1, Number(args?.input_wait_min_polls ?? 1000))
 // What the user actually asked for, in their words. Recorded verbatim rather
 // than summarised: when a run stalls weeks later, the direction someone gave and
 // the reason they gave it are the first things missing from the log, and a
@@ -94,9 +132,11 @@ const staticDoc = `${workdir}/STATIC.md`
 const stageMap  = `${workdir}/stage_map.json`
 
 // The bootloader's interactive surface. A UART shell is only one kind: MediaTek
-// LK has an output-only UART, so its reachable surface is fastboot over USB.
+// LK has an output-only UART, so its reachable surface is fastboot over USB - or, on a
+// phone image that logs and boots on, none at all. `none` is a legitimate answer
+// (autoboot), not a blocker: the ladder simply has no surface rung.
 // Undeclared means static-analyzer decides.
-const SURFACES = ['shell', 'fastboot']
+const SURFACES = ['shell', 'fastboot', 'none']
 const declaredSurface = String(args?.bl_surface ?? '').toLowerCase()
 const surface = SURFACES.includes(declaredSurface) ? declaredSurface : 'shell'
 const surfaceDeclared = SURFACES.includes(declaredSurface)
@@ -120,7 +160,8 @@ const machine = `${slug}-full`
 //
 // Above the stage rungs the chain is the same everywhere, because each rung is
 // defined by what the firmware DOES rather than by what it is called:
-//   <surface>       the bootloader's interactive surface is reachable
+//   <surface>       the bootloader's interactive surface is reachable (optional:
+//                   none for a bootloader that boots on without input)
 //   medium_up       its own storage driver brought the boot medium up
 //   partitions      it enumerated the partition table from that medium
 //   verify_ok       its own verified boot passed on an intact image
@@ -138,11 +179,14 @@ let stageRungs = ['stage_entry']
 // correct the surface after this point and the goals must follow that correction
 // rather than force a re-run.
 // `kernel_entry` is the bootloader announcing the jump; `kernel_alive` is the
-// kernel printing its own banner. They are separate rungs because a kernel that
-// never executes leaves `Starting kernel...` as the last line of the console -
-// counting that as arrival reports a boot that did not happen.
+// kernel showing itself - its banner first, else a line only a running kernel can
+// print (see the milestone-token instructions). They are separate rungs because a
+// kernel that never executes leaves `Starting kernel...` as the last line of the
+// console - counting that as arrival reports a boot that did not happen.
+// The surface rung is optional: with surface "none" the stage entries lead straight
+// into the common tail, and `autoboot` is recorded instead (see autobootState).
 function goalsFor(surfaceName) {
-  const f1 = stageRungs.concat([surfaceName])
+  const f1 = surfaceName === 'none' ? stageRungs.slice() : stageRungs.concat([surfaceName])
   const f2 = f1.concat(['medium_up', 'partitions', 'verify_ok',
                         'kernel_entry', 'kernel_alive'])
   const f3 = f2.concat(['userspace', 'partitions_up'],
@@ -163,8 +207,24 @@ const KNOWN_FIXERS = ['fixer-memory', 'fixer-el3', 'fixer-bootflow',
 
 // One classification table for the whole chain. Its 위치 column is what keeps a
 // kernel class from being named while the run is still in the first stage.
-const KNOWLEDGE = 'knowledge/faults_unified.md, knowledge/faults_storage.md, ' +
-                  'knowledge/kernel_gates.md'
+// These three are common to every family; the family's own tables (the profile's
+// `knowledge:` list, read through family_kit.py) are added once the family is known,
+// so KNOWLEDGE is a value composed in Analyze rather than a constant.
+const COMMON_KNOWLEDGE = ['knowledge/faults_unified.md', 'knowledge/faults_storage.md',
+                          'knowledge/kernel_gates.md']
+let KNOWLEDGE = COMMON_KNOWLEDGE.join(', ')
+
+// The family kit: what the profile names for this firmware's family. `family` is the
+// profile that was actually read (an unknown name falls back to generic), and the two
+// lists are put into every delegated prompt by familyContext(). Empty until Analyze
+// has read the profile, and empty for a family whose profile names nothing.
+let familyName = socFamily
+let familyKnowledge = []
+let familyRunbook = ''
+// memdump_plan.json exists, so the memory-dump channel is on: once it does, nothing more is
+// asked of the console. Until then it is derived from the first bootloader log that names
+// the ring (a runtime artifact - no static analysis can see it). See the Loop.
+let memdumpPlanKnown = false
 
 // Last resort. Not in KNOWN_FIXERS: it is reached only after a specialist has
 // declined, never by ranking, so that the widest scope stays the exception.
@@ -208,6 +268,138 @@ function shell(label, phaseName, command, schema) {
   )
 }
 
+/* A multi-line script that must run in bash whatever shell the relaying agent has: a
+ * glob with no match, an array, `set --` all behave differently in zsh. The delimiter is
+ * quoted, so nothing in the script is expanded before bash reads it. Only bash and the
+ * plugin's own scripts are used inside - no inline python, because on a Windows shell
+ * python is reachable only through scripts/py.sh (the WSL bridge). */
+function inBash(script, orTrue = false) {
+  return `bash <<'SBOOT_SH'${orTrue ? ' || true' : ''}\n${script}\nSBOOT_SH`
+}
+
+/* The family kit as every delegated prompt carries it. The two line names are the
+ * ones the agent prompts refer to, so they are fixed text rather than a free-form
+ * note. A family whose profile names nothing reads "(none)": the lines are still
+ * there, so an agent can tell "nothing to read" from "the pipeline forgot".
+ *
+ * Every agent() call that hands work to static-analyzer, supervisor, fault-classifier,
+ * a fixer or the machine-building agent must put this in its prompt - the checklist is
+ * the DELEGATION_SITES list in tests/parts/pipeline_family.sh. */
+function familyContext() {
+  return `Family knowledge: ${familyKnowledge.length ? familyKnowledge.join(', ') : '(none)'}\n` +
+         `Runbook: ${familyRunbook || '(none)'}\n`
+}
+
+/* What family_kit.py printed, made safe to use. Never throws: a profile that cannot
+ * be read costs the family's own tables, not the run - the common tables and every
+ * prompt still work, and the warnings say what is missing. A file the profile names
+ * but the plugin does not have is dropped from the lists: an agent told to read a
+ * path that is not there learns nothing and may stop to ask. */
+function readFamilyKit(kit) {
+  if (!kit || typeof kit !== 'object') {
+    return { family: socFamily, knowledge: [], runbook: '',
+             warnings: ['family_kit.py 의 결과를 얻지 못했습니다 — 계열 자료 없이 진행합니다'] }
+  }
+  const warnings = []
+  if (kit.error) warnings.push(`family_kit.py 가 프로필을 읽지 못했습니다: ${kit.error}`)
+  if (kit.note) warnings.push(String(kit.note))
+  const missing = (Array.isArray(kit.missing) ? kit.missing : []).filter(Boolean).map(String)
+  if (missing.length) warnings.push(`프로필이 가리키지만 플러그인에 없는 파일(목록에서 뺍니다): ${missing.join(', ')}`)
+  const strs = a => (Array.isArray(a) ? a : [])
+    .filter(x => typeof x === 'string' && x.trim()).map(x => x.trim())
+  const runbook = typeof kit.runbook === 'string' ? kit.runbook.trim() : ''
+  return {
+    family: String(kit.family || socFamily),
+    knowledge: strs(kit.knowledge).filter(f => !missing.includes(f)),
+    runbook: missing.includes(runbook) ? '' : runbook,
+    warnings,
+  }
+}
+
+/* The common tables plus the family's own, each once. */
+function composeKnowledge(familyTables) {
+  const all = []
+  for (const f of COMMON_KNOWLEDGE.concat(familyTables)) if (!all.includes(f)) all.push(f)
+  return all.join(', ')
+}
+
+/* Which QEMU core patch set this firmware needs (scripts/patch_qemu_core.py --family).
+ * `exynos` is the SMC-hook set every run got before families existed; `mediatek` is the set
+ * that lets TCG create an AArch32 CPU; `all` is both. MediaTek takes its own. Any other
+ * family keeps the SMC-hook set - and gets the AArch32 one as well when the chain it derived
+ * has an AArch32 stage, because that patch is about the CPU, not the vendor. Until a profile
+ * key carries the choice, the mapping lives here. */
+function corePatchFamily() {
+  if (familyName === 'mediatek') return 'mediatek'
+  return mixedChain ? 'all' : 'exynos'
+}
+
+/* One rung per EXECUTABLE stage, named after the stage the analyst derived.
+ * A stage whose rung name the common tail already owns gets none: the kernel is a
+ * stage in the stage map's vocabulary while `kernel_entry` / `kernel_alive` are rungs
+ * of the tail, and two rungs of one name would read as one - the milestone-token file
+ * could only describe one of them. Characters a ladder cannot carry (it travels as a
+ * comma-separated argument) are replaced; an ordinary name is left exactly as it was. */
+const RESERVED_RUNGS = ['medium_up', 'partitions', 'verify_ok', 'kernel_entry', 'kernel_alive',
+                        'userspace', 'partitions_up', 'super_mounted', 'autoboot'].concat(SURFACES)
+function buildStageRungs(stages) {
+  const rungs = [], dropped = [], entries = []
+  stages.forEach((x, i) => {
+    const raw = String(x?.name || `stage${i}`).replace(/[^A-Za-z0-9_.-]+/g, '_')
+    let rung = `${raw}_entry`
+    if (RESERVED_RUNGS.includes(rung)) { dropped.push(`${x?.name ?? raw} → ${rung}`); return }
+    if (rungs.includes(rung)) rung = `${raw}${i}_entry`
+    rungs.push(rung)
+    // Which stage a rung stands for, so a script can find the stage's entry PC in the
+    // stage map without re-deriving the naming above.
+    entries.push({ rung, stage: x?.name ?? raw, index: i, entry_pc: x?.entry_pc ?? null })
+  })
+  return { rungs, dropped, entries }
+}
+
+/* "name(arch/origin)" per stage, for the log and for the prompts. */
+function stageSummary(stages) {
+  return stages.map(x => `${x?.name ?? '?'}(${[x?.arch, x?.origin, x?.state !== 'exec' ? x?.state : null]
+    .filter(Boolean).join('/')})`).join(', ')
+}
+
+/* State of every rung, for the report. `reached` means the run OBSERVED it. A rung the
+ * loop stepped over because a higher one was observed is `not_reached`, and so is one
+ * never seen. `reached_bypassed` is a verify_ok that was observed while the firmware's
+ * verification was itself bypassed (verify_bypass.count > 0): the string appeared, but
+ * it is not evidence that the check ran. */
+function rungStates(goalList, observed, bypassCount) {
+  const out = {}
+  for (const g of goalList) {
+    out[g] = !observed.has(g) ? 'not_reached'
+      : (g === 'verify_ok' && bypassCount > 0) ? 'reached_bypassed' : 'reached'
+  }
+  return out
+}
+
+/* The grade as it is reported. A bypassed verify_ok is not hidden behind the grade, and
+ * it does not lower it either - it changes what "reached" is claimed to mean. */
+function gradeText(targetName, goalList, bypassCount) {
+  return goalList.includes('verify_ok') && bypassCount > 0
+    ? `${targetName} (verify_ok 우회 ${bypassCount}건)` : targetName
+}
+
+/* Is this round OBSERVED waiting for input? Only a measurement counts: run_round.sh's
+ * own `waiting_for_input`, when it reports one; otherwise the firmware was seen
+ * polling the console receive path many times (the machine reports its polls) in a
+ * round with no exception and no growth to wait out. This is deliberately narrow.
+ * A firmware that never reads the UART polls nothing, so an output-only bootloader is
+ * never "waiting"; and a stall with exceptions or an unreported receive path is some
+ * other stop point, which the loop keeps working on. */
+function waitingForInput(obs) {
+  if (typeof obs?.waiting_for_input === 'boolean') return obs.waiting_for_input
+  return obs?.rx_reported === true &&
+         Number(obs?.rx_polls ?? 0) >= INPUT_WAIT_MIN_POLLS &&
+         obs?.input_starved !== true && obs?.timeout_bound !== true &&
+         Number(obs?.exceptions ?? 0) === 0 &&
+         String(obs?.origin_type ?? 'none') === 'none'
+}
+
 /* The last-resort fixer, reached two ways: the supervisor sends a stop point here
  * when no implemented fixer covers it, or a specialist it picked declined. Both
  * mean the same thing - the fault has no owner - so both carry the supervisor's
@@ -222,6 +414,8 @@ function runGeneralFixer(round, goal, why, plan, obs, cls, derivedTable) {
     `Fingerprint: ${fingerprintText(obs)}\n` +
     `Console: ${obs?.console}\nSummary: ${obs?.summary}\nFull trace: ${obs?.trace}\n` +
     `Derived facts: ${staticDoc}\nStop points derived so far:\n${derivedTable}\n` +
+    familyContext() +
+    channelsText(obs, round) +
     (plan ? `Supervisor's treatment plan: ${plan}\n` : '') +
     `Machine sources: ${workdir}/06_machine/   Bypasses: ${workdir}/06_machine/bypasses.md\n` +
     `Already attempted: ${workdir}/rounds.jsonl - never repeat an existing change_key\n` +
@@ -254,8 +448,86 @@ function fingerprintText(obs) {
     exceptions: obs?.exceptions,
     console_bytes: obs?.console_bytes, console_uniq: obs?.console_uniq,
     last_far_in_trace: obs?.far, last_elr_in_trace: obs?.elr,
+    // The kernel's own log can arrive on a channel other than the UART. A silent UART
+    // with a moving kernel log is a boot in progress, not a quiet failure.
+    ...(obs?.kernel_uniq != null
+      ? { kernel_uniq: obs.kernel_uniq, kernel_last_time: obs.kernel_last_time } : {}),
   }) + (obs?.origin_block ? `\n최초 예외 블록: ${obs.origin_block}` : '') +
   `\n(last_far/last_elr 는 storm 의 마지막 지점입니다. 진단은 origin 으로 하세요.)`
+}
+
+/* Which observation channels this run has. The memory-dump channel is on only when
+ * memdump_plan.json exists: without it a kernel that logs only into RAM looks exactly like
+ * a silent UART, and "nothing on the console" is then not evidence about the kernel. */
+function channelStateText() {
+  return memdumpPlanKnown
+    ? `Observation channels: UART + memory dump (${workdir}/memdump_plan.json is present, so the kernel log is read out of RAM).\n`
+    : `Observation channels: UART only - there is no ${workdir}/memdump_plan.json, so a kernel that logs ` +
+      `only into RAM is invisible here and a silent console is not evidence about it.\n`
+}
+
+/* What a kernel_alive evidence record can say about the kernel banner. Only the memory-dump
+ * scan measures it (`via`: banner | alternate, `banner`: was the banner line itself in the
+ * log). A UART match is a plain string match: its record carries neither, so the banner is
+ * neither observed nor missing there - it is NOT VERIFIED, and "observed" is never the
+ * default for a record that does not say it. */
+function aliveBanner(ev) {
+  if (!ev) return 'unknown'
+  if (ev.via === 'alternate' || ev.banner === false || /배너 미관측/.test(String(ev.note ?? ''))) return 'not_observed'
+  if (ev.via === 'banner') return 'observed'
+  return 'unverified'
+}
+
+/* What the observation says about channels beyond the UART, as prose for a prompt.
+ * Empty when the round had only the UART. Host lines are named so that nobody mistakes
+ * them for the guest's voice: the machine printed them. `n` is the round whose files
+ * these are: the kernel log and the host log are per-round files (contract C1), and no
+ * other prompt names where they are - a classifier that reads only the UART console
+ * cannot see a kernel that logs into RAM. */
+function channelsText(obs, n) {
+  const ch = obs?.channels
+  const parts = []
+  if (ch && (ch.kernel_lines > 0 || ch.host_lines > 0)) {
+    parts.push(`channels: uart_bytes=${ch.uart_bytes ?? 0}, kernel_lines=${ch.kernel_lines ?? 0} ` +
+               `(memory-dump kernel log), host_lines=${ch.host_lines ?? 0} (our own machine - ` +
+               `never evidence that the guest reached anything)`)
+  }
+  const kernelLog = obs?.kernel_log ?? (n != null ? `${workdir}/07_logs/kernel_${n}.log` : null)
+  const hostLog = obs?.host_log ?? (n != null ? `${workdir}/07_logs/host_${n}.txt` : null)
+  if (kernelLog && (memdumpPlanKnown || ch?.kernel_lines > 0)) {
+    parts.push(`kernel log: ${kernelLog} - the memory-dump channel, GUEST evidence, one line per ` +
+               `entry as "<kernel_seconds> <text>" (${ch?.kernel_lines ?? 0} lines this round). ` +
+               `Read it: with a silent UART it is the only place the kernel's own text can be ` +
+               `matched, and a stop point named from the UART console alone says nothing about it`)
+  }
+  if (hostLog && ch?.host_lines > 0) {
+    parts.push(`host log: ${hostLog} - QEMU's own diagnostics (the machine speaking): context ` +
+               `for what it modelled or refused, never evidence about the guest`)
+  }
+  const ev = obs?.kernel_alive_evidence
+  if (ev) {
+    const banner = aliveBanner(ev)
+    parts.push(`kernel_alive evidence: ${JSON.stringify(ev)}` +
+               (banner === 'not_observed'
+                 ? ' — the kernel banner itself was NOT observed; report it as such'
+                 : banner === 'unverified'
+                   ? ' — whether the kernel banner was observed is NOT verified (a plain string ' +
+                     'match; no kernel time, task or banner check on this channel); do not report ' +
+                     'the banner as observed'
+                   : ''))
+  }
+  const gaps = obs?.kernel?.gaps
+  if (gaps && gaps.count > 0) {
+    parts.push(`kernel log gaps: ${gaps.count} (total ${gaps.total_s}s of ${gaps.span_s}s) - ` +
+               `suspected loss between memory dumps, not a statement about the guest`)
+  }
+  if (obs?.guest_reset_signal === true) {
+    parts.push(`guest_reset_signal=true: a reset/watchdog block was touched right after the ` +
+               `kernel jump (${JSON.stringify(obs?.guest_reset ?? {})}). It supports the ` +
+               `HYPOTHESIS guest_reset_after_jump; it does not confirm it.`)
+  }
+  if (obs?.early_exit) parts.push(`early_exit: ${JSON.stringify(obs.early_exit)} (the round was cut short)`)
+  return parts.length ? parts.map(p => `  ${p}`).join('\n') + '\n' : ''
 }
 
 function recordRoundCmd(round, goal, fp, category, fixer, changeKey, effect,
@@ -274,6 +546,13 @@ function recordRoundCmd(round, goal, fp, category, fixer, changeKey, effect,
     `fp_milestone=${shq(fp?.milestone ?? 'none')}`,
     `fp_bytes=${Number(fp?.console_bytes ?? 0)}`,
     `fp_uniq=${Number(fp?.console_uniq ?? 0)}`,
+    // Depth of the kernel channel, recorded ONLY when the round had one: stop_conditions
+    // reads these two to tell a boot that is moving in the kernel log from one that is
+    // stalled while the UART sits still. Left out otherwise, so a row from a run with
+    // no memory-dump channel keeps exactly the identity it always had.
+    ...(fp?.kernel_uniq != null
+      ? [`fp_klast=${Number(fp?.kernel_last_time ?? 0)}`, `fp_kuniq=${Number(fp.kernel_uniq)}`]
+      : []),
     `category=${shq(category ?? 'none')}`,
     `fixer=${shq(fixer ?? 'none')}`,
     `change_key=${shq(changeKey ?? 'none')}`,
@@ -314,8 +593,10 @@ const ANALYST_SCHEMA = {
     carve_is_full: { type: ['boolean', 'null'] },
     assets_ok: { type: ['boolean', 'null'] },
     bl_surface: { type: ['string', 'null'] },
-    // The derived stage map, as stage_map.json recorded it. The ladder is built
-    // from this, so a run that cannot report it cannot be sequenced.
+    // The derived stage map, as stage_map.json recorded it (schema v2): per stage
+    // name, state (exec | encrypted | unconfirmed), arch (aarch32 | aarch64), origin
+    // (container | medium | handoff), entry_pc, confidence, anchors. The ladder is
+    // built from this, so a run that cannot report it cannot be sequenced.
     stages: { type: ['array', 'null'] },
     arch_supported: { type: ['boolean', 'null'] },
     storage_driver: { type: ['object', 'null'] },
@@ -377,6 +658,23 @@ const RUN_SCHEMA = {
     tried_changes: { type: 'array' },
     futile_changes: { type: 'integer' },
     needs_layer_review: { type: 'boolean' },
+    // Channels beyond the UART (run_round.sh, additive). A channel that is off reads 0,
+    // and the kernel fields read null.
+    channels: { type: ['object', 'null'] },
+    // null: no evidence. An object: which line, from which channel, at which kernel
+    // time, and whether the banner itself was seen (`via`: banner | alternate).
+    kernel_alive_evidence: { type: ['object', 'null'] },
+    // A reset/watchdog block was touched right after the kernel jump (host-line
+    // patterns). False also when nothing was configured to look for it.
+    guest_reset_signal: { type: 'boolean' },
+    guest_reset: { type: ['object', 'null'] },
+    kernel_last_time: { type: ['number', 'null'] },
+    kernel_uniq: { type: ['integer', 'null'] },
+    kernel: { type: ['object', 'null'] },
+    early_exit: { type: ['object', 'string', 'null'] },
+    kernel_moving: { type: 'boolean' },
+    // Optional: the firmware was seen parked on its console input (see waitingForInput).
+    waiting_for_input: { type: ['boolean', 'null'] },
   },
   required: ['milestone', 'stop'],
 }
@@ -455,6 +753,9 @@ const BUILD_SCHEMA = {
     build_ok: { type: 'boolean' },
     build_error: { type: ['string', 'null'] },
     machine_registered: { type: 'boolean' },
+    // build_lu.py's warning_* keys, verbatim (zero-size entry, duplicate names, an
+    // undecided medium). The supervisor reads them: each is a premise nobody derived.
+    build_warnings: { type: 'array' },
   },
   required: ['build_ok'],
 }
@@ -482,8 +783,106 @@ const VERIFIER_SCHEMA = {
     override: { type: 'object' },
     failed_items: { type: 'array' },
     next_round_recommendation: { type: ['string', 'null'] },
+    // The verification-bypass report, as the verifier counted it (it may find one the
+    // script did not flag). `unproven`: the negative test never ran, so nothing shows
+    // the firmware's own verification actually decided anything.
+    verify_bypass: { type: ['object', 'null'] },
   },
   required: ['final_passes', 'final_verdict'],
+}
+
+// What stage 1 (verify.py) measured, relayed from verdict_script.json. The pipeline
+// reads it itself - the rung state of verify_ok depends on verify_bypass.count, and an
+// LLM's account of a number is not where that should come from.
+const VERIFY_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string' },
+    verdict_label: { type: 'string' },
+    gates_passed: { type: 'integer' },
+    gates_total: { type: 'integer' },
+    verify_bypass: { type: ['object', 'null'] },
+  },
+  required: ['verdict'],
+}
+
+// scripts/family_kit.py: the family's own tables and run guide, from the profile.
+const FAMILY_KIT_SCHEMA = {
+  type: 'object',
+  properties: {
+    family: { type: 'string' },
+    profile: { type: 'string' },
+    knowledge: { type: 'array' },
+    runbook: { type: 'string' },
+    note: { type: ['string', 'null'] },
+    missing: { type: 'array' },
+    error: { type: ['string', 'null'] },
+  },
+}
+
+// scripts/qemu_tree.sh reset. `exit_code` comes from the echoed `qemu_tree_exit=` line,
+// not from the relaying agent's reading of the output.
+const TREE_SCHEMA = {
+  type: 'object',
+  properties: {
+    exit_code: { type: 'integer' },
+    noop: { type: ['boolean', 'null'] },
+    restored: { type: 'array' },
+    removed: { type: 'array' },
+    error: { type: ['string', 'null'] },
+  },
+  required: ['exit_code'],
+}
+
+// scripts/detect_medium.py: eMMC or UFS, from evidence - or `unknown`.
+const MEDIUM_SCHEMA = {
+  type: 'object',
+  properties: {
+    hci_kind: { type: 'string' },
+    basis: { type: 'string' },
+    confidence: { type: 'string' },
+    reason: { type: ['string', 'null'] },
+    evidence: { type: 'array' },
+    notes: { type: 'array' },
+  },
+  required: ['hci_kind'],
+}
+
+// scripts/memdump_observe.py derive: where the kernel log lives in RAM, from the
+// bootloader's own log. `derived` is false when nothing (or something conflicting) was said.
+const PLAN_SCHEMA = {
+  type: 'object',
+  properties: {
+    present: { type: 'boolean' },
+    derived: { type: 'boolean' },
+    plan: { type: ['object', 'null'] },
+    reason: { type: ['string', 'null'] },
+  },
+  required: ['present', 'derived'],
+}
+
+// The verification-bypass rows the ledger holds (ledgerBypassCmd): `f_rows` from the printed
+// `f_rows=` line, `ledger` from `ledger=present|absent`.
+const LEDGER_BYPASS_SCHEMA = {
+  type: 'object',
+  properties: {
+    f_rows: { type: 'integer' },
+    ledger: { type: ['string', 'null'] },
+  },
+  required: ['f_rows'],
+}
+
+// What milestone_tokens.txt says about the ladder (tokenCheckCmd): whether the file is
+// there, which milestone names in it are no rung of the ladder, and whether the FIRST stage's
+// rung has a token line (the one rung nothing else can credit).
+const TOKEN_CHECK_SCHEMA = {
+  type: 'object',
+  properties: {
+    tokens_file: { type: 'string' },
+    unknown_rungs: { type: 'array' },
+    first_rung_token: { type: ['boolean', 'null'] },
+  },
+  required: ['tokens_file'],
 }
 
 // =============================================================================
@@ -491,6 +890,28 @@ const VERIFIER_SCHEMA = {
 // =============================================================================
 phase('Analyze')
 log(`[분석] 등급 ${target} — 목표 사다리: ${goals.join(' → ')} (스테이지 칸은 도출 후 확정)`)
+
+// The plugin version that created this workspace, written ONCE and before anything
+// else records into it (.sboot_version, C9). init's cleaning reads it to tell a
+// workspace made by this release from one a long-gone release left behind.
+//   - only a NEW workspace gets it: one that already holds a run's records was made by
+//     whichever release ran then, and filling the marker in now would claim otherwise;
+//   - it is never overwritten.
+// The check is made before session-open below, which itself writes records.
+await shell('workspace-marker', 'Analyze', inBash(
+  `WS=${shq(workdir)}\n` +
+  `if [ -e "$WS/.sboot_version" ]; then echo "workspace marker: present"; exit 0; fi\n` +
+  `for f in STATIC.md rounds.jsonl stage_map.json metrics.jsonl observation.json fingerprint.json; do\n` +
+  `  if [ -e "$WS/$f" ]; then\n` +
+  `    echo "workspace marker: not written - this workspace already holds a run, made by an earlier release; it stays unmarked on purpose"\n` +
+  `    exit 0\n` +
+  `  fi\n` +
+  `done\n` +
+  `VER=$(grep -m1 '"version"' "${PLUGIN}/.claude-plugin/plugin.json" 2>/dev/null | ` +
+  `sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]*)".*/\\1/')\n` +
+  `if [ -z "$VER" ]; then echo "workspace marker: not written - plugin.json has no version"; exit 0; fi\n` +
+  `printf '%s\\n' "$VER" > "$WS/.sboot_version" && echo "workspace marker: wrote $VER"`, true),
+  OK_SCHEMA)
 
 // Open the record before anything can fail, so a run that stops in the first
 // minute still says who asked for what.
@@ -584,23 +1005,53 @@ const env = await shell('check-env', 'Analyze',
   })
 
 if (!env || env.ok !== true) {
-  const problems = (env.problems ?? []).join(' / ')
+  const problems = (env?.problems ?? []).join(' / ')
   await shell('record-env-blocker', 'Analyze',
     `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_ENV ` +
     `detail=${shq(problems)} 2>/dev/null || true\n` +
     `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ` +
     `${shq(`환경 블로커: ${problems}`)} 2>/dev/null || true`,
     OK_SCHEMA)
-  log(`★ 정지 — BLOCKED_ENV (${env.os ?? '?'}): 실행 환경이 준비되지 않았습니다.`)
-  ;(env.problems ?? []).forEach(p => log(`    · ${p}`))
+  log(`★ 정지 — BLOCKED_ENV (${env?.os ?? '?'}): 실행 환경이 준비되지 않았습니다.`)
+  ;(env?.problems ?? []).forEach(p => log(`    · ${p}`))
   return {
     success: false, stopped: true, stop_reason: 'BLOCKED_ENV',
-    os: env.os, problems: env.problems ?? [],
-    note: (env.hint || '실행 환경을 갖춘 뒤 다시 시도하세요.') +
+    os: env?.os, problems: env?.problems ?? [],
+    note: (env?.hint || '실행 환경을 갖춘 뒤 다시 시도하세요.') +
           ' 이것은 목표 도달 판정이 아니라 실행 환경 문제이며, 환경만 갖추면 ' +
           '같은 명령으로 그대로 재개됩니다 (워크스페이스·INPUT.md 재사용).',
   }
 }
+
+// The family's own material. soc_family was decided by the caller (the start skill reads
+// the container's magic); what that family brings - knowledge tables and a run guide - is
+// named by its profile, and family_kit.py is the only reader of that. The tables join the
+// common ones, and both lists go into every delegated prompt (familyContext). A profile
+// that cannot be read costs the family's tables, never the run: it is said out loud and
+// the run goes on with the common ones.
+const kitRaw = await shell('family-kit', 'Analyze',
+  `bash "${PLUGIN}/scripts/py.sh" family_kit.py ${shq(socFamily)}`,
+  FAMILY_KIT_SCHEMA)
+const kit = readFamilyKit(kitRaw)
+familyName = kit.family
+familyKnowledge = kit.knowledge
+familyRunbook = kit.runbook
+KNOWLEDGE = composeKnowledge(familyKnowledge)
+kit.warnings.forEach(w => log(`[계열] ⚠ ${w}`))
+log(`[계열] ${familyName} — 지식표 ${KNOWLEDGE.split(', ').length}개 ` +
+    `(계열 전용 ${familyKnowledge.length}개), 진행 가이드 ${familyRunbook || '없음'}`)
+await shell('family-decision', 'Analyze',
+  `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('계열 자료')} ` +
+  `${shq(`${familyName}: 계열 지식표 ${familyKnowledge.join(', ') || '없음'} · ` +
+         `진행 가이드 ${familyRunbook || '없음'}`)} ` +
+  `${shq(`soc_family=${socFamily} 의 프로필(family_kit.py)` +
+         (kit.warnings.length ? ` — 주의: ${kit.warnings.join(' / ')}` : ''))} || true`,
+  OK_SCHEMA)
+
+// The ladder past the stage rungs and the surface, which does not depend on the map. The
+// stage rungs are named from the map the analyst is about to derive, so the prompt gives their
+// naming rule and the pipeline checks the token file against the exact names afterwards.
+const tailRungs = goalsFor('none').slice(stageRungs.length)
 
 const prior = await agent(
   `Run in mode=prior: derive every fact needed to build the machine model.\n` +
@@ -609,29 +1060,55 @@ const prior = await agent(
   `Bootloader container: ${bootloader_path}\n` +
   `Boot assets (kernel side, if already staged): ${workdir}/fw/\n` +
   `Profile hints: profiles/${socFamily}.yaml (hints about WHERE to look, never values)\n` +
-  (arch === 'arm32'
-    ? `This bootloader is AArch32/Thumb - disassemble with ` +
-      `scripts/carve_disasm.py --arch arm32.\n`
-    : '') +
+  familyContext() +
+  `Architecture: pass --arch ${arch} to EVERY carve_disasm.py call and to stage_map.py - the\n` +
+  `carve yardstick and the disassembler mode depend on it, and the default (arm64) judges an\n` +
+  `AArch32 image wrongly. A stage whose own derived arch differs gets that arch.\n` +
   `\nThis run rehosts ONE chain: the container is loaded once and every stage after\n` +
   `the first is reached by the firmware's own code. Derive it in this order.\n\n` +
 
-  `1. STAGE MAP - run it, do not eyeball it:\n` +
+  `1. STAGE MAP - run it, do not eyeball it. The tool maps ONE image per run:\n` +
   `     bash "${PLUGIN}/scripts/py.sh" stage_map.py ${shq(bootloader_path)} \\\n` +
-  `       --arch ${arch} --profile ${socFamily} --out ${stageMap}\n` +
-  `   Exit 3 means this architecture has no entry-stub signature yet. That is\n` +
-  `   NOT "no stages": report arch_supported=false and stop - the caller raises\n` +
-  `   BLOCKED_ARCH.\n` +
-  `   Then READ the JSON and confirm each stage against the binary. For every\n` +
-  `   stage whose base says confidence != "derived", either find the literal\n` +
-  `   anchor yourself or report the base as 미확정. A base with no anchor is a\n` +
-  `   candidate, and building on a candidate costs a rebuild.\n` +
+  `       --arch ${arch} --profile ${socFamily} --origin container --out ${stageMap}\n` +
+  `   A chain does not always live in one container. An image the first stage loads\n` +
+  `   from the MEDIUM (a later bootloader's partition) gets its own run:\n` +
+  `     ... stage_map.py <that image> --arch <its arch> --profile ${socFamily} \\\n` +
+  `       --origin medium --partition <name> --out ${workdir}/08_docs/stage_map_<name>.json\n` +
+  `   Each run numbers its stages from 0. With several images, write the first run to\n` +
+  `   ${workdir}/08_docs/stage_map_container.json instead of ${stageMap}, then combine\n` +
+  `   them in chain order with the tool (it renumbers the stages, records the image\n` +
+  `   each came from, and re-derives nothing):\n` +
+  `     bash "${PLUGIN}/scripts/py.sh" stage_map.py --merge <first.json> <second.json> ... \\\n` +
+  `       --out ${stageMap}\n` +
+  `   A stage that\n` +
+  `   no image carries (an EL3 monitor, a TEE, the kernel) is not derived by the tool;\n` +
+  `   add one only with evidence you can cite (a load address read from a log, a\n` +
+  `   trace PC) and mark its confidence honestly.\n` +
+  `   Read the exit code. Exit 3 means NO entry signature was found in the image (a\n` +
+  `   header-declared entry, a vector table at the payload start, a start-up stub).\n` +
+  `   That is NOT "no stages": report arch_supported=false and stop - the caller\n` +
+  `   raises BLOCKED_ARCH, and says it is a gap in the tool, not a limit of the\n` +
+  `   firmware. Exit 0 is never arch_supported=false, even when a stage comes back\n` +
+  `   unconfirmed.\n` +
+  `   Then READ the JSON (schema v2: every stage has arch, origin, entered_by, entry_pc,\n` +
+  `   anchors, confidence, container) and confirm each stage against the binary.\n` +
+  `   state is "exec" (runnable), "encrypted" (skipped, needs a skip plan) or\n` +
+  `   "unconfirmed" (the anchors did not converge: the candidates and the rejected\n` +
+  `   anchors with their reasons are listed, and the stage is NOT runnable - it is not\n` +
+  `   encrypted either, so it gets no skip plan; derive its base or leave it\n` +
+  `   unconfirmed). confidence "derived" (one anchor, AArch64) and "cross_checked" (two\n` +
+  `   independent anchors, AArch32) both count as confirmed; "unconfirmed" does not.\n` +
+  `   For a stage that is not confirmed either find the literal anchor yourself or\n` +
+  `   report its base as 미확정. A base with no anchor is a candidate, and building on a\n` +
+  `   candidate costs a rebuild. Copy the container evidence and the anchors into\n` +
+  `   STATIC.md (honesty rule 6): a value only in your answer reaches nobody.\n` +
   `   Return the confirmed list as "stages": each entry needs\n` +
-  `   {name, file_range, state: "exec"|"encrypted", load_base, entry_pc}.\n` +
+  `   {name, arch: "aarch32"|"aarch64", origin: "container"|"medium"|"handoff", partition,\n` +
+  `    file_range, state: "exec"|"encrypted"|"unconfirmed", load_base, entry_pc, confidence}.\n` +
   `   The goal ladder is built from this, so a stage you cannot place is a\n` +
   `   stage the loop cannot aim at.\n\n` +
 
-  `2. SKIP PLAN. For each encrypted stage, say which executable stage the\n` +
+  `2. SKIP PLAN. For each ENCRYPTED stage (not an unconfirmed one), say which executable stage the\n` +
   `   previous one must be redirected to, and PROVE the skip is safe: list the\n` +
   `   absolute addresses the next stage reads before it writes anything, and\n` +
   `   classify each as a hardware register (fine - the machine models it) or a\n` +
@@ -652,13 +1129,18 @@ const prior = await agent(
   `.\n   A command table existing in the binary does NOT mean it is reachable:\n` +
   `   - UART: does the driver have a receive path (RBR read / rx polling)?\n` +
   `   - USB: which dispatchers exist, and do any reference the command table?\n` +
-  `   Report bl_surface as "shell", "fastboot", or "none". "none" is a hard\n` +
-  `   blocker - say so rather than inventing a route.\n\n` +
+  `   Report bl_surface as "shell", "fastboot", or "none". "none" is a legitimate\n` +
+  `   result, not a blocker: it means the bootloader logs and boots on without\n` +
+  `   input (autoboot). The pipeline then drops the surface rung from the ladder\n` +
+  `   and the run OBSERVES whether the firmware really waits for input; it stops\n` +
+  `   on that observation, never on your derivation. Say "none" when nothing has an\n` +
+  `   input path, and do not invent a route to avoid it.\n\n` +
 
   `5. AUTOBOOT GATE INPUT PATTERN. The gate polls the console and counts a run\n` +
   `   of one byte (usually CR, 0x0d) before handing over; miss it and the\n` +
   `   surface is unreachable no matter what else is right. Disassemble the gate\n` +
-  `   (the shell function's first bl) and write ${workdir}/input_plan.json:\n` +
+  `   (the shell function's first bl) and write ${workdir}/input_plan.json.\n` +
+  `   A bootloader with no surface has no such gate: write no file then.\n` +
   `     {"autoboot_interrupt": {"bytes": "\\r", "count": <N>,\n` +
   `      "contiguous": <bool>, "empty_poll_budget": <N>, "one_shot": <bool>,\n` +
   `      "gate_addr": "0x...", "evidence": "<disassembly line + bytes>"}}\n` +
@@ -673,26 +1155,77 @@ const prior = await agent(
   `   those names.\n` +
   `   ⚠ Do NOT scan for 4-byte literals to find MMIO bases: AArch64 builds\n` +
   `   constants with MOVZ/MOVK, so a literal scan finds coincidental byte\n` +
-  `   sequences and misses the real base. Confirm against the DTB.\n\n` +
+  `   sequences and misses the real base. Confirm against the DTB.\n` +
+  `   The KIND of medium (eMMC or UFS) is derived, never assumed: a device tree carries\n` +
+  `   a UFS host node whether or not the board uses it. The pipeline runs\n` +
+  `   scripts/detect_medium.py before Build and again on the first bootloader log, and\n` +
+  `   records its answer in STATIC.md; you may run it yourself. "unknown" is an answer:\n` +
+  `   record 미확정 and let the first bootloader log decide. ${workdir}/lu_manifest.json\n` +
+  `   entries take kind (firmware|zero|synthesized|forged|modified; absent = firmware),\n` +
+  `   size (bytes; a zero entry needs it), lba (a FIXED start, in blocks of this medium,\n` +
+  `   derived from the bootloader) and vendor (a label), and the top level takes\n` +
+  `   medium ("emmc"|"ufs", left out while unknown). A structure the firmware expects\n` +
+  `   that no firmware image carries (a partition table of its own, boot parameters, a\n` +
+  `   forged AVB chain) is written by you per firmware into fw/ and passed in as\n` +
+  `   synthesized or forged - build_lu.py never builds vendor structures. A firmware\n` +
+  `   partition whose bytes we edit is kind modified, and bypasses.md records it (type I).\n` +
+  `   A medium you cannot decide is not guessed: write 미확정 and say what would decide it.\n\n` +
 
   `7. VERIFIED BOOT. Locate the bootloader's own verification (AVB or vendor):\n` +
   `   where the key store lives, what the vbmeta partition is called, whether\n` +
   `   hash/RSA are software in the image (then TCG runs them and no accelerator\n` +
-  `   model is needed) or a hardware block. Report where the rollback index is\n` +
-  `   read from. The images are genuinely signed, so verification is expected to\n` +
-  `   PASS unpatched - anything suggesting otherwise is a finding, not a licence\n` +
-  `   to patch.\n\n` +
+  `   model is needed) or a hardware block (a crypto engine reached through a monitor\n` +
+  `   call or MMIO). Report where the rollback index is read from.\n` +
+  `   When the digest and signature code is SOFTWARE, the images are genuinely signed\n` +
+  `   and verification is expected to PASS unpatched - anything suggesting otherwise is\n` +
+  `   a finding, not a licence to patch. When the engine is HARDWARE, that premise is\n` +
+  `   false and "pass unpatched" is not on offer. The honest order is: (a) model the\n` +
+  `   engine so the digest is really computed; only if that is not feasible, (b) a\n` +
+  `   labelled bypass - every one carries the F mark in bypasses.md and the run reports\n` +
+  `   verify_ok as reached_bypassed with the count. Record which case this is and why;\n` +
+  `   never describe a stubbed comparison as a passed verification.\n` +
+  `   Also write ${workdir}/status_tokens.txt - the firmware's OWN status lines about secure-boot\n` +
+  `   enablement, device lock state and hash/signature mismatch, one string per line, each\n` +
+  `   located at a file offset in this firmware. The verification report looks them up in the\n` +
+  `   guest console and no script carries any; none located means no file.\n\n` +
 
-  `8. MILESTONE TOKENS for every rung of ${ladderArg}. Write\n` +
-  `   ${workdir}/milestone_tokens.txt as "<milestone>\\t<token>" lines, using\n` +
-  `   ONLY strings you located at a file offset in this firmware. The run script\n` +
-  `   checks each against the machine source, and anything the machine also\n` +
-  `   contains is treated as self-injection.\n\n` +
+  `8. MILESTONE TOKENS. The ladder is one rung per EXECUTABLE stage of the map you derive in\n` +
+  `   item 1, then the surface rung (named after bl_surface - "shell" or "fastboot"; none when it\n` +
+  `   is "none"), then ${tailRungs.length ? tailRungs.join(', ') : `(nothing further at target ${target})`}.\n` +
+  `   A stage's rung is named \`<stage name>_entry\`: the stage's "name" in stage_map.json, each\n` +
+  `   character outside [A-Za-z0-9_.-] replaced by "_"; a name that repeats takes its stage index\n` +
+  `   before the suffix ("<name><index>_entry"); a stage whose rung would carry one of the tail's\n` +
+  `   names gets no rung (the kernel is a stage in the map, but kernel_entry and kernel_alive are\n` +
+  `   the tail's). The pipeline checks milestone_tokens.txt against the exact ladder once you\n` +
+  `   answer and sends back what does not match, so use these names and no others. Write\n` +
+  `   ${workdir}/milestone_tokens.txt as "<milestone>\\t<token>[\\t<channel>]" lines,\n` +
+  `   channel being "uart" (the default when the column is absent - a two-column file\n` +
+  `   keeps its old meaning) or "memdump" (the kernel log read out of guest RAM, see\n` +
+  `   item 11). Use ONLY strings you located at a file offset in this firmware. The\n` +
+  `   run script checks each against the machine source, and anything the machine\n` +
+  `   also contains is treated as self-injection.\n` +
+  `   A stage AFTER THE FIRST with no console string of its own (an EL3 monitor that prints\n` +
+  `   nothing) gets NO token line: its entry is observed by its entry PC in the trace, and\n` +
+  `   inventing a token for it is a guess. Say so in STATIC.md. The FIRST stage is different:\n` +
+  `   its entry is where the machine itself puts the CPU, so seeing it execute proves nothing\n` +
+  `   about the firmware - derive a token for it (its own first log line) or its rung stays\n` +
+  `   unobserved.\n\n` +
 
   `   \`kernel_entry\` and \`kernel_alive\` must NOT share a token. The bootloader\n` +
   `   printing "Starting kernel..." proves it reached the handoff, not that the\n` +
   `   kernel ran - a kernel that never executes leaves that line as the LAST line\n` +
-  `   of the console. Derive \`kernel_alive\` from the kernel image itself.\n\n` +
+  `   of the console. Derive \`kernel_alive\` from the kernel image itself, banner\n` +
+  `   first ("Linux version"), then alternates a running kernel prints (a line about\n` +
+  `   freeing unused memory, the command line it received, ...) - each from a string\n` +
+  `   in the KERNEL image. The two channels hold an alternate to different bars:\n` +
+  `   - memdump: an alternate counts only when its line carries a kernel timestamp and the\n` +
+  `     task that printed it (the scan enforces that); when only an alternate is seen the run\n` +
+  `     records that the banner was not observed.\n` +
+  `   - uart: a plain string match - nothing checks a kernel timestamp or a task. Whatever the\n` +
+  `     token, the run records the banner as NOT VERIFIED on this channel (never as observed),\n` +
+  `     so prefer the banner itself and do not expect an alternate to be held to the memdump bar.\n` +
+  `   Put the channel the kernel's text actually arrives on in the third column: a kernel whose\n` +
+  `   log goes to a RAM ring is "memdump", not "uart".\n\n` +
 
   `9. KERNEL COMMAND LINE. Write ${workdir}/cmdline_plan.json.\n` +
   `   A kernel booting perfectly can print NOTHING: if the bootloader selects\n` +
@@ -712,12 +1245,29 @@ const prior = await agent(
   `10. KERNEL SIDE (needed for the upper rungs): boot image layout, whether a\n` +
   `   ramdisk exists (ramdisk_size=0 means system-as-root - there is no\n` +
   `   initramfs and userspace does not exist until storage works), DTB skeleton\n` +
-  `   (cpu / memory / GIC / UART / storage node), and the security gate sites.\n\n` +
+  `   (cpu / memory / GIC / UART / storage node), and the security gate sites.\n` +
+  `   Kernel patch sites, if the kernel genuinely needs any, go into\n` +
+  `   ${workdir}/kernel_patch_sites.json as patch_kernel.py reads them\n` +
+  `   ([{"off","expected","new","why"}], each derived from the kernel image and\n` +
+  `   pre-image checked). No sites derived means no file: Build then skips the patch.\n\n` +
+
+  `11. MEMORY-DUMP CHANNEL. If the kernel's log cannot reach the UART (a RAM console:\n` +
+  `   pstore / ramoops), the UART stays silent while the kernel runs - silence is then\n` +
+  `   not failure, and the kernel log is read out of guest RAM by the host instead.\n` +
+  `   Where that ring lives is DERIVED, never typed: from the bootloader's reserved\n` +
+  `   memory table or the kernel command line it builds (ramoops.mem_address / mem_size /\n` +
+  `   console_size), or the device tree. Write ${workdir}/memdump_plan.json:\n` +
+  `     {"channel": "memdump", "region_base": "0x..", "region_size": <N>,\n` +
+  `      "console_size": <N>, "source": "lk_log|cmdline|dtb", "evidence": "<the line>"}\n` +
+  `   ONLY when region_base, region_size AND console_size are all derived; otherwise\n` +
+  `   write no file. The bootloader's own log is a runtime artifact, so the pipeline also\n` +
+  `   tries scripts/memdump_observe.py derive on the first rounds' console - not finding\n` +
+  `   the plan here is not an error. Record the evidence line in STATIC.md.\n\n` +
 
   `First record the phase:\n` +
   `  bash "${PLUGIN}/scripts/journal.sh" "${workdir}" phase "Analyze (static-analyzer prior)"\n` +
   `  bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" start analyze\n\n` +
-  `Work through the ten items above and append everything to STATIC.md - one\n` +
+  `Work through the eleven items above and append everything to STATIC.md - one\n` +
   `accumulating record for this firmware, never overwritten.\n` +
   `Anything you cannot derive stays "미확정" with a confirm plan. Never borrow ` +
   `values from another device or build.\n\n` +
@@ -729,23 +1279,27 @@ const prior = await agent(
   { agentType: 'static-analyzer', schema: ANALYST_SCHEMA, label: 'analyze', phase: 'Analyze' }
 )
 
+// stage_map.py exits 3 only when NO entry signature was found in the image (a
+// header-declared entry, a vector table at the payload start, a start-up stub). An
+// architecture is no longer a reason to stop: arm32 has a derivation of its own, and a
+// stage whose base did not converge comes back `unconfirmed` with exit 0. So this is the
+// one BLOCKED_ARCH, and it says what it is - a gap in the tool, not a fact about the
+// firmware - because reporting it as "no stages" would turn a missing tool into a
+// statement about the image.
+const archBlocker = () => ['BLOCKED_ARCH',
+  `${arch} 이미지에서 진입 시그니처(컨테이너 헤더가 선언한 진입점 · 페이로드 선두의 벡터 ` +
+  '테이블 · 시작 코드)를 찾지 못했습니다 — 스테이지를 도출할 수단이 없습니다. ' +
+  '펌웨어의 한계가 아니라 도구의 결손입니다']
+
 const blockers = []
 if (prior?.carve_is_full === false) {
   blockers.push(['BLOCKED_CARVE', '부트로더 컨테이너가 carve 로 판정됨 (알려진 ASCII 부족)'])
 }
-if (String(prior?.bl_surface ?? '').toLowerCase() === 'none') {
-  blockers.push(['BLOCKED_NO_INPUT_PATH',
-                 '어느 표면에도 인터랙티브 입력 경로가 없음 — UART 는 출력 전용이고 ' +
-                 '어떤 USB dispatcher 도 명령 테이블을 참조하지 않음'])
-}
-// stage_map.py exits 3 for an architecture whose entry-stub signature is not
-// written yet. Reporting that as "no stages" would turn a missing tool into a
-// statement about the firmware, so it stops with its own code instead.
-if (prior?.arch_supported === false) {
-  blockers.push(['BLOCKED_ARCH',
-                 `${arch} 의 스테이지 진입 스텁 시그니처가 아직 정의되지 않았습니다 — ` +
-                 '스테이지를 도출할 수단이 없습니다. 펌웨어의 한계가 아니라 도구의 결손입니다'])
-}
+// bl_surface "none" is NOT a blocker here. It used to stop the run before a single round,
+// which for a bootloader that logs and boots on (no input at all) meant it never ran.
+// Whether the firmware really waits for input is decided by a round that is observed
+// waiting (waitingForInput), and only then does BLOCKED_NO_INPUT_PATH stand.
+if (prior?.arch_supported === false) blockers.push(archBlocker())
 // The upper rungs need the kernel side. Missing assets do not block F1, so this
 // is only fatal when the target actually asks for them.
 if (target !== 'F1' && prior?.assets_ok === false) {
@@ -754,23 +1308,97 @@ if (target !== 'F1' && prior?.assets_ok === false) {
                  'F1 로 낮추면 부트로더 체인까지는 그대로 진행됩니다'])
 }
 
+// The stages the analyst confirmed. A stage is `exec` (runnable), `encrypted` (skipped
+// by redirecting to the next runnable one) or `unconfirmed` (its anchors did not
+// converge - it is neither runnable nor encrypted, and a skip plan for it would be a
+// bypass invented for a stage nobody understood).
+let stagesNow = (prior?.stages ?? []).filter(Boolean)
+const isExec = x => x.state === 'exec'
+const isUnconfirmed = x => x.state === 'unconfirmed'
+
+// Nothing runnable but something unconfirmed: one more derivation, aimed at exactly that.
+// Bounded to one attempt - the tool lists its candidates and the anchors it rejected,
+// and a second pass over the same evidence would only say the same thing. If it is
+// still unconfirmed Build is told so and refuses to guess an entry.
+if (!blockers.length && !stagesNow.some(isExec) && stagesNow.some(isUnconfirmed)) {
+  const open = stagesNow.filter(isUnconfirmed)
+  log(`[분석] 기점이 확정된 스테이지가 없고 unconfirmed ${open.length}개(${open.map(x => x.name).join(', ')})가 ` +
+      `있습니다 — 후보와 거부된 앵커를 근거로 한 번 다시 도출합니다.`)
+  const redo = await agent(
+    `Run in mode=prior, but re-derive ONLY the stage map.\n` +
+    `The first pass left ${open.length} stage(s) unconfirmed: ${stageSummary(open)}.\n` +
+    `target=${target}, soc_family=${socFamily}, arch=${arch}\n` +
+    `Stage map: ${stageMap} - for each unconfirmed stage read base.candidates and\n` +
+    `base.rejected_anchors (each rejected anchor carries its reason). Container: ${bootloader_path}\n` +
+    familyContext() +
+    `Do not accept a candidate because it is the only one: a base is confirmed only when TWO\n` +
+    `independent anchors land on the same value. Look for the anchor that was missing - the\n` +
+    `header's own load address, the literal a self-relocating stub compares against, pointers\n` +
+    `into strings - and say which one you found. If none exists, leave the stage unconfirmed\n` +
+    `and say what evidence would decide it; do not report a value you did not derive.\n` +
+    `Append what you found to STATIC.md (never overwrite it). Return the full "stages" list as\n` +
+    `before, plus arch_supported (false only if no entry signature exists at all).\n` +
+    DOC_STYLE,
+    { agentType: 'static-analyzer', schema: ANALYST_SCHEMA, label: 'analyze-rederive', phase: 'Analyze' })
+  if (redo?.arch_supported === false) {
+    blockers.push(archBlocker())
+  } else if (Array.isArray(redo?.stages) && redo.stages.length) {
+    stagesNow = redo.stages.filter(Boolean)
+  }
+}
+
 // The ladder is built from the derived map, so it can only be built now. Until
 // this point the loop was aimed at a placeholder rung.
-const execStages = (prior?.stages ?? []).filter(x => x && x.state === 'exec')
+const execStages = stagesNow.filter(isExec)
+// A chain with an AArch32 stage cannot be built from the AArch64-only template, and needs the
+// QEMU core patch that lets TCG create an AArch32 CPU.
+const mixedChain = arch === 'arm32' || execStages.some(x => x.arch === 'aarch32')
+const unconfirmedStages = stagesNow.filter(isUnconfirmed)
+const skippedStages = stagesNow.filter(x => !isExec(x) && !isUnconfirmed(x))
+// Which rung stands for which executable stage, kept past the block below: the token file the
+// analyst wrote is checked against it once the ladder is final.
+let stageRungEntries = [], stagesWithoutRung = []
 if (execStages.length) {
-  stageRungs = execStages.map((x, i) => `${x.name || `stage${i}`}_entry`)
+  const built = buildStageRungs(execStages)
+  if (built.rungs.length) stageRungs = built.rungs
+  stageRungEntries = built.entries
+  stagesWithoutRung = built.dropped
   goals = goalsFor(activeSurface)
   ladderArg = goals.join(',')
-  const skipped = (prior?.stages ?? []).filter(x => x && x.state !== 'exec')
-  log(`[분석] 실행 가능 스테이지 ${execStages.length}개 → 사다리 ${goals.join(' → ')}`)
-  if (skipped.length) {
-    log(`[분석] 건너뛰는 스테이지 ${skipped.length}개: ` +
-        skipped.map(x => `${x.name}(${x.state})`).join(', ') +
-        ` — 각각 우회로 문서화되어야 합니다.`)
+  log(`[분석] 실행 가능 스테이지 ${execStages.length}개 (${stageSummary(execStages)}) → ` +
+      `사다리 ${goals.join(' → ')}`)
+  if (built.dropped.length) {
+    log(`[분석] 칸을 만들지 않은 스테이지: ${built.dropped.join(', ')} — 공통 후단의 칸 이름과 겹칩니다 ` +
+        `(커널은 kernel_entry / kernel_alive 가 맡습니다).`)
   }
-} else if (prior?.arch_supported !== false) {
-  log('[분석] ⚠ 실행 가능 스테이지를 하나도 도출하지 못했습니다. ' +
+  // The rung -> stage mapping, for the run script. A stage with no console string of its
+  // own (an EL3 monitor that prints nothing) is seen only by its entry PC in the trace, and
+  // the script that reads the trace needs to know which rung that PC stands for.
+  if (built.entries.length) {
+    await shell('stage-rungs', 'Analyze', inBash(
+      `cat > ${shq(`${workdir}/stage_rungs.json`)} <<'SBOOT_JSON'\n` +
+      `${JSON.stringify({ schema: 1, rungs: built.entries }, null, 2)}\n` +
+      `SBOOT_JSON`, true), OK_SCHEMA)
+  }
+} else if (!blockers.length) {
+  log(unconfirmedStages.length
+    ? `[분석] ⚠ 실행 가능 스테이지가 없고 unconfirmed ${unconfirmedStages.length}개만 남았습니다 ` +
+      `(${stageSummary(unconfirmedStages)}). 사다리는 자리표시자 한 칸이며, Build 는 진입점이 ` +
+      `확정되지 않았다고 보고해야 합니다 — 추측으로 진입하지 않습니다.`
+    : '[분석] ⚠ 실행 가능 스테이지를 하나도 도출하지 못했습니다. ' +
       '사다리가 자리표시자 한 칸으로 남습니다 — 첫 회차 지문으로 다시 판단하십시오.')
+}
+// An unconfirmed stage is not a bypass candidate - it is a stage nobody has understood yet.
+// Only an encrypted one is skipped, and a skip is documented as the bypass it is.
+if (unconfirmedStages.length && execStages.length) {
+  log(`[분석] 기점 미확정 스테이지 ${unconfirmedStages.length}개: ` +
+      `${unconfirmedStages.map(x => `${x.name}(${x.arch ?? '?'}/${x.origin ?? '?'})`).join(', ')} ` +
+      `— 실행 불가로 두고 재도출 대상입니다. 우회로 문서화하지 않습니다.`)
+}
+if (skippedStages.length) {
+  log(`[분석] 건너뛰는 스테이지 ${skippedStages.length}개: ` +
+      skippedStages.map(x => `${x.name}(${x.state})`).join(', ') +
+      ` — 각각 우회로 문서화되어야 합니다.`)
 }
 
 // static-analyzer may correct setup's surface hint; measurement wins over the hint.
@@ -792,6 +1420,20 @@ if (SURFACES.includes(derivedSurface) && derivedSurface !== activeSurface) {
     OK_SCHEMA)
 }
 
+// No surface: the rung is dropped and `autoboot` is what gets recorded - pending until a
+// round actually reaches the kernel jump without any input of ours, then observed. It is a
+// state of the run, not a rung, so it never enters the ladder.
+let autobootState = activeSurface === 'none' ? 'pending' : 'not_applicable'
+if (activeSurface === 'none') {
+  log('[분석] 표면 없음(none) — 표면 칸을 사다리에서 빼고 autoboot 를 pending 으로 기록합니다. ' +
+      '입력을 기다리며 멈춘 회차가 관측될 때만 BLOCKED_NO_INPUT_PATH 로 정지합니다.')
+  await shell('autoboot-pending', 'Analyze',
+    `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ` +
+    `${shq('부트로더 표면')} ${shq('none — 표면 칸 제외, autoboot: pending')} ` +
+    `${shq('입력 경로가 없다는 도출만으로는 정지하지 않음 (실행해 봐야 입력을 기다리는지 안다)')} || true`,
+    OK_SCHEMA)
+}
+
 if (blockers.length) {
   const [code, detail] = blockers[0]
   await shell('record-blocker', 'Analyze',
@@ -801,7 +1443,98 @@ if (blockers.length) {
   log(`★ 정지 — ${code}: ${detail}`)
   return {
     success: false, stopped: true, stop_reason: code, detail,
-    note: '구조상 목표에 도달할 수 없습니다. 자산을 확보한 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.',
+    note: code === 'BLOCKED_ARCH'
+      ? '도구의 결손입니다 — 이 이미지에서 진입 시그니처를 찾는 도출기가 해당 모양을 아직 모릅니다. ' +
+        '펌웨어가 실행 불가하다는 판정이 아닙니다. 도출기를 보강한 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.'
+      : '구조상 목표에 도달할 수 없습니다. 자산을 확보한 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.',
+  }
+}
+
+// The analyst wrote milestone_tokens.txt BEFORE the stage rungs had names: they come from the
+// map it derived in the same answer (buildStageRungs), and the prompt could only state the
+// rule. A token file whose milestone names are not the rungs of this ladder observes nothing -
+// the run script credits whatever name the file carries, but the loop counts only the ladder's
+// - and the FIRST stage's rung has no other way to be credited (its entry PC is where the
+// machine itself put the CPU). So the file is compared with the exact ladder now; one
+// correction is asked for, and what is still wrong afterwards is said, not assumed fine.
+const firstStageEntry = stageRungEntries.find(e => e.index === 0) ?? null
+
+/* What milestone_tokens.txt says about the ladder. A line with no tab is a token for the
+ * surface rung and is not a milestone name. The names a run could legitimately carry past
+ * the ladder (the tail's own, for a target that stops lower) are not "unknown". */
+function tokenCheckCmd() {
+  const valid = [...new Set(goals.concat(RESERVED_RUNGS))].join(',')
+  return inBash(
+    `TOK=${shq(`${workdir}/milestone_tokens.txt`)}\n` +
+    `if [ ! -s "$TOK" ]; then echo "tokens_file=missing"; exit 0; fi\n` +
+    `echo "tokens_file=present"\n` +
+    `awk -F'\\t' -v valid=${shq(`,${valid},`)} -v first=${shq(firstStageEntry?.rung ?? '')} '\n` +
+    `{ sub(/\\r$/, "") }\n` +
+    `NF >= 2 && $1 != "" {\n` +
+    `  if (index(valid, "," $1 ",") == 0 && !(seen[$1]++)) print "unknown_rung=" $1\n` +
+    `  if (first != "" && $1 == first && $2 != "") has_first = 1\n` +
+    `}\n` +
+    `END { if (first != "") print "first_rung_token=" (has_first ? "yes" : "no") }\n` +
+    `' "$TOK"\n` +
+    `# Report tokens_file from the tokens_file= line, unknown_rungs as the list of every unknown_rung=\n` +
+    `# value (empty when there is none), and first_rung_token as true for first_rung_token=yes, false\n` +
+    `# for first_rung_token=no and null when that line is not printed.`)
+}
+
+/* The problems of a check answer, as sentences - null when the check could not be made. */
+function tokenProblemsOf(r) {
+  if (!r || typeof r.tokens_file !== 'string') return null
+  if (r.tokens_file !== 'present') return ['milestone_tokens.txt 가 없거나 비어 있습니다']
+  const out = []
+  const unknown = (Array.isArray(r.unknown_rungs) ? r.unknown_rungs : []).filter(Boolean)
+  if (unknown.length) out.push(`사다리에 없는 칸 이름: ${unknown.join(', ')}`)
+  if (firstStageEntry && r.first_rung_token === false) {
+    out.push(`첫 스테이지 칸 ${firstStageEntry.rung} 의 토큰 줄이 없습니다 (이 칸은 진입 PC 로 인정되지 않습니다)`)
+  }
+  return out
+}
+
+let tokenProblems = []
+if (stageRungEntries.length) {
+  let tokenAnswer = await shell('milestone-token-check', 'Analyze', tokenCheckCmd(), TOKEN_CHECK_SCHEMA)
+  let found = tokenProblemsOf(tokenAnswer)
+  if (found === null) {
+    log('[분석] ⚠ milestone_tokens.txt 를 사다리와 대조하지 못했습니다 — 칸 이름이 맞는지 확인되지 않았습니다.')
+  } else if (found.length) {
+    log(`[분석] 마일스톤 토큰 파일이 사다리와 맞지 않습니다 — ${found.join(' / ')}. 정확한 칸 이름을 주고 한 번 고치게 합니다.`)
+    await agent(
+      `Run in mode=prior, but ONLY correct ${workdir}/milestone_tokens.txt against the exact ladder.\n` +
+      `target=${target}, soc_family=${socFamily}\n` +
+      `The loop counts exactly these rung names: ${goals.join(', ')}\n` +
+      `Stage rungs, and the stage of ${stageMap} each one stands for:\n` +
+      stageRungEntries.map(e => `  ${e.rung}  <- stage "${e.stage}" (index ${e.index}${e.entry_pc ? `, entry ${e.entry_pc}` : ''})`).join('\n') + '\n' +
+      (stagesWithoutRung.length
+        ? `Stages that have NO rung (the common tail owns the name): ${stagesWithoutRung.join(', ')}\n` : '') +
+      `What the pipeline found wrong: ${found.join(' / ')}\n` +
+      familyContext() +
+      `Rules:\n` +
+      `- A line whose milestone is a stage's name (or any spelling of it) becomes that stage's exact rung\n` +
+      `  name above. Never move a token to a different stage: the string stays with the stage it was\n` +
+      `  located in.\n` +
+      `- A line naming no rung of the ladder and no stage is dropped.\n` +
+      `- ${firstStageEntry ? `The first stage's rung ${firstStageEntry.rung}` : 'The first stage'} needs a token of its own: its first\n` +
+      `  console line, a string you located at a file offset in this firmware. If it prints none, write\n` +
+      `  NO line and say so as 미확정 in STATIC.md - never invent one, and do not borrow another stage's.\n` +
+      `- Change no other file except STATIC.md, where you append (never overwrite) what you changed.\n` +
+      DOC_STYLE,
+      { agentType: 'static-analyzer', schema: ANALYST_SCHEMA, label: 'analyze-tokens', phase: 'Analyze' })
+    tokenAnswer = await shell('milestone-token-recheck', 'Analyze', tokenCheckCmd(), TOKEN_CHECK_SCHEMA)
+    found = tokenProblemsOf(tokenAnswer)
+  }
+  tokenProblems = found ?? []
+  if (tokenProblems.length) {
+    log(`[분석] ★ 경고 — 정정 뒤에도 마일스톤 토큰이 사다리와 맞지 않습니다: ${tokenProblems.join(' / ')}. ` +
+        '맞지 않는 칸은 관측되지 않은 채로 남습니다 (도달 불가 판정이 아니라 관측 수단이 없는 것입니다).')
+    await shell('token-mismatch-decision', 'Analyze',
+      `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('마일스톤 토큰 불일치')} ` +
+      `${shq(tokenProblems.join(' / '))} ` +
+      `${shq('사다리의 칸 이름과 milestone_tokens.txt 가 정정 요청 뒤에도 맞지 않음 — 해당 칸은 관측되지 않은 채 진행')} || true`,
+      OK_SCHEMA)
   }
 }
 
@@ -812,6 +1545,157 @@ log(`[분석] 완료 — 새로 확정한 사실 ${prior?.new_facts_count ?? 0} 
 // =============================================================================
 phase('Build')
 
+// The QEMU tree starts every firmware from the state `init` left it in. A first Build
+// runs on a tree the PREVIOUS firmware may have left behind: its machine copy still
+// registered in hw/arm/, and - worse - one family's core patch still in target/arm when
+// the next family does not want it. qemu_tree.sh reset puts back exactly what the
+// manifest says was touched (never a file it did not record), and everything this
+// firmware needs is applied again below: this family's core patch set, this firmware's
+// machine. A tree that cannot be proven clean is not built on - a build on an unknown
+// base is a result nobody can reproduce.
+const treeReset = await shell('qemu-tree-reset', 'Build',
+  `bash "${PLUGIN}/scripts/qemu_tree.sh" reset; RC=$?\n` +
+  `echo "qemu_tree_exit=$RC"\n` +
+  `# Report exit_code from the qemu_tree_exit= line, noop/restored/removed from the JSON\n` +
+  `# on stdout, and the sentence qemu_tree.sh printed on stderr as error.`,
+  TREE_SCHEMA)
+if (!treeReset || treeReset.exit_code !== 0) {
+  const why = treeReset?.error ||
+    (treeReset ? `qemu_tree.sh reset 가 종료코드 ${treeReset.exit_code} 로 끝났습니다`
+               : 'qemu_tree.sh reset 의 결과를 얻지 못했습니다')
+  await shell('record-tree-blocker', 'Build',
+    `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_ENV ` +
+    `detail=${shq(`QEMU 트리를 되돌리지 못했습니다: ${why}`)} 2>/dev/null || true\n` +
+    `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ` +
+    `${shq(`QEMU 트리 복원 실패로 정지: ${why}`)} 2>/dev/null || true`,
+    OK_SCHEMA)
+  log(`★ 정지 — BLOCKED_ENV: QEMU 트리를 pristine 상태로 되돌리지 못했습니다 — ${why}`)
+  log('    /sboot-rehost:init 으로 환경을 다시 만든 뒤 같은 명령을 다시 실행하십시오 ' +
+      '(워크스페이스는 그대로 재사용됩니다).')
+  return {
+    success: false, stopped: true, stop_reason: 'BLOCKED_ENV', detail: why,
+    note: '이전 펌웨어가 QEMU 트리에 남긴 것을 되돌릴 수 없어, 이 트리 위에 빌드하지 않았습니다. ' +
+          '실행 환경 문제이며 펌웨어 판정이 아닙니다. /sboot-rehost:init 후 같은 명령으로 재개됩니다.',
+  }
+}
+if (treeReset.noop !== true) {
+  log(`[빌드] QEMU 트리 복원 — 되돌림 ${(treeReset.restored ?? []).length}개, ` +
+      `제거 ${(treeReset.removed ?? []).length}개`)
+}
+
+// This family's core patch set, on the tree reset left. Applied here, once, rather than
+// inside the build agent's prompt: it is deterministic, it is idempotent, and a patch that
+// no longer finds its anchor (the QEMU source moved) must stop the run, not be worked
+// around by an agent. The script records each file it touches for the next reset.
+const coreFamily = corePatchFamily()
+const corePatch = await shell('core-patch', 'Build',
+  `bash "${PLUGIN}/scripts/py.sh" patch_qemu_core.py --family ${coreFamily}; RC=$?\n` +
+  `echo "patch_exit=$RC"\n` +
+  `# Report exit_code from the patch_exit= line and the script's own output as output.`,
+  { type: 'object',
+    properties: { exit_code: { type: 'integer' }, output: { type: ['string', 'null'] } },
+    required: ['exit_code'] })
+if (!corePatch || corePatch.exit_code !== 0) {
+  const why = corePatch ? `종료코드 ${corePatch.exit_code}: ${String(corePatch.output ?? '').slice(0, 300)}`
+                        : '결과를 얻지 못했습니다'
+  await shell('record-core-blocker', 'Build',
+    `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
+    `detail=${shq(`patch_qemu_core.py --family ${coreFamily} 실패: ${why}`)} 2>/dev/null || true`,
+    OK_SCHEMA)
+  log(`★ 정지 — BLOCKED_BUILD: QEMU 코어 패치(${coreFamily})를 적용하지 못했습니다 — ${why}`)
+  return {
+    success: false, stopped: true, stop_reason: 'BLOCKED_BUILD', detail: why,
+    note: '코어 패치는 앵커가 정확히 하나일 때만 적용됩니다 (QEMU 소스가 달라졌을 수 있습니다). ' +
+          '추측으로 고치지 않습니다. 원문 그대로 확인해 주세요.',
+  }
+}
+log(`[빌드] QEMU 코어 패치 세트 ${coreFamily} 적용 (계열 ${familyName})`)
+
+// What the boot medium is. The profile used to say UFS for every device of a family, and
+// that is a guess - a device tree carries a UFS host node whether or not the board uses
+// one. Before the first round only the device trees are evidence (the container embeds
+// one); the first bootloader log decides, and the loop asks again then.
+let mediumKind = 'unknown'      // what the medium and the machine were last built for
+let mediumBasis = 'none'
+let mediumTried = 0             // log-based detections attempted so far
+const HOST_LINE_RE = '^([0-9]+(\\.[0-9]+)?[[:space:]]+)?qemu-system-[A-Za-z0-9_-]+: '
+
+/* The shell lines that cut a console down to the guest's own lines, QEMU's host diagnostics
+ * removed. `-a`: a console is not text - a guest prints NULs and bytes that are not UTF-8,
+ * and grep without it either prints nothing (the invoked grep skips binary input) or a
+ * "Binary file matches" notice instead of the lines. Either way the filtered copy would be
+ * empty or a notice, and the next step would read that as "the bootloader said nothing":
+ * medium detection would fall back to the device tree and the memory-dump plan would never
+ * be found, with no sign that the filter was the failure. LC_ALL=C keeps every byte a
+ * character, so an invalid sequence cannot make the match itself fail. Exit 1 (no line
+ * left: the console was all host lines) is an answer; above 1 is the filter failing, and
+ * that is said, never swallowed. `$GRC` is the filter's exit code, for the caller. */
+function guestLinesCmd(src, dst) {
+  return `LC_ALL=C grep -a -v -E ${shq(HOST_LINE_RE)} "${src}" > "${dst}"; GRC=$?\n` +
+         `if [ "$GRC" -gt 1 ]; then : > "${dst}"; echo "guest_filter=failed grep_exit=$GRC (콘솔에서 게스트 줄을 가려내지 못했습니다)" >&2; fi\n`
+}
+
+/* detect_medium.py over every device tree we have (a staged *.dtb, or the container
+ * itself, which carries one) and, when asked, a bootloader console: a given file, or
+ * 'latest' for the newest console an earlier run of this workspace left behind (a
+ * resumed workspace need not forget what its last log said). QEMU host lines are taken
+ * out first: we printed them, and a line of ours naming a storage kind would be evidence
+ * about our own machine. */
+function detectMediumCmd(consoleSpec) {
+  return inBash(
+    `WD=${shq(workdir)}\n` +
+    `set -- --dtb ${shq(bootloader_path)}\n` +
+    `for f in "$WD"/fw/*.dtb "$WD"/02_unpacked/*.dtb; do [ -f "$f" ] && set -- "$@" --dtb "$f"; done\n` +
+    (consoleSpec
+      ? (consoleSpec === 'latest'
+          ? `CON=$(ls -t "$WD"/07_logs/console_[0-9]*.txt 2>/dev/null | head -n 1)\n`
+          : `CON=${shq(consoleSpec)}\n`) +
+        `GUEST="$WD/07_logs/.guest_for_detect.txt"\n` +
+        `if [ -n "$CON" ] && [ -s "$CON" ]; then\n` +
+        guestLinesCmd('$CON', '$GUEST') +
+        // The medium is then decided from the device tree alone: that is a weaker basis than
+        // the bootloader's own log, and it is said here rather than left to look like "the
+        // log had nothing" (the answer's `basis` says it too).
+        `  if [ ! -s "$GUEST" ]; then echo "guest_filter=empty: $CON 에서 게스트 줄이 남지 않았습니다 — 부트로더 로그 없이 장치 트리만으로 판정합니다" >&2; fi\n` +
+        `  set -- "$@" --bootloader-log "$GUEST"\n` +
+        `fi\n`
+      : '') +
+    `bash "${PLUGIN}/scripts/py.sh" detect_medium.py "$@"\n` +
+    (consoleSpec ? `rm -f "$GUEST"\n` : ''))
+}
+
+/* The detection, as a derived fact in STATIC.md (honesty rule 6: a fact only in an
+ * answer reaches nobody). Appended, never rewritten; the time is the shell's own. */
+function recordMediumCmd(label, m) {
+  const lines = [
+    '', `### 부팅 매체 판정 (${label}) — detect_medium.py`, '',
+    `- hci_kind: ${m.hci_kind} (근거 ${m.basis ?? '?'}, 확신 ${m.confidence ?? '?'})`,
+    `- 이유: ${m.reason ?? ''}`,
+    ...(m.evidence ?? []).slice(0, 20).map(e => `  - ${e}`),
+    ...(m.notes ?? []).map(n => `- 비고: ${n}`),
+  ]
+  return `printf '%s\\n' ${lines.map(shq).join(' ')} "- 시각: $(date +%Y-%m-%dT%H:%M:%S%z)" ` +
+         `>> "${staticDoc}"`
+}
+
+const medium0 = await shell('detect-medium', 'Build', detectMediumCmd('latest'), MEDIUM_SCHEMA)
+if (medium0?.hci_kind) {
+  mediumKind = medium0.hci_kind
+  mediumBasis = medium0.basis ?? 'none'
+  if (mediumBasis === 'bootloader_log') mediumTried = 1
+  await shell('record-medium', 'Build', recordMediumCmd(
+    mediumBasis === 'bootloader_log' ? 'Build 전 — 이전 실행의 부트로더 로그' : 'Build 전 — 장치 트리',
+    medium0), OK_SCHEMA)
+  log(`[빌드] 부팅 매체 ${mediumKind} (근거 ${mediumBasis}, 확신 ${medium0.confidence ?? '?'})` +
+      (mediumKind === 'unknown' ? ' — 미확정: 첫 부트로더 로그가 정합니다' : ''))
+} else {
+  log('[빌드] ⚠ detect_medium.py 의 결과를 얻지 못했습니다 — 매체 종류를 미확정으로 둡니다.')
+}
+
+// Warnings build_lu.py raised on the last build (an undecided medium, a zero entry with
+// no size, duplicate names). Each is a premise nobody derived; the supervisor reads them.
+let buildWarnings = []
+
 /* Build the machine. Called once before the loop, and again when the supervisor
  * judges that the stop point lives in this layer rather than in the loop.
  *
@@ -821,6 +1705,8 @@ phase('Build')
  * the symptom. `diagnosis` is the supervisor's finding that sends us back here. */
 async function buildMachine(diagnosis) {
   const again = diagnosis != null
+  const mediumFlag = mediumKind === 'emmc' || mediumKind === 'ufs' ? ` --medium ${mediumKind}` : ''
+  const machineFile = `hw/arm/${machine.replace(/-/g, '_')}.c`
   return agent(
   (again
     ? `REBUILD. The loop could not fix this from inside, so the machine premise ` +
@@ -832,55 +1718,99 @@ async function buildMachine(diagnosis) {
       `bypass entry to bypasses.md if the change is a bypass.\n\n`
     : '') +
   `Generate the machine source, integrate it into QEMU and build.\n` +
-  `model=${model}, machine name=${machine}, target=${target}\n\n` +
+  `model=${model}, machine name=${machine}, target=${target}\n` +
+  `Stages (${stageMap}, schema v2): ${stageSummary(stagesNow) || '(none derived)'}\n` +
+  `Boot medium: ${mediumKind} (basis ${mediumBasis})\n` +
+  familyContext() + `\n` +
   `1. Record the phase: bash "${PLUGIN}/scripts/journal.sh" "${workdir}" phase ${again ? '"Rebuild"' : '"Build"'}\n` +
-  (arch === 'arm32'
-    ? `★ This bootloader is AArch32. templates/machine_full.c.tmpl models an AArch64\n` +
-      `   machine and would produce a wrong machine rather than a failure, so do\n` +
-      `   NOT use it. Author the machine for AArch32 from the derived facts\n` +
-      `   (exception-vector entry, CP15 MMU/cache setup, 16550-style UART at the\n` +
-      `   derived base, DRAM covering the load address). If you cannot do that\n` +
-      `   from derived facts alone, report build_ok=false saying an AArch32\n` +
-      `   machine template is missing - do not guess.\n`
-    : '') +
-  `★ STAGE PLACEMENT. Load the container ONCE and memcpy each executable stage\n` +
-  `   to its own load base, exactly as ${stageMap} records them.\n` +
-  `   Do not carve the file, and do not load a stage the map marked encrypted.\n` +
+  (mixedChain
+    ? `★ This chain has AArch32 stages. templates/machine_full.c.tmpl models ONE AArch64 CPU\n` +
+      `   and would produce a wrong machine rather than a failure, so do NOT use it. Start\n` +
+      `   from templates/machine_mixed_arch.c.tmpl: it is STRUCTURE ONLY (which CPU is\n` +
+      `   created first, the interrupt controller, the handoff between the AArch32 and the\n` +
+      `   AArch64 CPU, memory, shadow windows over the peripherals, a patch-ledger engine)\n` +
+      `   and every chip value in it is a {{PLACEHOLDER}}. Fill each one from STATIC.md and\n` +
+      `   stage_map.json - and ONLY from those. A value not derived yet stays a comment\n` +
+      `   ("undetermined - confirmed at step N"), never a plausible number.\n` +
+      `   examples/a136u-mt6833/ shows what a filled machine looked like for ONE device.\n` +
+      `   Read it for structure; its values are not borrowable - not an address, not an\n` +
+      `   offset, not a patch. The family runbook above says in what order to bring a\n` +
+      `   machine of this kind up. The core patch it needs (an AArch32 CPU under TCG) is\n` +
+      `   already applied by the pipeline (--family ${coreFamily}); do not apply it again.\n` +
+      `   If you cannot fill the template from derived facts alone, report build_ok=false\n` +
+      `   saying which values are missing - do not guess.\n`
+    : `★ Single-architecture chain: templates/machine_full.c.tmpl models it. The core patch\n` +
+      `   set is already applied by the pipeline (--family ${coreFamily}).\n`) +
+  `★ STAGE PLACEMENT. Place each executable stage as ${stageMap} records it, by its origin:\n` +
+  `   - origin "container": load the container ONCE and memcpy the stage to its load base.\n` +
+  `     Do not carve the file, and do not load a stage the map marked encrypted or unconfirmed.\n` +
+  `   - origin "medium": the machine does NOT place it. An earlier stage reads it from the\n` +
+  `     boot medium and loads it itself; copying it in would skip the firmware's own read.\n` +
+  `   - origin "handoff": entered by the previous stage's own code (a monitor call, a warm\n` +
+  `     reset). The machine neither loads it nor jumps to it; it models what that code needs.\n` +
+  `   Do not assume the chain lives in one container - the map says where each stage is.\n` +
   `★ ENTRY_PC is not LOAD_BASE. File offset 0 is the container header: entering\n` +
   `   there executes header bytes as instructions and traps on the first word.\n` +
-  `   Use the first stage's derived entry. If it is undetermined, report\n` +
-  `   build_ok=false and say so - do NOT fall back to the load address, which\n` +
-  `   costs several rounds and two rebuilds to undo.\n` +
-  `★ EXCEPTION LEVEL comes from the stage itself: whichever vbar_el* its entry\n` +
-  `   stub writes is the level it expects, and stage_map.json records that.\n` +
-  `   Set has_el3 from it. Do NOT default either way - a first stage that writes\n` +
-  `   vbar_el3 needs EL3, and the opposite default breaks it silently.\n` +
-  `★ SKIP REDIRECT. For each encrypted stage, redirect the previous stage's\n` +
+  `   Use the first stage's derived entry_pc (absolute, in the map). If it is\n` +
+  `   undetermined (the stage is unconfirmed, entry_pc is null), report build_ok=false and\n` +
+  `   say so - do NOT fall back to the load address, which costs several rounds and two\n` +
+  `   rebuilds to undo.\n` +
+  `★ CPU STATE comes from the stage itself, per stage arch. An AArch64 stage: whichever\n` +
+  `   vbar_el* its entry stub writes is the exception level it expects, and stage_map.json\n` +
+  `   records that; set has_el3 from it. An AArch32 stage: its arch and entry instruction\n` +
+  `   set (entry_isa) are in the map, and the mode its start-up code sets is in STATIC.md;\n` +
+  `   if entry_isa is null do not set the Thumb bit by assumption. Do NOT default either\n` +
+  `   way - a first stage that writes vbar_el3 needs EL3, and the opposite default breaks\n` +
+  `   it silently.\n` +
+  `★ SKIP REDIRECT. For each ENCRYPTED stage, redirect the previous stage's\n` +
   `   entry to the next executable stage's entry, per the skip plan in STATIC.md.\n` +
   `   Record each as a four-field bypass. Never synthesise a value to stand in\n` +
   `   for a skipped stage - if a later stage needs one, that is a finding.\n` +
-  `★ The machine must not create console input. No function may fill the RX\n` +
-  `   buffer except the chardev receive callback; the interrupt pattern and the\n` +
-  `   command come from scripts/uart_harness.py outside QEMU.\n` +
+  `★ The machine must not create console input, and must not create console TEXT. No\n` +
+  `   function may fill the RX buffer except the chardev receive callback; the interrupt\n` +
+  `   pattern and the command come from scripts/uart_harness.py outside QEMU. The one\n` +
+  `   place the machine writes to the UART is the single TX path; QEMU's own diagnostics\n` +
+  `   go through info_report / warn_report (stderr), never printf.\n` +
   `2. Fill ` +
-  `${arch === 'arm32' ? '(no AArch32 template yet - see above)'
-                      : 'templates/machine_full.c.tmpl plus templates/storage_hci.c.tmpl'} ` +
+  `${mixedChain ? 'templates/machine_mixed_arch.c.tmpl'
+                : 'templates/machine_full.c.tmpl' +
+                  (mediumKind === 'emmc' ? '' : ' plus templates/storage_hci.c.tmpl')} ` +
   `with values derived in STATIC.md and write ` +
   `${workdir}/06_machine/machine_full.c.\n` +
   `   Never invent a value that was not derived. Mark undetermined slots with a ` +
   `   comment instead of guessing.\n` +
+  `   The storage model follows the MEDIUM: ${mediumKind === 'emmc'
+      ? 'eMMC, so model the eMMC controller (MSDC/SDHCI) and do NOT use storage_hci.c.tmpl, ' +
+        'which is a UFS host controller'
+      : mediumKind === 'ufs' ? 'UFS, so storage_hci.c.tmpl applies'
+      : 'undecided - model nothing the evidence does not support, and say 미확정'}.\n` +
   `3. Synthesise the boot medium the bootloader reads the next stage from:\n` +
-  `   bash "${PLUGIN}/scripts/py.sh" build_lu.py "${workdir}" --out ${workdir}/fw/lu0.img\n` +
+  `   bash "${PLUGIN}/scripts/py.sh" build_lu.py "${workdir}" --out ${workdir}/fw/lu0.img${mediumFlag}\n` +
   `   Its GPT partition names must be the ones derived from the bootloader's own\n` +
   `   strings. A name we invented is a partition the firmware will never find.\n` +
-  `   bash "${PLUGIN}/scripts/py.sh" patch_qemu_core.py  (idempotent SMC core patch)\n` +
+  `   Set "medium" in ${workdir}/lu_manifest.json to ${mediumKind === 'emmc' || mediumKind === 'ufs'
+      ? `"${mediumKind}"` : 'nothing (leave the key out while it is undecided)'}. The image keeps the\n` +
+  `   name fw/lu0.img whatever the medium: the run script and the machine look it up by that.\n` +
+  `   Report every warning_* key build_lu.py prints (an undecided medium, a zero entry with\n` +
+  `   no size, duplicate names) in build_warnings, verbatim.\n` +
   (target === 'F1' ? ''
-    : `   bash "${PLUGIN}/scripts/py.sh" patch_kernel.py ${workdir}/fw/Image ${workdir}/fw/Image.patched\n` +
-      `   patch_kernel.py refuses to apply on a pre-image mismatch - report that as is.\n`) +
-  `4. Copy it into the QEMU tree as hw/arm/${machine.replace(/-/g, '_')}.c and register\n` +
+    : `   Kernel patch sites exist only if the analyst derived them (${workdir}/kernel_patch_sites.json).\n` +
+      `   If that file is there:\n` +
+      `   bash "${PLUGIN}/scripts/py.sh" patch_kernel.py ${workdir}/fw/Image ${workdir}/fw/Image.patched ` +
+      `${workdir}/kernel_patch_sites.json\n` +
+      `   patch_kernel.py refuses to apply on a pre-image mismatch - report that as is. If the\n` +
+      `   file is not there there is nothing to patch: do not call it, and do not write an\n` +
+      `   empty table. The bootloader reads the kernel from the MEDIUM, so a patched file only\n` +
+      `   reaches the boot if the medium is built from it - that is an image modification\n` +
+      `   (kind modified, bypass type I) and bypasses.md must say so.\n`) +
+  `4. Copy it into the QEMU tree as ${machineFile} and register\n` +
   `   it in hw/arm/meson.build. That exact name matters: every later round syncs\n` +
   `   the workspace source to the tree with scripts/sync_machine.sh, which finds\n` +
-  `   the target by that name. Then\n` +
+  `   the target by that name. Record what you touched, so the next firmware's Build can\n` +
+  `   put the tree back (only the files you actually edited or added; the script decides\n` +
+  `   modified-or-added from the pristine tarball and exits 3 if it cannot - report that):\n` +
+  `   bash "${PLUGIN}/scripts/qemu_tree.sh" record hw/arm/meson.build ${machineFile}\n` +
+  `   (add hw/arm/Kconfig if you edited it). Then\n` +
   `   bash "${PLUGIN}/scripts/sync_machine.sh" "${workdir}" ${machine}\n` +
   `   cd ~/qemu-build/qemu-10.2.2/build && ninja qemu-system-aarch64\n` +
   `5. A build error must be reported verbatim with build_ok=false. Never guess a fix.\n` +
@@ -895,6 +1825,10 @@ async function buildMachine(diagnosis) {
 }
 
 const built = await buildMachine(null)
+buildWarnings = Array.isArray(built?.build_warnings) ? built.build_warnings : []
+if (buildWarnings.length) {
+  log(`[빌드] 매체 합성 경고 ${buildWarnings.length}건: ${buildWarnings.join(' / ')}`)
+}
 
 if (built && built.build_ok === false) {
   await shell('record-build-blocker', 'Build',
@@ -906,6 +1840,92 @@ if (built && built.build_ok === false) {
     detail: built.build_error,
     note: '빌드 에러는 추측으로 고치지 않습니다. 원문 그대로 확인해 주세요.',
   }
+}
+
+/* Where the kernel log lives in RAM, from the bootloader's OWN console of round `n`.
+ * The reservation is printed at run time (a table of reserved ranges, the kernel
+ * command line it builds), so no static analysis sees it - and the number is never typed
+ * here or anywhere: memdump_observe.py derive takes it from the line and a conflict
+ * between sources is refused, not guessed at. Our own host lines are taken out first (a
+ * line of ours naming a range is not the bootloader saying it). A plan without a ring
+ * capacity is not written: the sampling interval is derived from it, and "assume the
+ * whole region" would stretch it past what the ring can hold. */
+function derivePlanCmd(n) {
+  return inBash(
+    `WD=${shq(workdir)}\n` +
+    `PLAN="$WD/memdump_plan.json"\n` +
+    `if [ -s "$PLAN" ]; then echo "plan_status=present"; cat "$PLAN"; exit 0; fi\n` +
+    `CON="$WD/07_logs/console_${n}.txt"\n` +
+    `if [ ! -s "$CON" ]; then echo "plan_status=none"; echo "reason: console_${n}.txt is not there"; exit 0; fi\n` +
+    `GUEST="$WD/.memdump_guest.tmp"; CAND="$WD/.memdump_plan.candidate.json"; ERR="$WD/.memdump_derive.err"\n` +
+    guestLinesCmd('$CON', '$GUEST') +
+    // A filter that failed, or left nothing, is not "this console names no ring": the plan
+    // stays off either way, but the reason says which it was.
+    `if [ "$GRC" -gt 1 ]; then echo "plan_status=none"; echo "reason: 콘솔에서 게스트 줄을 가려내지 못했습니다 (grep 종료코드 $GRC)"; rm -f "$GUEST"; exit 0; fi\n` +
+    `if [ ! -s "$GUEST" ]; then echo "plan_status=none"; echo "reason: console_${n}.txt 에 게스트 줄이 없습니다 (전부 QEMU 호스트 줄)"; rm -f "$GUEST"; exit 0; fi\n` +
+    `rm -f "$CAND"\n` +
+    `if bash "${PLUGIN}/scripts/py.sh" memdump_observe.py derive --bootloader-log "$GUEST" ` +
+    `--cmdline-file "$GUEST" --out "$CAND" >/dev/null 2>"$ERR"; then\n` +
+    `  if grep -Eq '"region_size": *[1-9]' "$CAND" && grep -Eq '"console_size": *[1-9]' "$CAND"; then\n` +
+    `    mv "$CAND" "$PLAN"; echo "plan_status=derived"; cat "$PLAN"\n` +
+    `  else\n` +
+    `    echo "plan_status=none"\n` +
+    `    echo "reason: a region was found but not its console_size - no plan written (the ring capacity is not guessed)"\n` +
+    `  fi\n` +
+    `else\n` +
+    `  echo "plan_status=none"; echo "reason: $(tail -n 1 "$ERR" 2>/dev/null)"\n` +
+    `fi\n` +
+    `rm -f "$GUEST" "$CAND" "$ERR"\n` +
+    `# Report present=true for plan_status=present or derived, derived=true only for\n` +
+    `# derived, plan = the JSON printed (null when none), reason = the reason line.`)
+}
+
+/* The static-analyzer's escalation: derive what is actually executing at the originating
+ * exception, and WRITE IT DOWN in STATIC.md - the classifier and the fixers read that
+ * table, not the analyst's answer. `focus` narrows the question (a hypothesis that needs
+ * deriving rather than fixing); `tag` keeps the labels of a second escalation in the
+ * same round apart from the first. Returns the analyst's answer and the table as the
+ * script measured it - the number of rows it ADDED, not the number the analyst claims. */
+async function runEscalation(round, goal, obs, tag, focus) {
+  const esc = await agent(
+    `Run in mode=escalation. Round ${round}, goal ${goal}.\n` +
+    `The run is stalled or the stop point is unrecognised.\n` +
+    `Fingerprint: ${fingerprintText(obs)}\n` +
+    `Originating exception block: ${obs?.origin_block}\n` +
+    `Summary log: ${obs?.summary}\nFull trace: ${obs?.trace}\n` +
+    channelsText(obs, round) +
+    familyContext() + `\n` +
+    (focus ? `FOCUS: ${focus}\n\n` : '') +
+    `Start from the ORIGINATING exception, not from the last FAR in the trace. ` +
+    `Under a nested abort the handler faults on its own context save and FAR ` +
+    `walks for millions of iterations; that address is a consequence of the ` +
+    `recursion, and deriving a mechanism for it produces a stop point that ` +
+    `cannot be fixed because it was never the cause.\n` +
+    `Derive what is actually executing at that address, who called it, or where ` +
+    `the value comes from. Disassemble; do not guess.\n\n` +
+    `THEN WRITE WHAT YOU FOUND DOWN. Append a row to the "## 도출된 정지점" table ` +
+    `in ${staticDoc} - one accumulating record for this firmware. A finding that ` +
+    `stays in your answer reaches nobody: the classifier and the fixers read that ` +
+    `table, so an unwritten fact is the same as no fact.\n` +
+    `Columns: signature | observation | mechanism with evidence | owning fixer | ` +
+    `change to try. Owning fixer must be one of ${KNOWN_FIXERS.join(', ')}.\n` +
+    `If the mechanism is still undetermined, write no row. A row without a ` +
+    `derived mechanism is a guess, and a guessed row sends a fixer down a wrong ` +
+    `branch - honesty rule 1.`,
+    { agentType: 'static-analyzer', schema: ANALYST_SCHEMA,
+      label: `escalate-${round}${tag}`, phase: 'Loop' }
+  )
+  // Measure what was actually written rather than trusting the reported count.
+  // A self-reported number cannot be contradicted, so re-deriving the same
+  // address would count as "new" every round and exhaustion never arrives.
+  const measured = await shell(`derived-${round}${tag}`, 'Loop',
+    `bash "${PLUGIN}/scripts/py.sh" derived_facts.py "${workdir}"\n` +
+    `# Move old evidence prose to 08_docs/ once the record gets large, keeping\n` +
+    `# every derived ROW in the table. The analyst re-reads this file each\n` +
+    `# escalation, so unbounded growth makes every later round cost more.\n` +
+    `bash "${PLUGIN}/scripts/py.sh" static_rotate.py "${workdir}" >/dev/null 2>&1 || true`,
+    DERIVED_SCHEMA)
+  return { esc, measured }
 }
 
 // =============================================================================
@@ -928,6 +1948,25 @@ let starvedRetries = 0
 // gate below flicker.
 let storageVerdict = 'unknown'
 let storageSeenAt = null
+// Rungs the run actually OBSERVED - a milestone the run script credited after the
+// provenance gate - across every round. `reached_goals` is this and nothing else. It used
+// to be "everything below the goal index", which reports a rung nobody saw: the loop may
+// step over one whose evidence it cannot see (a stage with no console string of its own
+// is seen only by its entry PC) as soon as a higher rung is observed. Those are listed
+// apart, as passed over.
+const observedRungs = new Set()
+const passedOverRungs = new Set()
+// The round that cleared the last rung and its observation: what Verify measures (its
+// trace, its console, its kernel log).
+let reachedObs = null
+let reachedRound = 0
+// What kernel_alive rests on, as the record of the round that cleared it: the channel, and
+// whether the kernel banner was observed / not observed / not verified (see aliveBanner).
+let kernelAliveBasis = null
+// Consecutive rounds observed waiting for input while no input path is known.
+let inputWaitRounds = 0
+// How many times the region has been tried (see memdumpPlanKnown).
+let memdumpAttempts = 0
 
 while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
   const goal = goals[goalIndex]
@@ -938,7 +1977,7 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
   // relays that document: it never assembles `stop` itself, so the stop backstop
   // cannot be weakened by a transcription slip.
   const obs = await shell(`run-${round}`, 'Loop',
-    `TIMEOUT=${RUN_TIMEOUT} ` +
+    `${MAX_EXCEPTIONS > 0 ? `MAX_EXCEPTIONS=${MAX_EXCEPTIONS} ` : ''}TIMEOUT=${RUN_TIMEOUT} ` +
     `bash "${PLUGIN}/scripts/run_round.sh" "${workdir}" ${machine} ${round} ` +
     `${shq(goal)} ${shq(ladderArg)} ${shq(bootloader_path)} help ${shq(activeSurface)}\n` +
     `\n# This prints ONE observation document, also saved to ${workdir}/observation.json.\n` +
@@ -946,6 +1985,16 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
     `# stop and stop_reason, which the pipeline enforces against your route.`,
     RUN_SCHEMA)
 
+  // What this round observed. A round that did not run observed nothing; a console the
+  // provenance gate voided (injected) arrives with an empty list, so nothing is credited
+  // for text we printed ourselves.
+  const newlyObserved = []
+  if (obs && obs.run_ok !== false) {
+    const seen = obs.milestones_reached?.length ? obs.milestones_reached : [obs.milestone ?? 'none']
+    for (const g of seen) {
+      if (goals.includes(g) && !observedRungs.has(g)) { observedRungs.add(g); newlyObserved.push(g) }
+    }
+  }
   // A round that did not actually run is not evidence about the firmware. Left
   // as an ordinary round it produces a perfectly stable all-zero fingerprint,
   // which the stop conditions correctly read as a stall and then as EXHAUSTED -
@@ -994,7 +2043,9 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
       OK_SCHEMA)
     roundLog.push({ round, goal, category: 'qemu_abort', fixer: GENERAL_FIXER,
                     change_key: fix.change_key, rationale: fix.rationale })
-    round++
+    // No `round++` here: the loop head advances the counter. Incrementing it as well
+    // skipped a number after every qemu_abort - the round log read 4, 6, 7 - and a
+    // number nobody ran is a snapshot and a log file that do not exist.
     continue
   }
 
@@ -1065,7 +2116,152 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
       (obs?.injected ? ' ★ 자가주입 감지' : '') +
       ` · 입력: ${obs?.prompt_seen ? '프롬프트 관측' : '프롬프트 미관측'}` +
       `${obs?.rx_reported ? `, 펌웨어가 읽은 바이트 ${obs?.rx_served ?? '?'}` : ''}` +
-      (obs?.timeout_bound === true ? ' ★ 타임아웃 한계 (더 돌리면 더 나옴)' : ''))
+      (obs?.timeout_bound === true ? ' ★ 타임아웃 한계 (더 돌리면 더 나옴)' : '') +
+      (obs?.channels?.kernel_lines > 0
+        ? ` · 커널 채널 ${obs.channels.kernel_lines} 줄(마지막 커널 시각 ${obs?.kernel_last_time ?? '?'}s, ` +
+          `고유 ${obs?.kernel_uniq ?? '?'} 줄)`
+        : '') +
+      (obs?.early_exit ? ' ★ 예외 수 한계로 조기 종료' : ''))
+  // Loss between memory dumps is reported, not hidden: a gap in the kernel log is a gap
+  // in what we saw, and a rung that depends on a line in it may have been missed.
+  if (obs?.kernel?.gaps?.count > 0) {
+    log(`[루프] 회차 ${round}: 커널 로그 유실 의심 ${obs.kernel.gaps.count} 구간, ` +
+        `합 ${obs.kernel.gaps.total_s}s / ${obs.kernel.gaps.span_s}s (메모리 덤프 사이의 공백 — ` +
+        `게스트가 한 말이 아니라 우리가 못 본 구간입니다)`)
+  }
+  if (obs?.guest_reset_signal === true) {
+    log(`[루프] 회차 ${round}: ★ 커널 점프 직후 리셋/워치독 블록 접근 신호 — 가설 guest_reset_after_jump ` +
+        `(미확정). 분류기에 후보로 넘깁니다.`)
+  }
+
+  // --- derived from this round, not from the firmware image ---------------------------
+  // The bootloader's own console says things no static analysis can: whether the storage
+  // it initialised is eMMC or UFS, and where it reserved the ring the kernel logs into.
+
+  // (1) Waiting for input with no input path. With no surface derived the run goes on
+  // regardless; only a round OBSERVED parked on the console, with nothing new reached, round
+  // after round, ends it - and then the stop is a measurement, not a derivation.
+  if (activeSurface === 'none' && !observedRungs.has('kernel_entry')) {
+    if (newlyObserved.length === 0 && waitingForInput(obs)) inputWaitRounds += 1
+    else inputWaitRounds = 0
+    if (inputWaitRounds >= INPUT_WAIT_ROUNDS) {
+      const detail =
+        `입력 경로가 없다고 도출된 부트로더(autoboot)가 ${inputWaitRounds} 회차 연속으로 입력을 기다리는 ` +
+        `것이 관측됨 — 콘솔 수신 경로 폴링 ${obs?.rx_polls ?? '?'} 회, 예외 ${obs?.exceptions ?? '?'}건, ` +
+        `새로 도달한 칸 없음. ` +
+        `표면이 없다는 도출이 틀렸거나, 입력이 필요한 단계에서 멈춘 것입니다`
+      await shell(`record-input-blocker-${round}`, 'Loop',
+        `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_NO_INPUT_PATH ` +
+        `detail=${shq(detail)}\n` +
+        `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ${shq(`하드 블로커 BLOCKED_NO_INPUT_PATH: ${detail}`)}`,
+        OK_SCHEMA)
+      log(`★ 정지 — BLOCKED_NO_INPUT_PATH (회차 ${round}): ${detail}`)
+      stopped = true; stopReason = 'BLOCKED_NO_INPUT_PATH'
+      break
+    }
+  } else {
+    inputWaitRounds = 0
+  }
+
+  // (2) Autoboot is observed the moment a round reaches the kernel jump with no command of
+  // ours having been sent: the surface was never needed. Until then it stays pending.
+  if (autobootState === 'pending' && observedRungs.has('kernel_entry')) {
+    autobootState = 'observed'
+    log(`[루프] 회차 ${round}: autoboot 관측 — 입력 명령 없이 커널 점프(kernel_entry)에 도달했습니다.` +
+        (obs?.rx_reported && Number(obs?.rx_served ?? 0) > 0
+          ? ` 단, 펌웨어가 하니스가 보낸 바이트 ${obs.rx_served}개를 읽었습니다 — 입력이 전혀 없었다는 뜻은 아닙니다.`
+          : ''))
+    await shell(`autoboot-observed-${round}`, 'Loop',
+      `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('autoboot')} ` +
+      `${shq('pending → observed')} ` +
+      `${shq(`회차 ${round} 에서 kernel_entry 도달 (보낸 명령 ${obs?.command_sent ? '있음' : '없음'}` +
+             `${obs?.rx_reported ? `, 펌웨어가 읽은 하니스 바이트 ${obs?.rx_served ?? '?'}` : ''})`)} || true`,
+      OK_SCHEMA)
+  }
+
+  // (3) The memory-dump region. Tried when a round brought something new (the reservation
+  // is printed on the way to the kernel jump) and never once a plan exists. A kernel that
+  // logs only into RAM looks like a silent UART, and without the plan the channel that
+  // can see it stays off.
+  if (!memdumpPlanKnown && target !== 'F1' && Number(obs?.console_bytes ?? 0) > 0 &&
+      (memdumpAttempts === 0 || newlyObserved.length > 0)) {
+    memdumpAttempts += 1
+    const plan = await shell(`memdump-plan-${round}`, 'Loop', derivePlanCmd(round), PLAN_SCHEMA)
+    if (plan?.present === true) memdumpPlanKnown = true
+    if (plan?.derived === true) {
+      log(`[루프] 회차 ${round}: 메모리 덤프 영역 도출 — ${JSON.stringify(plan.plan ?? {})} ` +
+          `(다음 회차부터 커널 로그를 RAM 에서 읽습니다)`)
+      await agent(
+        `Record a derived fact. ${workdir}/memdump_plan.json was just written by ` +
+        `scripts/memdump_observe.py derive from the bootloader's own console of round ${round}.\n` +
+        `Plan: ${JSON.stringify(plan.plan ?? {})}\n` +
+        `Append to ${staticDoc} (never overwrite it) a short section "메모리 덤프 채널": where the ` +
+        `kernel log lives in RAM (region, size, ring capacity), the evidence line it came from ` +
+        `QUOTED VERBATIM (it is in the plan's "evidence" field), and what follows from it - the ` +
+        `UART may stay silent while the kernel runs, the host reads the ring out of RAM instead, ` +
+        `and silence is not failure. Do not re-derive and do not change the plan file; if the ` +
+        `evidence line does not support the numbers, say so in the section and in your answer.\n` +
+        familyContext() + DOC_STYLE,
+        { agentType: 'static-analyzer', schema: OK_SCHEMA, label: `memdump-evidence-${round}`, phase: 'Loop' })
+    } else if (plan && plan.present !== true && plan.reason) {
+      log(`[루프] 회차 ${round}: 메모리 덤프 영역을 아직 도출하지 못했습니다 — ${plan.reason}`)
+    }
+  }
+
+  // (4) The boot medium, once the bootloader's log can speak to it. The first answer came
+  // from device trees alone and the log outranks them: a DTB-only answer, or "unknown", that
+  // the log then contradicts means the machine and the medium were BUILT on a wrong premise.
+  // That is the build layer, so it is rebuilt - not patched by a fixer.
+  if (mediumBasis !== 'bootloader_log' && Number(obs?.console_bytes ?? 0) > 0 &&
+      (mediumTried === 0 || newlyObserved.length > 0)) {
+    mediumTried += 1
+    const m = await shell(`detect-medium-${round}`, 'Loop',
+      detectMediumCmd(`${workdir}/07_logs/console_${round}.txt`), MEDIUM_SCHEMA)
+    if (m?.hci_kind && m.basis === 'bootloader_log') {
+      await shell(`record-medium-${round}`, 'Loop',
+        recordMediumCmd(`회차 ${round} — 부트로더 로그`, m), OK_SCHEMA)
+      const before = mediumKind
+      mediumKind = m.hci_kind
+      mediumBasis = 'bootloader_log'
+      log(`[루프] 회차 ${round}: 부팅 매체 판정 ${before} → ${mediumKind} (부트로더 로그, 확신 ${m.confidence ?? '?'})`)
+      const key = `medium:${before}->${mediumKind}`
+      if (before !== mediumKind && !(obs?.tried_changes ?? []).includes(key)) {
+        const why = `머신과 매체는 부팅 매체를 ${before} 로 보고 지었는데 부트로더 자신의 로그가 ` +
+                    `${mediumKind} 라고 말합니다: ${(m.evidence ?? [])[0] ?? m.reason ?? ''}`
+        log(`[루프] 회차 ${round}: ★ 층 판정 — 빌드 계층 전제(부팅 매체) 정정, 머신과 매체를 다시 만듭니다`)
+        await shell(`medium-decision-${round}`, 'Loop',
+          `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ` +
+          `${shq(`회차 ${round}`)} ${shq(`머신 재생성 (${key})`)} ${shq(why)} || true`,
+          OK_SCHEMA)
+        const rebuilt = await buildMachine({
+          round, reason: why,
+          change: `Rebuild the boot medium for ${mediumKind} (build_lu.py --medium ${mediumKind}, and ` +
+                  `"medium" in lu_manifest.json) and use the storage model that matches: ` +
+                  (mediumKind === 'emmc'
+                    ? 'the eMMC controller model - not the UFS host controller of storage_hci.c.tmpl'
+                    : 'the UFS host controller model') +
+                  `. Keep every other derived value as it is.`,
+        })
+        buildWarnings = Array.isArray(rebuilt?.build_warnings) ? rebuilt.build_warnings : buildWarnings
+        if (rebuilt && rebuilt.build_ok === false) {
+          await shell(`medium-rebuild-blocker-${round}`, 'Loop',
+            `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
+            `detail=${shq(`회차 ${round} 부팅 매체 정정 후 머신 재생성 실패`)}`,
+            OK_SCHEMA)
+          stopped = true; stopReason = 'BLOCKED_BUILD'
+          break
+        }
+        await shell(`medium-rebuild-record-${round}`, 'Loop',
+          journalTryEnd(round, 'build_layer', why, `부팅 매체 ${before} → ${mediumKind}`, obs?.summary ?? '') + `\n` +
+          recordRoundCmd(round, goal, obs, 'build_layer', 'build', key, 'applied', -1, false,
+                         `부팅 매체 판정이 부트로더 로그로 ${mediumKind} 로 확정됨`),
+          OK_SCHEMA)
+        roundLog.push({ round, goal, category: 'build_layer', fixer: 'build', change_key: key,
+                        rationale: `boot medium ${before} -> ${mediumKind}` })
+        continue
+      }
+    }
+  }
 
   // Everything derived about this firmware so far. Read before the supervisor,
   // because judging the layer means comparing the machine's premises against the
@@ -1103,10 +2299,24 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
       needs_layer_review: obs?.needs_layer_review,
     })}\n` +
     `Observed milestone: ${obs?.milestone}, provenance gate injected: ${obs?.injected}\n` +
+    `Rungs observed so far: ${[...observedRungs].join(', ') || '(none)'}\n` +
+    (activeSurface === 'none'
+      ? `Surface: none - the ladder has NO surface rung; autoboot is ${autobootState}. Only a round ` +
+        `OBSERVED parked on the console (polling it, nothing new reached, round after round) counts ` +
+        `as "waiting for input"; the pipeline stops on that measurement alone, never on the ` +
+        `derivation that there is no surface.\n`
+      : '') +
+    familyContext() +
+    channelStateText() +
     `Boot depth this round: ${obs?.console_uniq ?? 0} distinct console lines ` +
     `(best so far ${obs?.best_progress?.uniq ?? 0} in round ${obs?.best_progress?.round ?? '-'}). ` +
     `On a one-rung ladder this is the only measure of forward motion - a milestone ` +
     `of "none" does not mean the boot went nowhere.\n` +
+    channelsText(obs, round) +
+    (obs?.kernel_moving === true
+      ? `The kernel log is moving (deeper than ever before) while the UART may sit still: ` +
+        `that is a boot in progress, not a stall.\n`
+      : '') +
     (obs?.timeout_bound === true
       ? `★ A longer run produced MORE console (${obs?.console_bytes}B → ` +
         `${obs?.probe_console_bytes}B). This wall is the run timeout, not the ` +
@@ -1146,8 +2356,13 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
     `Recent rounds: ${JSON.stringify(recent)}\n` +
     `Derived stop points (${staticDoc}):\n${derivedTable}\n` +
     `Machine sources: ${workdir}/06_machine/   Bypasses: ${workdir}/06_machine/bypasses.md\n` +
-    `Machine premises in force: has_el3, entry EL, entry PC, load address, ` +
-    `memory skeleton - all set at Build time, none of them reachable by a fixer.\n` +
+    `Machine premises in force: has_el3, entry EL / CPU mode per stage, entry PC, load ` +
+    `address, memory skeleton, the CPU types and the order they are created in, the boot ` +
+    `medium kind (${mediumKind}, basis ${mediumBasis}) - all set at Build time, none of them ` +
+    `reachable by a fixer.\n` +
+    (buildWarnings.length
+      ? `Build warnings (each is a premise nobody derived): ${buildWarnings.join(' / ')}\n`
+      : '') +
     `Fixers implemented: ${KNOWN_FIXERS.join(', ')} ` +
     `(domains in fixers/registry.yaml - read it before prescribing).\n` +
     `If the mechanism is understood but no implemented fixer covers it, route ` +
@@ -1188,6 +2403,19 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
     stopped = true
     stopReason = obs?.stop_reason ?? 'EXHAUSTED'
     break
+  }
+
+  // The kernel was jumped to, nothing of it was seen, and the guest touched its reset block
+  // right afterwards. That is a stop-point SIGNAL, and the family table has a name for the
+  // hypothesis it supports - so it goes to the classifier, which names it (or refuses to),
+  // rather than straight to a fixer with no domain: a hypothesis nobody has confirmed is
+  // not something a round should "fix".
+  const guestResetNoKernel = obs?.guest_reset_signal === true &&
+    !(obs?.milestones_reached ?? []).includes('kernel_alive')
+  if (guestResetNoKernel && route === GENERAL_FIXER) {
+    log(`[루프] 회차 ${round}: guest_reset_signal — fixer-general 직행 대신 분류기로 보냅니다 ` +
+        `(후보 guest_reset_after_jump).`)
+    route = 'fault-classifier'
   }
 
   // The supervisor judged that no implemented fixer covers this mechanism, so it
@@ -1323,6 +2551,7 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
         round, reason: sup?.build_change?.reason ?? sup?.decision_note ?? '',
         change: sup?.build_change?.change,
       })
+      if (Array.isArray(rebuilt?.build_warnings)) buildWarnings = rebuilt.build_warnings
 
       if (rebuilt && rebuilt.build_ok === false) {
         await shell(`rebuild-blocker-${round}`, 'Loop',
@@ -1361,9 +2590,47 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
 
   if (goalMet) {
     const cleared = goals.slice(goalIndex, reachedIndex + 1)
+    // The loop advances over every rung up to the highest observed one, but only the
+    // OBSERVED ones are reached. A rung stepped over has no evidence of its own - say so
+    // here and keep it out of reached_goals, rather than reporting what nobody saw.
+    const clearedSeen = cleared.filter(g => observedRungs.has(g))
+    const clearedPassed = cleared.filter(g => !observedRungs.has(g))
+    clearedPassed.forEach(g => passedOverRungs.add(g))
     goalIndex = reachedIndex + 1
-    log(`[루프] ★ 목표 ${cleared.map(g => `"${g}"`).join(', ')} 도달 — ` +
+    reachedObs = obs
+    reachedRound = round
+    log(`[루프] ★ 목표 ${clearedSeen.map(g => `"${g}"`).join(', ')} 도달` +
+        (clearedPassed.length
+          ? ` (관측 없이 건너뜀: ${clearedPassed.map(g => `"${g}"`).join(', ')} — 더 높은 칸이 관측되어 ` +
+            `다음으로 진행했을 뿐, 도달로 세지 않습니다)`
+          : '') + ' — ' +
         (goalIndex >= goals.length ? '사다리를 모두 통과했습니다.' : `다음 목표는 "${goals[goalIndex]}" 입니다.`))
+    // kernel_alive says what it rests on. The banner is the strongest evidence; a kernel
+    // line that carries a kernel timestamp and the task that printed it is accepted when
+    // the banner is not on record, and then the record says the banner was NOT observed.
+    let aliveNote = null
+    if (cleared.includes('kernel_alive')) {
+      const ev = obs?.kernel_alive_evidence
+      if (ev) {
+        // "Banner observed" is written only when the evidence says so (aliveBanner): a UART
+        // match carries no `via`, so for it the honest line is "not verified" - the record
+        // must not claim a measurement nobody made.
+        const banner = aliveBanner(ev)
+        if (observedRungs.has('kernel_alive')) kernelAliveBasis = { channel: ev.channel ?? null, banner, round }
+        aliveNote = `kernel_alive 근거: 채널 ${ev.channel ?? '?'}` +
+          (ev.token ? `, 토큰 "${ev.token}"` : '') +
+          (ev.kernel_time != null ? `, 커널 시각 ${ev.kernel_time}s` : '') +
+          (ev.task ? `, 태스크 ${ev.task}` : '') +
+          (banner === 'not_observed' ? ' — 배너 미관측 (대체 토큰으로 판정)'
+            : banner === 'observed' ? ' — 배너 관측'
+            : ' — 배너 관측 여부 미검증 (문자열 일치만 확인)')
+        if (ev.note && banner !== 'not_observed') aliveNote += ` (${ev.note})`
+      } else {
+        if (observedRungs.has('kernel_alive')) kernelAliveBasis = { channel: null, banner: 'unknown', round }
+        aliveNote = 'kernel_alive 근거 기록 없음 — 관측 문서에 kernel_alive_evidence 가 없습니다'
+      }
+      log(`[루프] ${aliveNote}`)
+    }
     // How this goal was actually cleared. Nothing else writes this: rounds.jsonl
     // says what ran, but not which sequence of attempts ended at the milestone,
     // and that is the part a later run - or another firmware - can reuse.
@@ -1382,6 +2649,14 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
       journalTryEnd(round, '목표 도달', `${obs?.milestone} 마일스톤을 펌웨어 출력에서 확인`,
                     '다음 목표로 진행', obs?.console ?? '') + `\n` +
       recordRoundCmd(round, goal, obs, 'reached', null, null, 'progress', -1, false) + `\n` +
+      (aliveNote
+        ? `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('kernel_alive 판정 근거')} ` +
+          `${shq(aliveNote)} ${shq(`회차 ${round}`)} || true\n`
+        : '') +
+      (clearedPassed.length
+        ? `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ` +
+          `${shq(`회차 ${round}: 관측 없이 건너뛴 칸 ${clearedPassed.join(', ')} (더 높은 칸이 관측됨)`)} || true\n`
+        : '') +
       `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" resolution ` +
       `${shq(goal)} ${shq(tried)} ${shq(fixText)} ${shq(obs?.console ?? '')} || true\n` +
       `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" resolution ` +
@@ -1397,41 +2672,12 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
         `"${obs?.milestone}" 이라 인정하지 않고 분류를 계속합니다.`)
   }
 
+  // Escalation is asked once per round at most. The post-classification case below (a
+  // hypothesis that needs deriving, not fixing) is skipped when this already ran.
+  let escalatedThisRound = false
   if (route === 'static-analyzer' || obs?.escalate_to_analyst) {
-    const esc = await agent(
-      `Run in mode=escalation. Round ${round}, goal ${goal}.\n` +
-      `The run is stalled or the stop point is unrecognised.\n` +
-      `Fingerprint: ${fingerprintText(obs)}\n` +
-      `Originating exception block: ${obs?.origin_block}\n` +
-      `Summary log: ${obs?.summary}\nFull trace: ${obs?.trace}\n\n` +
-      `Start from the ORIGINATING exception, not from the last FAR in the trace. ` +
-      `Under a nested abort the handler faults on its own context save and FAR ` +
-      `walks for millions of iterations; that address is a consequence of the ` +
-      `recursion, and deriving a mechanism for it produces a stop point that ` +
-      `cannot be fixed because it was never the cause.\n` +
-      `Derive what is actually executing at that address, who called it, or where ` +
-      `the value comes from. Disassemble; do not guess.\n\n` +
-      `THEN WRITE WHAT YOU FOUND DOWN. Append a row to the "## 도출된 정지점" table ` +
-      `in ${staticDoc} - one accumulating record for this firmware. A finding that ` +
-      `stays in your answer reaches nobody: the classifier and the fixers read that ` +
-      `table, so an unwritten fact is the same as no fact.\n` +
-      `Columns: signature | observation | mechanism with evidence | owning fixer | ` +
-      `change to try. Owning fixer must be one of ${KNOWN_FIXERS.join(', ')}.\n` +
-      `If the mechanism is still undetermined, write no row. A row without a ` +
-      `derived mechanism is a guess, and a guessed row sends a fixer down a wrong ` +
-      `branch - honesty rule 1.`,
-      { agentType: 'static-analyzer', schema: ANALYST_SCHEMA, label: `escalate-${round}`, phase: 'Loop' }
-    )
-    // Measure what was actually written rather than trusting the reported count.
-    // A self-reported number cannot be contradicted, so re-deriving the same
-    // address would count as "new" every round and exhaustion never arrives.
-    const measured = await shell(`derived-${round}`, 'Loop',
-      `bash "${PLUGIN}/scripts/py.sh" derived_facts.py "${workdir}"\n` +
-      `# Move old evidence prose to 08_docs/ once the record gets large, keeping\n` +
-      `# every derived ROW in the table. The analyst re-reads this file each\n` +
-      `# escalation, so unbounded growth makes every later round cost more.\n` +
-      `bash "${PLUGIN}/scripts/py.sh" static_rotate.py "${workdir}" >/dev/null 2>&1 || true`,
-      DERIVED_SCHEMA)
+    const { esc, measured } = await runEscalation(round, goal, obs, '', null)
+    escalatedThisRound = true
     derived = measured
     derivedRows = (measured?.stop_points ?? derivedRows)
     derivedTable = renderDerived(derivedRows)
@@ -1457,10 +2703,24 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
     `Console: ${obs?.console}\nSummary: ${obs?.summary}\nFull trace if needed: ${obs?.trace}\n` +
     `Registry: fixers/registry.yaml - only these fixers exist: ` +
     `${KNOWN_FIXERS.join(', ')}\n` +
-    `Knowledge tables: ${KNOWLEDGE}. Do not match against the ` +
+    `Knowledge tables: ${KNOWLEDGE}. Do not match ` +
     `a class from a chain position this run has not reached yet; a stop point ` +
     `named ahead of where the run actually is is ` +
     `not this run's fault.\n` +
+    familyContext() +
+    channelStateText() +
+    channelsText(obs, round) +
+    (guestResetNoKernel
+      ? `★ guest_reset_signal is true and kernel_alive was NOT reached: a reset or watchdog ` +
+        `block was touched right after the kernel jump. Candidate stop point: ` +
+        `guest_reset_after_jump - a HYPOTHESIS from the family table, no fixer owns it yet. ` +
+        `Name it with low confidence if the rest of the observation fits, and say it is ` +
+        `unconfirmed; do not rank a fixer for it.\n`
+      : '') +
+    (activeSurface === 'none'
+      ? `Surface: none - this ladder has no surface rung (autoboot ${autobootState}). A stop ` +
+        `at a console prompt is not a missing surface rung.\n`
+      : '') +
     `Derived stop points for THIS firmware (accumulated in ${staticDoc}):\n` +
     `${derivedTable}\n` +
     `Match against these as well as the knowledge tables - they were derived from ` +
@@ -1478,6 +2738,31 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
   const ranked = (cls?.fixer_ranking ?? [])
     .filter(f => KNOWN_FIXERS.includes(f?.fixer))
     .sort((a, b) => (a?.rank ?? 99) - (b?.rank ?? 99))
+
+  // A hypothesis the family table says to DERIVE, not fix: the guest touched its reset
+  // block right after the kernel jump. No fixer owns it, and a round with no change is a
+  // round that learns nothing - so the analyst is asked to pin it down now, with the
+  // table's own steps, and what it writes joins the derived rows the owner lookup below
+  // reads. Once per round, and not when the escalation above already ran.
+  if (cls?.category === 'guest_reset_after_jump' && ranked.length === 0 && !escalatedThisRound) {
+    log(`[루프] 회차 ${round}: 분류 guest_reset_after_jump (가설) — 담당 fixer 가 없어 도출을 요청합니다.`)
+    const { esc, measured } = await runEscalation(round, goal, obs, '-reset',
+      'the classifier named guest_reset_after_jump, a hypothesis in the family table (see ' +
+      '"Family knowledge"). Do NOT fix it and do not name a cause in advance: follow the ' +
+      "row's own steps - when the reset/watchdog access appears after the jump, the guest PC " +
+      'that performs it (a narrow trace), and the call path of that function. If no access ' +
+      'appears after the jump, drop the hypothesis and say so. Write a derived-stop-point row ' +
+      'only once a mechanism is established.')
+    escalatedThisRound = true
+    derived = measured
+    derivedRows = (measured?.stop_points ?? derivedRows)
+    derivedTable = renderDerived(derivedRows)
+    analystNewFacts = measured?.new ?? 0
+    log(`[루프] 도출 에스컬레이션(guest_reset_after_jump) — 기록된 새 정지점 ${analystNewFacts} 개 ` +
+        `(누적 ${measured?.total ?? 0}개)` +
+        (esc?.new_facts_count > 0 && analystNewFacts === 0
+          ? ' · 분석가는 새 사실을 주장했지만 표에 추가된 줄이 없어 0 으로 셉니다' : ''))
+  }
 
   // A stop point the analyst already derived for this firmware names its own
   // owner, so an unrecognised category is not automatically a dead end.
@@ -1555,6 +2840,8 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
       `Originating exception block: ${obs?.origin_block}\n` +
       `Derived facts: ${staticDoc}  (read it - the analyst appends there every round)\n` +
       `Stop points derived for this firmware:\n${derivedTable}\n` +
+      familyContext() +
+      channelsText(obs, round) +
       `If one of these matches the fingerprint, apply its "시도할 변경" - it was ` +
       `derived from this exact target with evidence attached.\n` +
       (declined.length
@@ -1702,6 +2989,59 @@ while (goalIndex < goals.length && !stopped && round < ROUND_CAP) {
 }
 
 const reachedAll = goalIndex >= goals.length
+// Only what the run observed. `goalIndex` says how far the loop ADVANCED, which can be past
+// a rung nobody saw; reporting everything below it as reached is what this replaces.
+const reachedGoals = () => goals.filter(g => observedRungs.has(g))
+const observedCount = () => reachedGoals().length
+
+/* The verification bypasses the ledger already holds, counted by the F mark: one per ledger
+ * entry whose "메타" line lists 표지 F (bypass-policy section 3: a change to the verification
+ * path). That is verify_gates.bypass_report's ledger rule for the mark - the Verify phase
+ * adds what only a console can show (forged and modified media, the firmware's own status
+ * lines, a corrupted image that was not rejected) and the words-in-the-row heuristic for
+ * legacy ledgers without a mark, so this is a floor, never more than the final count.
+ * A stop cannot wait for that phase: the ledger is written by the fixers DURING the loop,
+ * so by the time the run stops it knows whether the verify_ok it observed stands on one.
+ * Fenced blocks are skipped and a heading starts an entry, as in verify_gates.parse_ledger;
+ * tests/parts/pipeline_family.sh compares the two on the same ledgers. */
+function ledgerBypassCmd() {
+  return inBash(
+    `LEDGER=${shq(`${workdir}/06_machine/bypasses.md`)}\n` +
+    `if [ ! -f "$LEDGER" ]; then echo "ledger=absent"; echo "f_rows=0"; exit 0; fi\n` +
+    `echo "ledger=present"\n` +
+    `awk '\n` +
+    `/^[[:space:]]*[\`][\`][\`]/ { fence = !fence; next }\n` +
+    `fence { next }\n` +
+    `/^[[:space:]]*#+[[:space:]]/ { flagged = 0; next }\n` +
+    `/^[[:space:]>*+-]*메타[[:space:]]*[*]*[[:space:]]*(:|：)/ {\n` +
+    `  if (flagged || !match($0, /표지[[:space:]]*=[[:space:]]*[A-Za-z, ]*/)) next\n` +
+    `  marks = substr($0, RSTART, RLENGTH); sub(/^표지[[:space:]]*=[[:space:]]*/, "", marks)\n` +
+    `  if (marks ~ /(^|,)[[:space:]]*F[[:space:]]*(,|$)/) { flagged = 1; rows++ }\n` +
+    `}\n` +
+    `END { print "f_rows=" rows + 0 }\n` +
+    `' "$LEDGER"\n` +
+    `# Report f_rows from the f_rows= line and ledger from the ledger= line.`)
+}
+
+/* The verification-bypass state a stop reports: the count behind a verify_ok the run
+ * observed, or "not assessed" when the ledger could not be read - which is never the same
+ * as zero. Nothing is asked when verify_ok was not observed: there is nothing for a bypass
+ * to qualify. */
+async function stopBypassState() {
+  if (!observedRungs.has('verify_ok')) return { count: 0, assessed: true, basis: 'verify_ok 를 관측하지 못함' }
+  const r = await shell('stop-bypass-count', 'Loop', ledgerBypassCmd(), LEDGER_BYPASS_SCHEMA)
+  const n = Number(r?.f_rows)
+  if (!r || !Number.isInteger(n) || n < 0) {
+    log('[정지] ⚠ 우회 장부를 읽지 못해 verify_ok 에 검증 우회가 걸려 있는지 판정하지 못했습니다 — ' +
+        "rung_states 의 'reached' 는 우회가 없다는 뜻이 아닙니다 (검증 단계를 거치지 않았습니다).")
+    return { count: null, assessed: false, basis: '우회 장부를 읽지 못함' }
+  }
+  const basis = r.ledger === 'absent' ? '우회 장부 없음' : '장부 표지 F 행 (정지 시점의 하한 — 최종 건수는 검증 단계가 정함)'
+  if (n > 0) {
+    log(`[정지] verify_ok 는 관측됐으나 장부에 검증 우회(표지 F) ${n}건이 있어 reached_bypassed 로 보고합니다.`)
+  }
+  return { count: n, assessed: true, basis }
+}
 
 if (round >= ROUND_CAP && !reachedAll && !stopped) {
   log(`[루프] 런타임 회차 한계 ${ROUND_CAP} 에 도달했습니다. 목표 도달 불가 판정이 아니라 ` +
@@ -1740,16 +3080,30 @@ if (stopped) {
     `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ` +
     `${shq(`정지(${stopReason}) — RESUME.md 생성. 재개 전에 "지문 이동=불변" 행을 먼저 보십시오.`)} || true`,
     OK_SCHEMA)
+  // The verification-bypass count behind a verify_ok the run observed. The ledger is already
+  // written (the fixers write it during the loop), so a stop can say "reached, behind a
+  // bypass" - reporting a plain "reached" here is the over-claim reached_bypassed exists for.
+  const stopBypass = await stopBypassState()
   await shell('session-close-stop', 'Loop',
+    (stopBypass.count > 0
+      ? `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ` +
+        `${shq(`정지(${stopReason}) 시점: verify_ok 관측, 장부의 검증 우회(표지 F) ${stopBypass.count}건 — reached_bypassed`)} || true\n`
+      : '') +
     `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" session-end ` +
     `${shq('/sboot-rehost:start')} ` +
-    `${shq(`정지 ${stopReason} · 도달 ${goalIndex}/${goals.length} · 회차 ${round}`)} || true`,
+    // Observed rungs, not the index the loop advanced to: it steps over a rung it never saw.
+    `${shq(`정지 ${stopReason} · 도달 ${observedCount()}/${goals.length} · 회차 ${round}`)} || true`,
     OK_SCHEMA)
   log(`[정지] ${workdir}/RESUME.md 에 인계 내용을 적었습니다.`)
 
   return {
     success: false, stopped: true, stop_reason: stopReason,
-    rounds_run: round, goals, reached_goals: goals.slice(0, goalIndex),
+    rounds_run: round, goals, reached_goals: reachedGoals(),
+    passed_over: goals.filter(g => passedOverRungs.has(g)),
+    rung_states: rungStates(goals, observedRungs, stopBypass.count ?? 0), autoboot: autobootState,
+    verify_bypass: stopBypass,
+    milestone_token_problems: tokenProblems,
+    kernel_alive_basis: kernelAliveBasis,
     best_milestone: summary?.best_milestone ?? null,
     best_progress: depth,
     tried_changes: summary?.tried_changes ?? [],
@@ -1763,18 +3117,28 @@ if (!reachedAll) {
   // The round cap is where a handover matters most: the run ended without
   // reaching the goal and with no stop reason to explain it, so without a resume
   // document the next session starts by reconstructing what already happened.
+  const capBypass = await stopBypassState()
   await shell('resume-round-cap', 'Loop',
     `bash "${PLUGIN}/scripts/py.sh" make_resume.py "${workdir}" ` +
     `--ladder ${shq(ladderArg)} ` +
     `--command ${shq(`/sboot-rehost:start ${target}`)} || true\n` +
+    (capBypass.count > 0
+      ? `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ` +
+        `${shq(`회차 한계 시점: verify_ok 관측, 장부의 검증 우회(표지 F) ${capBypass.count}건 — reached_bypassed`)} || true\n`
+      : '') +
     `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" session-end ` +
     `${shq('/sboot-rehost:start')} ` +
-    `${shq(`런타임 회차 한계(${ROUND_CAP}) · 도달 ${goalIndex}/${goals.length}`)} || true`,
+    `${shq(`런타임 회차 한계(${ROUND_CAP}) · 도달 ${observedCount()}/${goals.length}`)} || true`,
     OK_SCHEMA)
   log(`[정지] 회차 한계 — ${workdir}/RESUME.md 에 인계 내용을 적었습니다.`)
   return {
     success: false, stopped: false, stop_reason: 'RUNTIME_ROUND_CAP',
-    rounds_run: round, goals, reached_goals: goals.slice(0, goalIndex),
+    rounds_run: round, goals, reached_goals: reachedGoals(),
+    passed_over: goals.filter(g => passedOverRungs.has(g)),
+    rung_states: rungStates(goals, observedRungs, capBypass.count ?? 0), autoboot: autobootState,
+    verify_bypass: capBypass,
+    milestone_token_problems: tokenProblems,
+    kernel_alive_basis: kernelAliveBasis,
     resume_file: `${workdir}/RESUME.md`,
     note: `런타임 회차 한계(${ROUND_CAP})입니다. 목표 도달 불가 판정이 아니며 재실행하면 ` +
           `이어집니다. 무엇을 시도했는지는 ${workdir}/RESUME.md 에 있습니다.`,
@@ -1786,28 +3150,190 @@ if (!reachedAll) {
 // =============================================================================
 phase('Verify')
 
-const verifyCmd =
-  `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" phase "Verify"\n` +
-  `bash "${PLUGIN}/scripts/py.sh" verify.py "${workdir}" --target ${target}` +
-  // The command the harness types. The input item fails if the machine sources
-  // contain it, on either surface: a machine that supplies its own input is
-  // verifying itself, whether the surface is a UART shell or a USB dispatcher.
-  ` --container "${bootloader_path}" --surface ${activeSurface} ` +
-  `--input-token ${shq(activeSurface === 'fastboot' ? 'getvar:' : 'help')}`
+await shell('verify-phase', 'Verify',
+  `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" phase "Verify" || true`, OK_SCHEMA)
+
+// Verification is bound to ONE round: the one that cleared the last rung. verify.py reads
+// that round's console, its kernel log (the memory-dump channel) and its trace. The trace
+// is written outside the workspace (large writes go to the ext4 area) and verify.py no
+// longer goes looking in the home folder - another run's trace is not evidence - so its
+// path is handed over from the observation instead of being found.
+const vRound = reachedRound || round
+const vTrace = reachedObs?.trace ?? ''
+const VERIFY_GATES = 3
+
+// The comparison material the origin gates need: the gzip kernel and ramdisk unpacked,
+// big files packed into pieces below the loader's size cap, and a normalised console
+// (deletion and substitution only; the raw console is kept and is what gate 1 reads).
+// A failure here costs coverage, not the run - gate 2 then compares against less - and
+// is said so rather than passed over.
+const prep = await shell('verify-prep', 'Verify',
+  `bash "${PLUGIN}/scripts/py.sh" verify_prep.py "${workdir}" --round ${vRound} ` +
+  `--flatten "${workdir}/02_unpacked" --label unpacked || true\n` +
+  `# Report the "ok" field of the JSON it printed (false when it printed none).`,
+  { type: 'object', properties: { ok: { type: 'boolean' }, notes: { type: 'array' } }, required: ['ok'] })
+if (!prep || prep.ok !== true) {
+  log('[검증] ⚠ verify_prep.py 가 비교 자료를 모두 준비하지 못했습니다 — 게이트 2 는 준비된 범위에서만 ' +
+      '비교합니다. 이것은 통과가 아니라 비교 범위의 축소입니다.')
+}
+
+/* Stage 1 - the script measurement, as one command. Every input is bound explicitly:
+ * the round, the trace, the memory-dump log, the stage map, the bypass ledger, the
+ * negative-test console and the token that means verified boot passed. Flags verify.py
+ * reads and that carry a value this run does not have (no kernel image unpacked, no
+ * memory-dump log, no input surface) are left out rather than passed empty. */
+function verifyCommand() {
+  const surfaceArgs = activeSurface === 'none'
+    ? ''
+    // The command the harness types. The input item fails if the machine sources contain
+    // it, on either surface: a machine that supplies its own input is verifying itself.
+    : `set -- "$@" --surface ${activeSurface} ` +
+      `--input-token ${shq(activeSurface === 'fastboot' ? 'getvar:' : 'help')}\n`
+  return inBash(
+    `WD=${shq(workdir)}\n` +
+    `set -- "$WD" --target ${target} --container ${shq(bootloader_path)} --round ${vRound} \\\n` +
+    `  --shape-budget 120 --stage-map "$WD/stage_map.json" \\\n` +
+    `  --bypass-ledger "$WD/06_machine/bypasses.md" \\\n` +
+    `  --negative-console "$WD/07_logs/avb_negative.txt"\n` +
+    `TRACE=${shq(vTrace)}\n` +
+    `if [ -n "$TRACE" ]; then set -- "$@" --trace "$TRACE"; fi\n` +
+    `if [ -s "$WD/07_logs/kernel_${vRound}.log" ]; then set -- "$@" --memdump-log "$WD/07_logs/kernel_${vRound}.log"; fi\n` +
+    `if [ -f "$WD/verify_ref/kernel_Image.img" ]; then set -- "$@" --kernel "$WD/verify_ref/kernel_Image.img"; fi\n` +
+    `VOK=$(awk -F'\\t' '{ gsub(/\\r/, "") } $1=="verify_ok" { print $2; exit }' "$WD/milestone_tokens.txt" 2>/dev/null)\n` +
+    `if [ -n "$VOK" ]; then set -- "$@" --verify-ok-token "$VOK"; fi\n` +
+    surfaceArgs +
+    `bash "${PLUGIN}/scripts/py.sh" verify.py "$@"\n` +
+    `# Report verdict, verdict_label, gates_passed, gates_total and verify_bypass from the JSON.`)
+}
+
+// A negative console from an EARLIER run belongs to an earlier machine and medium. Reading
+// it now would present that run's answer as this one's, so it goes before anything is
+// measured: the first measurement then says "unproven", which is what is true.
+await shell('verify-clear-negative', 'Verify',
+  `rm -f "${workdir}/07_logs/avb_negative.txt" || true`, OK_SCHEMA)
+
+let stage1 = await shell('verify-stage1', 'Verify', verifyCommand(), VERIFY_SCHEMA)
+if (!stage1) {
+  log('[검증] ⚠ 1 단계(verify.py) 결과를 얻지 못했습니다 — verifier 가 직접 실행합니다.')
+}
+
+// The negative test (verification.md section 6, item 5). A verifier that is stubbed to
+// answer "equal" to everything prints "verification succeeded" on an intact image too, so
+// a pass proves nothing by itself. One more round on a copy of the medium with ONE bit
+// flipped inside the signed metadata: the firmware's own verification either says no, or
+// it never decided anything. verify.py compares that console against the intact one.
+//
+// When: after a passing stage 1 (an unverified console needs no second opinion), and only
+// when the target includes the verification rung (F2 and above). Never on the original
+// medium - make_negative_image.py copies it. The cost is real and is reported: one more
+// round of up to RUN_TIMEOUT seconds plus a copy of the whole medium (multi-GB on a phone
+// image), and verify.py is run a second time. `negative_test: false` switches it off, and
+// the verdict then says the firmware's own verification is UNPROVEN - it does not say it
+// passed.
+const NEG_RUN = NEGATIVE_RUN_BASE + vRound
+let negative = { performed: false, reason: !NEGATIVE_TEST
+  ? 'negative_test=false 로 꺼져 있습니다'
+  : target === 'F1' ? '목표 F1 에는 검증 칸(verify_ok)이 없습니다'
+  : !stage1 ? '1 단계(verify.py) 결과를 얻지 못해 음성 시험을 하지 않았습니다'
+  : '1 단계 판정이 VERIFIED 가 아니어서 음성 시험을 하지 않았습니다' }
+if (NEGATIVE_TEST && target !== 'F1' && stage1?.verdict === 'VERIFIED') {
+  log(`[검증] 음성 시험 — 매체 사본의 1 비트를 훼손해 회차를 한 번 더 돌립니다 ` +
+      `(최대 ${RUN_TIMEOUT}초 + 매체 복사; 원본 fw/lu0.img 는 건드리지 않습니다).`)
+  const neg = await shell('verify-negative-round', 'Verify', inBash(
+    `WD=${shq(workdir)}\n` +
+    `N=${NEG_RUN}\n` +
+    `bash "${PLUGIN}/scripts/py.sh" make_negative_image.py "$WD" > "$WD/.negative_image.json"; MK=$?\n` +
+    `cat "$WD/.negative_image.json"; rm -f "$WD/.negative_image.json"\n` +
+    `if [ $MK -ne 0 ]; then echo "negative_round=skipped make_negative_image.py exit=$MK"; exit 0; fi\n` +
+    `# run_full.sh overwrites these at the workspace root: put them back afterwards, so the\n` +
+    `# damaged-medium run never reads as the last real round.\n` +
+    `for f in fingerprint.json fingerprint.prev.json input_summary.json; do\n` +
+    `  [ -f "$WD/$f" ] && cp "$WD/$f" "$WD/$f.pre_negative"\n` +
+    `done\n` +
+    `MEDIUM="$WD/fw/lu0_negative.img" TIMEOUT=${RUN_TIMEOUT} TIMEOUT_PROBE=0 \\\n` +
+    `  bash "${PLUGIN}/scripts/run_full.sh" "$WD" ${machine} ${shq(bootloader_path)} help $N ` +
+    `${shq(activeSurface)} ${shq(ladderArg)} >/dev/null 2>"$WD/07_logs/qemu_negative.stderr.txt"; RC=$?\n` +
+    `# The guest console of that round: the UART plus the kernel log, as everywhere else.\n` +
+    `# Saved as avb_negative.txt and NOT as console_$N.txt - the verifier would take that for\n` +
+    `# the latest round.\n` +
+    `# kernel_N.log holds "<kernel_seconds> <text>" lines and only the text is the guest's: the\n` +
+    `# intact round is judged with that prefix taken off (verify_gates.read_guest_console), so it\n` +
+    `# comes off here too. Left on, one and the same line is a different shape in the two runs and\n` +
+    `# every failure line the intact run printed as well reads as NEW - a corrupted image the\n` +
+    `# firmware never rejected would be reported as rejected. (The sed is that function's _KLINE.)\n` +
+    `# A UART console with no final newline would otherwise swallow the first kernel line.\n` +
+    `{ cat "$WD/07_logs/console_$N.txt" 2>/dev/null\n` +
+    `  [ -n "$(tail -c 1 "$WD/07_logs/console_$N.txt" 2>/dev/null)" ] && echo\n` +
+    `  LC_ALL=C sed -E 's/^[[:space:]]*[0-9]+(\\.[0-9]+)?[[:space:]]//' "$WD/07_logs/kernel_$N.log" 2>/dev/null; } ` +
+    `> "$WD/07_logs/avb_negative.txt"\n` +
+    `for f in fingerprint.json fingerprint.prev.json input_summary.json; do\n` +
+    `  if [ -f "$WD/$f.pre_negative" ]; then mv "$WD/$f.pre_negative" "$WD/$f"; else rm -f "$WD/$f"; fi\n` +
+    `done\n` +
+    `rm -f "$WD"/07_logs/*_$N.*\n` +
+    `rm -f "\${TRACE_DIR:-$HOME/rehost/_traces}/run_$N.log"; rm -rf "\${TRACE_DIR:-$HOME/rehost/_traces}/memdump_$N"\n` +
+    `echo "negative_round=done exit=$RC console_bytes=$(wc -c < "$WD/07_logs/avb_negative.txt" | tr -d ' ')"\n` +
+    `# Report performed=true for negative_round=done, run_exit and console_bytes from that\n` +
+    `# line, and skipped_reason for negative_round=skipped.`),
+    { type: 'object',
+      properties: {
+        performed: { type: 'boolean' }, run_exit: { type: ['integer', 'null'] },
+        console_bytes: { type: ['integer', 'null'] }, skipped_reason: { type: ['string', 'null'] },
+      },
+      required: ['performed'] })
+  // An empty console proves nothing: the round may not have reached the verifier at all.
+  negative = neg?.performed === true && Number(neg?.console_bytes ?? 0) > 0
+    ? { performed: true, run_exit: neg.run_exit ?? null, console_bytes: neg.console_bytes }
+    : { performed: false,
+        reason: neg?.performed === true
+          ? '훼손한 매체의 회차가 콘솔을 내지 못했습니다 (검증 단계까지 가지 못함)'
+          : (neg?.skipped_reason || '훼손 이미지를 만들지 못했습니다') }
+  if (negative.performed) {
+    // The first measurement could not know this: measure again so the report carries it.
+    stage1 = await shell('verify-stage1-final', 'Verify', verifyCommand(), VERIFY_SCHEMA) ?? stage1
+  }
+}
+if (!negative.performed) {
+  log(`[검증] 음성 시험 미실시 — ${negative.reason}. 펌웨어 자신의 검증이 실제로 도는지는 ` +
+      `증명되지 않았습니다 (통과했다는 뜻이 아닙니다).`)
+}
+await shell('verify-negative-record', 'Verify',
+  `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('음성 시험')} ` +
+  `${shq(negative.performed ? `실시 (회차 번호 ${NEG_RUN}, 콘솔 ${negative.console_bytes} 바이트)` : '미실시')} ` +
+  `${shq(negative.performed
+          ? `검증 후단에서 매체 사본 1 비트를 훼손해 한 번 더 실행 — 비용: 회차 1회 + 매체 복사 + verify.py 재측정`
+          : negative.reason)} || true`,
+  OK_SCHEMA)
 
 const verifier = await agent(
   `This is stage 2 of the origin verification (3 gates).\n\n` +
-  `1. Run stage 1 (the script measurement) first:\n\`\`\`bash\n${verifyCmd}\n\`\`\`\n` +
-  `   It writes ${workdir}/verdict_script.json.\n` +
-  `   For the chain-trace item the script derives the expected per-stage PCs from ` +
-  `   STATIC.md / stage_map.json; if it reports it could not find them, re-run with ` +
-  `   explicit --pc values you read yourself.\n\n` +
+  `1. Stage 1 (the script measurement) was already run by the pipeline` +
+  `${negative.performed ? ', a second time after the negative round' : ''}; ` +
+  `${workdir}/verdict_script.json is current` +
+  `${stage1 ? ` (script verdict ${stage1.verdict}, gates ${stage1.gates_passed ?? '?'}/${stage1.gates_total ?? VERIFY_GATES}` +
+             `, verify_bypass.count ${stage1.verify_bypass?.count ?? '?'})` : ''}.\n` +
+  `   ${stage1 ? 'Read it; re-run the command below only if you need explicit --pc values or it looks stale.'
+                : 'The pipeline could NOT obtain it - run the command below yourself first.'}\n` +
+  `\`\`\`bash\n${verifyCommand()}\n\`\`\`\n` +
+  `   It writes ${workdir}/verdict_script.json. The comparison material (verify_ref/, the\n` +
+  `   normalised console) was prepared by scripts/verify_prep.py${prep?.ok === true ? '' : ' - which reported a problem: read its output'}.\n` +
+  `   The round measured is ${vRound}: console_${vRound}.txt, kernel_${vRound}.log (the memory-dump\n` +
+  `   channel, when the run had one) and the trace ${vTrace || '(none recorded)'}.\n` +
+  `   For the chain-trace item the script reads the stage entry PCs from stage_map.json (v2\n` +
+  `   entry_pc); if it reports it could not find them, re-run with explicit --pc values you\n` +
+  `   read yourself.\n\n` +
   `2. Re-verify that measurement against the raw logs and bytes.\n` +
   `   - Lowering the verdict (VERIFIED -> UNVERIFIED) is always yours to make. When in doubt, lower it.\n` +
   `   - Raising it (UNVERIFIED -> VERIFIED) is only valid with byte-level evidence. Without ` +
-  `     that evidence the script verdict stands and your override is void.\n\n` +
+  `     that evidence the script verdict stands and your override is void.\n` +
+  `   - The negative test: ${negative.performed
+      ? `performed (07_logs/avb_negative.txt, ${negative.console_bytes} bytes). Read what the corrupted run printed that the intact one did not.`
+      : `NOT performed - ${negative.reason}. Say the firmware's own verification is UNPROVEN; never describe it as passed.`}\n\n` +
   `3. Write ${workdir}/VERIFICATION.md - the user reads it. ` +
-  `   Show both the script verdict and yours, and when they differ say which won and why.\n\n` +
+  `   Show both the script verdict and yours, and when they differ say which won and why.\n` +
+  `   Put the verification-bypass count (verify_bypass.count, plus any bypass you found that the\n` +
+  `   script did not flag) in the FIRST lines, with the label\n` +
+  `   "VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed" when it is above\n` +
+  `   zero. Report the same count as verify_bypass {count, unproven} in your answer.\n\n` +
   `4. Finally record:\n` +
   `   bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" metric phase=Verify ` +
   `event=verify_end tokens_total=${budget.spent()}` +
@@ -1816,12 +3342,26 @@ const verifier = await agent(
 )
 
 const passes = verifier?.final_passes ?? 0
-// The verification has six items. Written once so the log, the README and the
+// The verification has three gates. Written once so the log, the README and the
 // session record cannot drift apart from each other.
-const VERIFY_GATES = 3
 const verdict = verifier?.final_verdict ?? 'UNVERIFIED'
-log(`[검증] 스크립트 ${verifier?.script_passes ?? '?'}/${VERIFY_GATES} → ` +
-    `최종 ${passes}/${VERIFY_GATES} (${verdict})`)
+// How many verification bypasses stand behind a `verify_ok`. The script's count is the
+// floor; the verifier reads the sources and may find one the script could not flag, and
+// a bypass someone found is not unfound because a script missed it.
+const bypassCount = Math.max(Number(stage1?.verify_bypass?.count ?? 0),
+                             Number(verifier?.verify_bypass?.count ?? 0))
+const unproven = verifier?.verify_bypass?.unproven ?? stage1?.verify_bypass?.unproven ?? !negative.performed
+const finalStates = rungStates(goals, observedRungs, bypassCount)
+const grade = gradeText(target, goals, bypassCount)
+log(`[검증] 스크립트 ${verifier?.script_passes ?? stage1?.gates_passed ?? '?'}/${VERIFY_GATES} → ` +
+    `최종 ${passes}/${VERIFY_GATES} (${verdict}) · 검증 우회 ${bypassCount}건` +
+    (unproven ? ' · 음성 시험 미실시 — 펌웨어의 검증은 증명되지 않음' : ''))
+if (bypassCount > 0) {
+  log(`[검증] ${stage1?.verdict_label ?? `${verdict} · 검증 우회 ${bypassCount}건 · verify_ok: reached_bypassed`}`)
+}
+log(`[검증] 등급 보고: ${grade}` +
+    (finalStates.verify_ok === 'reached_bypassed'
+      ? ' — verify_ok 는 도달했으나 검증이 우회된 상태입니다 (reached_bypassed)' : ''))
 
 // =============================================================================
 // Phase 5 - Package
@@ -1853,22 +3393,45 @@ log(`[분석] 회차 ${analysis?.rounds ?? '?'}건 · 정체 구간 ${analysis?.
 await agent(
   `Assemble the reproduction kit in ${workdir}/10_reproduce/.\n\n` +
   `Include:\n` +
-  `- README.md (INPUT.md summary, build and run steps, verdict ${passes}/${VERIFY_GATES} ${verdict})\n` +
+  `- README.md (INPUT.md summary, build and run steps, grade "${grade}", verdict ${passes}/${VERIFY_GATES} ${verdict})\n` +
   `- bootloader/ (copy of ${bootloader_path} - the whole container, not a carve)\n` +
-  `- fw/ (the synthesised boot medium lu0.img, plus Image.patched and *.dtb if staged)\n` +
-  `- stage_map.json (which stages ran, which were skipped and why)\n` +
+  `- fw/ (the synthesised boot medium lu0.img, plus Image.patched and *.dtb if staged;\n` +
+  `  lu_manifest.json and fw/lu_provenance.json with it - they say which bytes are ours).\n` +
+  `  NOT fw/lu0_negative.img: it is a multi-GB scratch copy made for the negative test.\n` +
+  `- stage_map.json (which stages ran, which were skipped and why), memdump_plan.json when there is one\n` +
   `- machine/ (sources from 06_machine plus bypasses.md)\n` +
   `- scripts/ (setup_env.sh, build and run scripts, uart_harness.py, input_plan.json)\n` +
-  `- evidence/ (latest console and summary, input log and input_summary.json,\n` +
-  `  VERIFICATION.md, ANALYSIS.md, PROGRESS.md, JOURNAL.md,\n` +
-  `  metrics.jsonl, rounds.jsonl, verdict_script.json, analysis.json)\n\n` +
+  `- evidence/ (latest console and summary, kernel_<N>.log when there is one, input log and\n` +
+  `  input_summary.json, VERIFICATION.md, ANALYSIS.md, PROGRESS.md, JOURNAL.md,\n` +
+  `  metrics.jsonl, rounds.jsonl, verdict_script.json, analysis.json,\n` +
+  `  07_logs/avb_negative.txt when the negative test ran)\n\n` +
   `README.md must carry a "실행 비용과 소요" section built FROM ${workdir}/ANALYSIS.md -\n` +
   `not a re-estimate. Quote its figures and point to it for the detail:\n` +
   `  - 총 회차 ${analysis?.rounds ?? '?'}회, 총 소요, 총 토큰\n` +
   `  - 가장 오래 머문 정지점과 그 비용 (ANALYSIS.md 4절)\n` +
   `  - 정체 구간 ${analysis?.stall_stretches ?? '?'}개와 무엇이 각 구간을 끝냈는지 (5절)\n` +
   `  - 실제로 부팅을 전진시킨 변경 (7절)\n` +
-  `Do not restate a number ANALYSIS.md does not contain, and do not soften one it does.\n\n` +
+  `Do not restate a number ANALYSIS.md does not contain, and do not soften one it does.\n` +
+  `The section also states the cost of the verification itself: ${negative.performed
+      ? `the negative test ran one extra round (round number ${NEG_RUN}, up to ${RUN_TIMEOUT}s) on a copy of the medium and verify.py was measured twice`
+      : `the negative test did not run (${negative.reason})`}.\n\n` +
+  `The grade is "${grade}" and it is stated exactly so. Reached rungs: ` +
+  `${goals.filter(g => observedRungs.has(g)).join(', ') || '(none)'}` +
+  `${goals.some(g => !observedRungs.has(g)) ? `; NOT observed: ${goals.filter(g => !observedRungs.has(g)).join(', ')}` : ''}. ` +
+  `A rung the loop stepped over without observing it is not reached - list it as not reached.\n` +
+  (kernelAliveBasis
+    ? `kernel_alive rests on the ${kernelAliveBasis.channel ?? 'unrecorded'} channel and the kernel banner is ` +
+      `${({ observed: 'OBSERVED', not_observed: 'NOT observed (an alternate line decided it)',
+           unverified: 'NOT VERIFIED (a plain UART string match: no kernel time, task or banner check)',
+           unknown: 'unrecorded (the observation carried no kernel_alive evidence)' })[kernelAliveBasis.banner] ?? kernelAliveBasis.banner} - say exactly that.\n`
+    : '') +
+  (bypassCount > 0
+    ? `Verification was bypassed ${bypassCount} time(s): write the label ` +
+      `"VERIFIED (출처 검증 통과) · 검증 우회 ${bypassCount}건 · verify_ok: reached_bypassed" ` +
+      `(or UNVERIFIED if that is the verdict) near the top, never "F2 도달" alone.\n`
+    : unproven
+      ? `The negative test did not run: say the firmware's own verification is UNPROVEN - it is not the same as passed.\n`
+      : '') +
   (verdict === 'VERIFIED'
     ? `The verdict is VERIFIED. State it as "출처 검증 통과" and nothing stronger — it does NOT mean the boot completed.\n`
     : `The verdict is UNVERIFIED. Do not write "검증됨" or "성공" anywhere in the README.\n`) +
@@ -1882,15 +3445,23 @@ await agent(
 await shell('session-close', 'Package',
   `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" session-end ` +
   `${shq('/sboot-rehost:start')} ` +
-  `${shq(`${verdict} (${passes}/${VERIFY_GATES}) · 도달 ${goalIndex}/${goals.length} · 회차 ${round}`)} || true`,
+  `${shq(`${verdict} (${passes}/${VERIFY_GATES}) · ${grade} · 검증 우회 ${bypassCount}건 · ` +
+         `도달 ${goals.filter(g => observedRungs.has(g)).length}/${goals.length} · 회차 ${round}`)} || true`,
   OK_SCHEMA)
 
 return {
   success: verdict === 'VERIFIED',
   verdict,
   passes,
-  target, goals, stages: prior?.stages ?? [],
-  reached_goals: goals.slice(0, goalIndex),
+  target, grade, goals, stages: stagesNow,
+  reached_goals: goals.filter(g => observedRungs.has(g)),
+  passed_over: goals.filter(g => passedOverRungs.has(g)),
+  rung_states: finalStates,
+  autoboot: autobootState,
+  kernel_alive_basis: kernelAliveBasis,
+  verify_bypass: { count: bypassCount, unproven },
+  milestone_token_problems: tokenProblems,
+  negative_test: negative,
   rounds_run: round,
   rounds_detail: roundLog,
   failed_items: verifier?.failed_items ?? [],
@@ -1903,6 +3474,10 @@ return {
     blockers: `${workdir}/blockers.jsonl`,
   },
   note: verdict === 'VERIFIED'
-    ? '출처 검증 통과입니다. 도달 여부는 마일스톤으로 따로 봅니다.'
+    ? (bypassCount > 0
+        ? `출처 검증 통과이나 검증 우회 ${bypassCount}건이 있습니다 (verify_ok: reached_bypassed). ` +
+          '도달 여부는 마일스톤으로 따로 봅니다.'
+        : '출처 검증 통과입니다. 도달 여부는 마일스톤으로 따로 봅니다.') +
+      (unproven ? ' 음성 시험을 하지 않아 펌웨어 자신의 검증이 동작했는지는 증명되지 않았습니다.' : '')
     : 'UNVERIFIED 입니다. 출처 검증에 미달했으므로 검증됨·성공으로 표기하지 마세요.',
 }

@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+# tests/parts/integration.sh - 영역 사이의 계약(C1-C12)을 양쪽에서 확인한다.
+#
+# 각 영역의 시험은 자기 쪽만 본다. 여기서는 한쪽이 쓴 것을 다른 쪽이 실제로 읽는지,
+# 그리고 통합 단계에서 맞춘 인터페이스가 이후에도 맞는지를 합성 입력으로 확인한다.
+# 값(주소·오프셋)은 전부 시험용 합성값이며 어떤 기기의 것도 아니다.
+#
+# 사용: bash tests/parts/integration.sh      (smoke.sh 가 source 해도 된다)
+. "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+
+IT="$ROOT/integration"; rm -rf "$IT"; mkdir -p "$IT"
+# 가짜 QEMU: 콘솔 파일($1)을 stdout 에, 트레이스 파일($2)을 -D 로 내보낸다 (smoke.sh 의 make_qemu 와 같은 일)
+it_make_qemu() {
+    cat > "$BIN/fake-qemu" <<FQ
+#!/usr/bin/env bash
+LOG=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in -D) LOG="\$2"; shift 2;; *) shift;; esac
+done
+[ -n "\$LOG" ] && cat "$2" > "\$LOG"
+cat "$1"
+FQ
+    chmod +x "$BIN/fake-qemu"
+}
+it_j() {   # stdin JSON, $1 = python expression on d
+    python3 -c "import json,sys;d=json.load(sys.stdin);print($1)" 2>/dev/null
+}
+it_f() {   # $1 = file, $2 = expression on d
+    python3 -c "import json;d=json.load(open('$1'));print($2)" 2>/dev/null
+}
+
+hdr "integration 1. C3: stage_map.py 가 쓴 지도를 읽는 쪽 셋이 같은 진입 PC 를 얻는다"
+# 합성 AArch64 이미지 (스텁 둘, 암호화 없음)
+python3 - "$IT/a64.bin" <<'PYGEN'
+import random, struct, sys
+def stub():
+    return (struct.pack("<I", 0x14000001) + struct.pack("<I", 0x10000000) +
+            struct.pack("<I", 0xD5384241) + struct.pack("<I", 0xD51EC000))
+def plain(n):
+    b = bytearray()
+    while len(b) < n: b += struct.pack("<I", 0xA9BF7BFD)
+    return bytes(b[:n])
+open(sys.argv[1], "wb").write(stub() + plain(0x8000 - 16) + stub() + plain(0x8000 - 16))
+PYGEN
+python3 "$S/stage_map.py" "$IT/a64.bin" --out "$IT/sm.json" --quiet >/dev/null 2>&1
+chk "stage_map.py 가 v2 지도를 씀 (stages · entry_pc · arch · origin)" \
+    "$(it_f "$IT/sm.json" 'all(all(k in s for k in ("entry_pc","arch","origin","confidence","anchors","entered_by","container")) for s in d["stages"])')" "True"
+# 앵커가 없는 합성 arm64 이미지는 base 를 못 내므로(그래서 entry_pc 가 null) PC 비교는 값을 채운 사본으로 한다
+python3 - "$IT/sm.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["stages"]:
+    if s.get("state") == "exec":
+        s["base"] = {"load_base": 0x40000000}
+        s["entry_pc"] = hex(0x40000000 + s["file_range"][0] + (s.get("entry_pc_file_offset") or 0))
+json.dump(d, open(sys.argv[1], "w"))
+PY
+WATCH_V=$(python3 "$S/verify.py" "$IT" --stage-map "$IT/sm.json" --watch-list)
+WATCH_T=$(python3 - "$S" "$IT/sm.json" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import trace_filter as tf
+print(",".join(w["pc"] for w in tf.stage_watch(sys.argv[2])))
+PY
+)
+chk "verify.py --watch-list 와 trace_filter.stage_watch 가 같은 목록" "$WATCH_V" "$WATCH_T"
+chk "  목록이 비어 있지 않다 (예전 인라인 목록은 항상 비었다)" "$([ -n "$WATCH_V" ] && echo yes || echo no)" "yes"
+# v1 지도(entry_pc 없음, base 가 dict)도 두 쪽이 같은 값을 만든다
+python3 - "$IT/sm.json" "$IT/sm_v1.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["stages"]:
+    s.pop("entry_pc", None)
+    if s.get("state") == "exec":
+        s["base"] = {"load_base": 0x40000000 + s["file_range"][0]}
+json.dump(d, open(sys.argv[2], "w"))
+PY
+V1A=$(python3 "$S/verify.py" "$IT" --stage-map "$IT/sm_v1.json" --watch-list)
+V1B=$(python3 - "$S" "$IT/sm_v1.json" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import trace_filter as tf
+print(",".join(w["pc"] for w in tf.stage_watch(sys.argv[2])))
+PY
+)
+chk "v1 지도에서도 두 계산이 같다 (load_base + 진입 오프셋)" "$V1A" "$V1B"
+
+hdr "integration 2. C3: stage_map.py --merge (이미지마다 돌린 지도를 사슬 순서로 합친다)"
+python3 - "$IT/b64.bin" <<'PYGEN'
+import struct, sys
+def stub():
+    return (struct.pack("<I", 0x14000001) + struct.pack("<I", 0x10000000) +
+            struct.pack("<I", 0xD5384241) + struct.pack("<I", 0xD51EC000))
+b = bytearray(stub())
+while len(b) < 0x4000: b += struct.pack("<I", 0xA9BF7BFD)
+open(sys.argv[1], "wb").write(bytes(b))
+PYGEN
+python3 "$S/stage_map.py" "$IT/b64.bin" --origin medium --partition second --out "$IT/sm_b.json" --quiet >/dev/null 2>&1
+python3 - "$IT/sm_b.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["stages"]:
+    if s.get("state") == "exec":
+        s["base"] = {"load_base": 0x48000000}
+        s["entry_pc"] = hex(0x48000000 + (s.get("entry_pc_file_offset") or 0))
+json.dump(d, open(sys.argv[1], "w"))
+PY
+python3 "$S/stage_map.py" --merge "$IT/sm.json" "$IT/sm_b.json" --out "$IT/merged.json" --quiet >/dev/null 2>&1
+chk "합친 지도의 스테이지 수 = 입력의 합" \
+    "$(it_f "$IT/merged.json" 'len(d["stages"])')" "$(( $(it_f "$IT/sm.json" 'len(d["stages"])') + $(it_f "$IT/sm_b.json" 'len(d["stages"])') ))"
+chk "  스테이지 번호가 0 부터 이어서 매겨짐" "$(it_f "$IT/merged.json" '[s["index"] for s in d["stages"]] == list(range(len(d["stages"])))')" "True"
+chk "  각 스테이지가 어느 이미지에서 왔는지 기록" "$(it_f "$IT/merged.json" 'all(s.get("image") for s in d["stages"])')" "True"
+chk "  뒤 이미지의 origin/partition 이 보존됨" "$(it_f "$IT/merged.json" '(d["stages"][-1]["origin"], d["stages"][-1].get("partition"))')" "('medium', 'second')"
+chk "  v1 필드가 그대로 (file_range · state · entry_pc_file_offset)" "$(it_f "$IT/merged.json" 'all(k in s for s in d["stages"] for k in ("file_range","state","entry_pc_file_offset"))')" "True"
+chk "  합친 지도에서도 시험 두 쪽이 같은 PC 를 얻음" \
+    "$(python3 "$S/verify.py" "$IT" --stage-map "$IT/merged.json" --watch-list | tr ',' '\n' | grep -c .)" \
+    "$(it_f "$IT/merged.json" 'sum(1 for s in d["stages"] if s["state"]=="exec" and s.get("entry_pc"))')"
+printf 'not json' > "$IT/bad.json"
+python3 "$S/stage_map.py" --merge "$IT/sm.json" "$IT/bad.json" --out "$IT/m2.json" >/dev/null 2>&1
+chk "읽을 수 없는 입력이면 종료코드 2 (파일을 쓰지 않음)" "$?:$([ -f "$IT/m2.json" ] && echo wrote || echo none)" "2:none"
+
+hdr "integration 3. 트레이스: 진입 PC 는 '실행된 줄'로만 센다 (FAR 줄에 이름만 나온 것은 진입이 아니다)"
+printf 'IN: f\n0x0000000040080000:  d53800a0  mrs x0, mpidr_el1\nTaking exception 3 [Data Abort]\n  FAR 0x0000000048200000\n0x0000000048200000:  e59f0000  ldr r0, [pc]\n' \
+  | python3 "$S/trace_filter.py" --out "$IT/tf.log" --stats "$IT/tf.json" --watch 0x40080000,0x48200000
+chk "느슨한 목격 (예전 의미)은 FAR 줄도 센다 — 둘 다" "$(it_f "$IT/tf.json" '[e["pc"] for e in d["stage_entries_seen"]]')" "['0x40080000', '0x48200000']"
+chk "  실행 목격은 명령 줄에서만, 순서대로 (줄 번호가 FAR 줄이 아니라 뒤의 명령 줄)" "$(it_f "$IT/tf.json" '[(e["pc"], e["line"]) for e in d["stage_entries_executed"]]')" "[('0x40080000', 2), ('0x48200000', 5)]"
+printf 'Taking exception 3\n  FAR 0x0000000048200000\n  ELR 0x0000000048200000\n' \
+  | python3 "$S/trace_filter.py" --out "$IT/tf2.log" --stats "$IT/tf2.json" --watch 0x48200000
+chk "FAR/ELR 줄에만 나온 PC 는 실행 목격이 아니다" "$(it_f "$IT/tf2.json" '(len(d["stage_entries_seen"]), len(d["stage_entries_executed"]))')" "(1, 0)"
+
+hdr "integration 4. 말이 없는 스테이지의 진입 칸은 PC 로 인정된다 (stage_rungs.json · run_full.sh)"
+RW=$(new_ws pcrung)
+cat > "$RW/stage_map.json" <<'JSON'
+{"schema_version": 2, "arch": "arm64", "stages": [
+ {"index": 0, "name": "alpha", "state": "exec", "entry_pc": "0x40080000", "arch": "aarch64", "origin": "container",
+  "file_range": [0, 4096], "base": {"load_base": 1074266112}, "entry_pc_file_offset": 0},
+ {"index": 1, "name": "beta",  "state": "exec", "entry_pc": "0x48200000", "arch": "aarch64", "origin": "container",
+  "file_range": [4096, 8192], "base": {"load_base": 1209008128}, "entry_pc_file_offset": 4096},
+ {"index": 2, "name": "gamma", "state": "exec", "entry_pc": "0x50100000", "arch": "aarch64", "origin": "container",
+  "file_range": [8192, 12288], "base": {"load_base": 1343225856}, "entry_pc_file_offset": 8192}]}
+JSON
+cat > "$RW/stage_rungs.json" <<'JSON'
+{"schema": 1, "rungs": [
+ {"rung": "alpha_entry", "stage": "alpha", "index": 0, "entry_pc": "0x40080000"},
+ {"rung": "beta_entry",  "stage": "beta",  "index": 1, "entry_pc": "0x48200000"},
+ {"rung": "gamma_entry", "stage": "gamma", "index": 2, "entry_pc": "0x50100000"}]}
+JSON
+printf 'alpha_entry\tALPHA-BANNER\n' > "$RW/milestone_tokens.txt"
+printf 'x' > "$RW/bl.bin"
+printf 'ALPHA-BANNER\n' > "$ROOT/it_con.txt"
+# beta 는 명령 줄로 실행됨, gamma 는 FAR 줄에만 나옴
+printf 'IN: f\n0x0000000048200000:  d503201f  nop\nTaking exception 3\n  FAR 0x0000000050100000\n' > "$ROOT/it_trc.txt"
+it_make_qemu "$ROOT/it_con.txt" "$ROOT/it_trc.txt"
+QEMU="$BIN/fake-qemu" bash "$S/run_full.sh" "$RW" m "$RW/bl.bin" help 1 shell "alpha_entry,beta_entry,gamma_entry" >/dev/null 2>&1
+chk "토큰이 있는 칸은 토큰으로, 없는 칸은 실행된 PC 로 인정" "$(it_f "$RW/fingerprint.json" 'sorted(d["milestones_reached"])')" "['alpha_entry', 'beta_entry']"
+chk "  FAR 줄에만 나온 스테이지(gamma)는 인정하지 않는다" "$(it_f "$RW/fingerprint.json" '"gamma_entry" in d["milestones_reached"]')" "False"
+chk "  가장 높은 칸이 마일스톤" "$(it_f "$RW/fingerprint.json" 'd["milestone"]')" "beta_entry"
+# 머신 소스가 토큰을 갖고 있으면 PC 로 센 칸까지 전부 취소 (주입은 우선)
+printf 'static const char *x = "ALPHA-BANNER";\n' > "$RW/06_machine/machine.c"
+QEMU="$BIN/fake-qemu" bash "$S/run_full.sh" "$RW" m "$RW/bl.bin" help 2 shell "alpha_entry,beta_entry,gamma_entry" >/dev/null 2>&1
+chk "출처 게이트가 걸리면 PC 로 센 칸도 인정하지 않는다" "$(it_f "$RW/fingerprint.json" '(d["milestones_reached"], d["source_gate"]["injected"])')" "([], True)"
+rm -f "$RW/06_machine/machine.c"
+# 첫 스테이지의 진입은 머신이 CPU 를 놓은 자리라 PC 만으로는 인정하지 않는다
+printf '' > "$RW/milestone_tokens.txt"
+printf 'IN: f\n0x0000000040080000:  d503201f  nop\n0x0000000048200000:  d503201f  nop\n' > "$ROOT/it_trc2.txt"
+it_make_qemu "$ROOT/it_con.txt" "$ROOT/it_trc2.txt"
+QEMU="$BIN/fake-qemu" bash "$S/run_full.sh" "$RW" m "$RW/bl.bin" help 4 shell "alpha_entry,beta_entry,gamma_entry" >/dev/null 2>&1
+chk "첫 스테이지(alpha)는 PC 로 인정하지 않고, 그 뒤 스테이지(beta)는 인정" "$(it_f "$RW/fingerprint.json" 'd["milestones_reached"]')" "['beta_entry']"
+it_make_qemu "$ROOT/it_con.txt" "$ROOT/it_trc.txt"
+# 토큰 파일에 그 칸의 줄이 이미 있으면 (문자열이 주인) PC 로는 올리지 않는다
+printf 'alpha_entry\tALPHA-BANNER\nbeta_entry\tNEVER-PRINTED\n' > "$RW/milestone_tokens.txt"
+QEMU="$BIN/fake-qemu" bash "$S/run_full.sh" "$RW" m "$RW/bl.bin" help 3 shell "alpha_entry,beta_entry,gamma_entry" >/dev/null 2>&1
+chk "자기 토큰이 있는 칸은 토큰이 안 보이면 PC 가 있어도 올리지 않는다" "$(it_f "$RW/fingerprint.json" 'd["milestones_reached"]')" "['alpha_entry']"
+
+hdr "integration 5. 하니스: 표면 없음(--surface none)은 입력을 주지 않고, 입력 대기는 관측으로만 말한다"
+cat > "$IT/fq_parked.py" <<'PY'
+import sys, time
+# 처음 한 줄을 찍고 조용해진 뒤, 수신 상태 폴링 횟수가 계속 늘어난다
+sys.stdout.write("boot line\n"); sys.stdout.flush()
+p = 0; t0 = time.time()
+while time.time() - t0 < 30:
+    p += 1000000
+    sys.stderr.write("qemu-system-aarch64: info: REHOST-RX s=0 e=%d p=%d q=0\n" % (p, p)); sys.stderr.flush()
+    time.sleep(0.25)
+PY
+cat > "$IT/fq_chatty.py" <<'PY'
+import sys, time
+p = 0; t0 = time.time()
+while time.time() - t0 < 30:
+    p += 1000000
+    sys.stdout.write("still printing %d\n" % p); sys.stdout.flush()
+    sys.stderr.write("REHOST-RX s=0 e=%d p=%d q=0\n" % (p, p)); sys.stderr.flush()
+    time.sleep(0.25)
+PY
+cat > "$IT/fq_flat.py" <<'PY'
+import sys, time
+sys.stdout.write("boot line\n"); sys.stdout.flush()
+sys.stderr.write("REHOST-RX s=0 e=1 p=1 q=0\n"); sys.stderr.flush()
+time.sleep(30)
+PY
+cat > "$IT/fq_mute.py" <<'PY'
+import sys, time
+sys.stdout.write("boot line\n"); sys.stdout.flush()
+time.sleep(30)
+PY
+hrun() {   # $1 = fake qemu, $2 = surface -> summary json path
+    local out="$IT/hs_$(basename "$1" .py)_$2.json"
+    python3 "$S/uart_harness.py" --console "$IT/hc.txt" --input-log "$IT/hi.txt" --summary "$out" \
+        --timeout 5 --surface "$2" -- python3 "$1" >/dev/null 2>&1
+    echo "$out"
+}
+J=$(hrun "$IT/fq_parked.py" none)
+chk "표면 없음: 입력을 한 바이트도 주지 않음 (input_offered=false, bytes_sent=0)" "$(it_f "$J" '(d["input_offered"], d["bytes_sent"], d["supply_attempts"])')" "(False, 0, 0)"
+chk "  굶음(input_starved)도 false — 준 것이 없으니 못 읽었다고 말할 수 없다" "$(it_f "$J" 'd["input_starved"]')" "False"
+chk "  조용해진 뒤 폴링이 계속 늘면 waiting_for_input=true" "$(it_f "$J" 'd["waiting_for_input"]')" "True"
+J=$(hrun "$IT/fq_chatty.py" none)
+chk "콘솔이 계속 움직이면 폴링이 늘어도 waiting_for_input=false" "$(it_f "$J" 'd["waiting_for_input"]')" "False"
+J=$(hrun "$IT/fq_flat.py" none)
+chk "폴링 횟수가 늘지 않으면 waiting_for_input=false" "$(it_f "$J" 'd["waiting_for_input"]')" "False"
+J=$(hrun "$IT/fq_mute.py" none)
+chk "머신이 RX 를 보고하지 않으면 null (모른다는 것은 아니라는 뜻이 아니다)" "$(it_f "$J" 'd["waiting_for_input"]')" "None"
+J=$(hrun "$IT/fq_parked.py" shell)
+chk "표면이 있으면 예전처럼 패턴을 준다 (회귀)" "$(it_f "$J" 'd["input_offered"]')" "True"
+# run_full.sh → fingerprint.json → run_round.sh → observation.json 로 그대로 흐른다
+RP=$(new_ws parked); printf 'x' > "$RP/bl.bin"
+cat > "$BIN/fake-qemu-parked" <<EOF
+#!/usr/bin/env bash
+exec python3 "$IT/fq_parked.py"
+EOF
+chmod +x "$BIN/fake-qemu-parked"
+TIMEOUT=5 TIMEOUT_PROBE=0 QEMU="$BIN/fake-qemu-parked" bash "$S/run_round.sh" "$RP" m 1 autoboot "autoboot" "$RP/bl.bin" help none > "$IT/obs_parked.json" 2>/dev/null
+chk "observation.json 의 waiting_for_input 이 하니스 판정 그대로" "$(it_f "$IT/obs_parked.json" '(d["waiting_for_input"], d["input_offered"], d["input_starved"], d["rx_reported"])')" "(True, False, False, True)"
+
+hdr "integration 6. C12: observation.json 의 새 키를 파이프라인 스키마가 안다"
+chk "run_round.sh 가 쓰는 C12 키 (channels · kernel_alive_evidence · guest_reset_signal)" \
+    "$(it_f "$IT/obs_parked.json" 'all(k in d for k in ("channels","kernel_alive_evidence","guest_reset_signal","waiting_for_input"))')" "True"
+PY_SCHEMA=$(python3 - "$REPO/workflows/pipeline.js" <<'PY'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"const RUN_SCHEMA = \{(.*?)\n\}\n", s, re.S)
+print(" ".join(sorted(set(re.findall(r"^\s{4}([a-z_]+):", m.group(1), re.M)))))
+PY
+)
+for k in channels kernel_alive_evidence guest_reset_signal waiting_for_input kernel_last_time kernel_uniq kernel_moving early_exit; do
+    case " $PY_SCHEMA " in *" $k "*) ok "RUN_SCHEMA 에 $k" ;; *) bad "RUN_SCHEMA 에 $k" "파이프라인 스키마에 없음" ;; esac
+done
+chk "RUN_SCHEMA 의 모든 키를 run_round.sh 가 쓴다 (없는 키를 기다리지 않는다)" \
+    "$(python3 - "$IT/obs_parked.json" "$PY_SCHEMA" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+missing = [k for k in sys.argv[2].split() if k not in d and k not in ("type", "properties", "required")]
+print("ok" if not missing else missing)
+PY
+)" "ok"
+
+hdr "integration 7. C2: 같은 milestone_tokens.txt 를 세 쪽이 같게 읽는다 (세 번째 열 = 채널)"
+printf 'shell\tS-BOOT #\nkernel_entry\tStarting kernel\tuart\nkernel_alive\tLinux version\tmemdump\nverify_ok\tverify ok\r\nbare line for the surface\n' > "$IT/tokens.txt"
+mkdir -p "$IT/tokws"; cp "$IT/tokens.txt" "$IT/tokws/milestone_tokens.txt"
+chk "verify.py milestone_token" \
+    "$(python3 - "$S" "$IT/tokws" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import verify
+w = sys.argv[2]
+print([verify.milestone_token(w, n) for n in ("shell", "kernel_entry", "kernel_alive")])
+PY
+)" "[('S-BOOT #', 'uart'), ('Starting kernel', 'uart'), ('Linux version', 'memdump')]"
+chk "memdump_observe.py read_tokens (같은 파일)" \
+    "$(python3 - "$S" "$IT/tokws/milestone_tokens.txt" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import memdump_observe as mo
+rows = mo.read_tokens(sys.argv[2])
+print([(m, t, c) for (m, t, c) in rows if m in ("shell", "kernel_entry", "kernel_alive")])
+PY
+)" "[('shell', 'S-BOOT #', 'uart'), ('kernel_entry', 'Starting kernel', 'uart'), ('kernel_alive', 'Linux version', 'memdump')]"
+printf 'Starting kernel\nS-BOOT # \n' > "$ROOT/it_c2.txt"; : > "$ROOT/it_c2t.txt"
+C2=$(new_ws c2); printf 'x' > "$C2/bl.bin"; cp "$IT/tokens.txt" "$C2/milestone_tokens.txt"
+it_make_qemu "$ROOT/it_c2.txt" "$ROOT/it_c2t.txt"
+QEMU="$BIN/fake-qemu" bash "$S/run_full.sh" "$C2" m "$C2/bl.bin" help 1 shell "shell,kernel_entry,kernel_alive" >/dev/null 2>&1
+chk "run_full.sh: uart 열은 콘솔에서, memdump 열은 콘솔로 인정하지 않는다" "$(it_f "$C2/fingerprint.json" 'sorted(d["milestones_reached"])')" "['kernel_entry', 'shell']"
+
+hdr "integration 8. C4: memdump_plan.json — 쓰는 쪽(derive)과 읽는 세 쪽(check-plan · 보호 영역 · 합친 로그)"
+printf '[LK] pstore_addr:0x5000, pstore_size:0x4000, pstore_console_size:0x800\nqemu-system-aarch64: info: rehost: pstore addr:0x9000, size:0x100, pstore_console_size:0x10\n' > "$IT/lk.txt"
+python3 "$S/memdump_observe.py" derive --bootloader-log "$IT/lk.txt" --out "$IT/memdump_plan.json" >/dev/null 2>&1
+chk "derive: 호스트 줄은 후보가 아니다 (우리 줄이 영역을 지목해도 충돌로 끝나지 않음)" "$(it_f "$IT/memdump_plan.json" '(d["region_base"], d["region_size"], d["console_size"], d["source"])')" "('0x5000', 16384, 2048, 'lk_log')"
+chk "check-plan 이 그 파일을 받아들임" "$(python3 "$S/memdump_observe.py" check-plan "$IT/memdump_plan.json" >/dev/null 2>&1; echo $?)" "0"
+chk "verify_gates 가 같은 파일에서 보호 영역을 읽음" "$(python3 -c "
+import sys; sys.path.insert(0,'$S')
+import verify_gates as vg
+print(vg.plan_ranges('$IT'))")" "[(20480, 16384)]"
+chk "C4 필수 키가 모두 있다" "$(it_f "$IT/memdump_plan.json" 'all(k in d for k in ("channel","region_base","region_size","console_size","source","evidence"))')" "True"
+
+hdr "integration 9. 게이트 1 ↔ 템플릿: 채운 템플릿이 게이트 1·3 을 통과한다 (UART 출력 경로 1, 수신 주입 없음)"
+TW="$IT/tpl"; mkdir -p "$TW/06_machine" "$TW/07_logs" "$TW/03_bootloader"
+head -c 4096 /dev/urandom > "$TW/03_bootloader/fw.bin"
+printf '### #1 x\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: s\n' > "$TW/06_machine/bypasses.md"
+printf 'boot ok\n' > "$TW/07_logs/console_1.txt"
+# 합성 자리표시자 값(0x1000 의 배수)과 겹치지 않는 보호 영역
+printf '{"channel":"memdump","region_base":"0x7f000000","region_size":1048576,"console_size":65536,"source":"cmdline","evidence":"fixture"}\n' > "$TW/memdump_plan.json"
+it_fill() {   # $1 = 템플릿, $2 = 출력 — 코드 자리의 자리표시자만 합성값으로 채운다
+    python3 - "$1" "$2" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+code = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+vals, i = {}, 0
+for n in sorted(set(re.findall(r'\{\{([A-Z0-9_]+)\}\}', code))):
+    if n in ('MODEL', 'MODEL_LOWER'): vals[n] = 'dummy'
+    elif n.startswith('CPU') and n.endswith('TYPE'): vals[n] = 'cortex-a55'
+    elif '_HAS_' in n or n.startswith('HAS_'): vals[n] = 'true'
+    elif n == 'SMP': vals[n] = '1'
+    elif n == 'GIC_REVISION': vals[n] = '3'
+    elif n == 'GIC_NUM_IRQ': vals[n] = '288'
+    elif n == 'HANDOFF_COPY_REGS': vals[n] = '4'
+    elif n.endswith('_HZ'): vals[n] = '13000000'
+    elif n.endswith('_STR') or n.endswith('_NAME'): vals[n] = 'dummy'
+    else:
+        i += 1; vals[n] = str(0x1000 * i)
+for n, v in vals.items(): s = s.replace('{{%s}}' % n, v)
+open(sys.argv[2], 'w').write(s)
+PY
+}
+for tpl in machine_mixed_arch machine_full; do
+    rm -f "$TW/06_machine"/*.c
+    it_fill "$REPO/templates/$tpl.c.tmpl" "$TW/06_machine/machine_full.c"
+    [ "$tpl" = machine_full ] && it_fill "$REPO/templates/storage_hci.c.tmpl" "$TW/06_machine/storage_hci.c"
+    J=$(python3 "$S/verify.py" "$TW" --target F2 --container "$TW/03_bootloader/fw.bin" --round 1 2>/dev/null)
+    chk "$tpl: 게이트 1 (소스 negative · UART 경로 1) 통과" "$(echo "$J" | it_j 'd["items"][0]["pass"]')" "True"
+    chk "$tpl: 게이트 3 (입력 출처) 통과" "$(echo "$J" | it_j 'd["items"][2]["pass"]')" "True"
+done
+rm -f "$TW/06_machine"/*.c
+it_fill "$REPO/templates/machine_mixed_arch.c.tmpl" "$TW/06_machine/machine_full.c"
+J=$(python3 "$S/verify.py" "$TW" --target F2 --container "$TW/03_bootloader/fw.bin" --round 1 2>/dev/null)
+chk "메모리 덤프 계획이 있으면 게이트 1 이 게스트 메모리 쓰기 위치를 알려준다 (통과를 막지 않음)" \
+    "$(echo "$J" | it_j '("게스트 메모리에 쓰는 호출" in d["items"][0]["evidence"], d["items"][0]["pass"])')" "(True, True)"
+rm -f "$TW/memdump_plan.json"
+J=$(python3 "$S/verify.py" "$TW" --target F2 --container "$TW/03_bootloader/fw.bin" --round 1 2>/dev/null)
+chk "  계획이 없으면 그 안내는 붙지 않는다" "$(echo "$J" | it_j '"게스트 메모리에 쓰는 호출" in d["items"][0]["evidence"]')" "False"
+chk "템플릿이 RX 보고(REHOST-RX)를 stderr 로 낸다 — 하니스 정규식이 읽는 형식" \
+    "$(python3 - "$S" "$REPO/templates/machine_mixed_arch.c.tmpl" <<'PY'
+import re, sys
+sys.path.insert(0, sys.argv[1])
+import uart_harness as uh
+src = open(sys.argv[2]).read()
+at = src.index('info_report("REHOST-RX')
+stmt = src[at:src.index(';', at)]
+fmt = ''.join(re.findall(r'"([^"]*)"', stmt)).replace('%u', '3').replace('%', '7')
+print(bool(uh.RX_REPORT.search(fmt)), fmt)
+PY
+)" "True REHOST-RX s=7 e=7 p=7 q=3"
+
+hdr "integration 10. C7: 템플릿의 우회 행 태그 · 장부 (check_change.sh 가 같은 규칙으로 읽는다)"
+LW="$IT/ledger"; mkdir -p "$LW/06_machine" "$LW/08_docs/.record/pre"
+printf '/* bypass:7 */\nint a;\n' > "$LW/06_machine/m.c"; cp "$LW/06_machine/m.c" "$LW/08_docs/.record/pre/m.c"
+printf '### #7 첫째\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: 비어 있지 않은 설명\n- 메타: 종류=P; 표지=F; 출처=A; 도출=semi\n' > "$LW/06_machine/bypasses.md"
+printf '/* bypass:7 */\nint b;\n' > "$LW/06_machine/m.c"
+OUT=$(bash "$S/check_change.sh" "$LW" verify 2>/dev/null); RC=$?
+chk "태그가 장부의 #id 와 일치하면 통과 (종료 0)" "$RC:$(echo "$OUT" | it_j 'd["pass"]')" "0:True"
+printf '### #7 첫째\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: (기록 없음)\n' > "$LW/06_machine/bypasses.md"
+OUT=$(bash "$S/check_change.sh" "$LW" verify 2>/dev/null); RC=$?
+chk "부작용이 '(기록 없음)' 이면 거절 (종료 2)" "$RC:$(echo "$OUT" | it_j 'd["bypass_issues"] > 0')" "2:True"
+
+hdr "integration 11. C5: sync_machine.sh — 워크스페이스를 따라 qemu_targets.txt 가 정리되고, machine_full.c 가 hw/arm/<기계>.c 로 간다"
+SW="$IT/sync"; QT="$IT/qtree"; mkdir -p "$SW/06_machine" "$QT/hw/arm"
+printf 'int old;\n' > "$QT/hw/arm/my_machine.c"
+printf 'int full;\n' > "$SW/06_machine/machine_full.c"
+J=$(QEMU_ROOT="$QT" bash "$S/sync_machine.sh" "$SW" my-machine 2>/dev/null); RC=$?
+chk "machine_full.c 가 hw/arm/my_machine.c 로 매핑됨 (Build 가 그 이름으로 복사하라고 한다)" "$RC:$(cat "$QT/hw/arm/my_machine.c")" "0:int full;"
+chk "  매핑이 qemu_targets.txt 에 남음" "$(cut -f1 "$SW/06_machine/qemu_targets.txt")" "machine_full.c"
+printf 'machine_old.c\t%s\nbroken-line-without-tab\n' "$QT/hw/arm/old.c" >> "$SW/06_machine/qemu_targets.txt"
+QEMU_ROOT="$QT" bash "$S/sync_machine.sh" "$SW" my-machine >/dev/null 2>&1
+chk "워크스페이스에 없는 소스의 줄은 빠진다 (verify 가 '빌드된 소스 목록'으로 읽는다)" "$(cut -f1 "$SW/06_machine/qemu_targets.txt" | tr '\n' ' ')" "machine_full.c broken-line-without-tab "
+chk "  남은 소스는 그대로 매핑" "$(grep -c '^machine_full.c' "$SW/06_machine/qemu_targets.txt")" "1"
+
+hdr "integration 12. C11: build_lu.py 가 쓴 출처 기록을 verify 가 읽는다 · detect_medium.py"
+MW="$IT/med"; mkdir -p "$MW/fw" "$MW/06_machine" "$MW/07_logs" "$MW/03_bootloader"
+head -c 8192 /dev/urandom > "$MW/fw/boot.img"; printf 'AVBf' > "$MW/fw/forged.bin"
+python3 - "$MW" <<'PY'
+import json, sys
+json.dump({"medium": "emmc", "partitions": [
+    {"name": "boot", "source": "fw/boot.img"},
+    {"name": "vbmeta", "kind": "forged", "source": "fw/forged.bin"},
+    {"name": "scratch", "kind": "zero", "size": 65536}]}, open(sys.argv[1] + "/lu_manifest.json", "w"))
+PY
+python3 "$S/build_lu.py" "$MW" --out "$MW/fw/lu0.img" >/dev/null 2>&1
+chk "build_lu.py 가 lu_provenance.json 을 이미지 옆에 씀" "$([ -f "$MW/fw/lu_provenance.json" ] && echo yes)" "yes"
+chk "verify_gates.load_medium_kinds 가 그 파일의 kind 를 읽음" \
+    "$(python3 - "$S" "$MW" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import verify_gates as vg
+k = vg.load_medium_kinds(sys.argv[2])
+print({n: v["kind"] for n, v in sorted(k.items())})
+PY
+)" "{'boot': 'firmware', 'scratch': 'zero', 'vbmeta': 'forged'}"
+chk "합성 매체 이미지(lu0.img)와 위조 원본은 게이트 2 의 참조 집합에서 빠진다" \
+    "$(python3 - "$S" "$MW" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import verify_gates as vg
+bs = vg.reference_images(sys.argv[2])
+try:
+    print(sorted(bs.names), sorted(x["file"] for x in bs.excluded))
+finally:
+    bs.close()
+PY
+)" "['boot.img'] ['forged.bin', 'lu0.img']"
+printf 'verify ok\n' > "$MW/07_logs/console_1.txt"; printf 'x' > "$MW/06_machine/m.c"
+printf '### #1 x\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: s\n' > "$MW/06_machine/bypasses.md"
+J=$(python3 "$S/verify.py" "$MW" --target F2 --container "$MW/fw/boot.img" --round 1 2>/dev/null)
+chk "verify_bypass 가 위조 파티션을 센다 (AVB 푸터 확인 포함)" "$(echo "$J" | it_j '[(s["id"], s["count"]) for s in d["verify_bypass"]["signals"] if s["id"]=="forged_media"]')" "[('forged_media', 1)]"
+printf '[SD0] Initialized, eMMC45\n' > "$IT/blog.txt"
+chk "detect_medium.py 의 JSON 키 (hci_kind · evidence) — build_lu 의 --medium 값과 같은 어휘" \
+    "$(python3 "$S/detect_medium.py" --bootloader-log "$IT/blog.txt" | it_j '(d["hci_kind"], isinstance(d["evidence"], list), d["hci_kind"] in ("emmc","ufs","unknown"))')" "('emmc', True, True)"
+
+hdr "integration 13. verify.py: --surface none · 상태 토큰은 도출 파일에서만 (스크립트에 벤더 문자열 없음)"
+J=$(python3 "$S/verify.py" "$MW" --target F2 --container "$MW/fw/boot.img" --round 1 --surface none 2>/dev/null); RC=$?
+chk "--surface none 을 받아들이고 판정을 낸다" "$RC:$(echo "$J" | it_j '"verdict" in d')" "0:True"
+chk "  입력 항목이 명령 토큰 없이도 계산된다 (게이트 3 이 통과/불통과로 나옴)" "$(echo "$J" | it_j 'isinstance(d["items"][2]["pass"], bool)')" "True"
+
+hdr "integration 14. carve_check: 컨테이너 헤더가 선언한 크기만큼 있으면 부분 추출이 아니다"
+python3 - "$IT" <<'PYGEN'
+import struct, sys
+d = sys.argv[1]
+# MTK 꼴 헤더: 매직 · 페이로드 크기 · 이름 · 확장 헤더(0x30 매직, 0x34 헤더 크기)
+def mtk(total, payload):
+    b = bytearray(total)
+    struct.pack_into("<I", b, 0, 0x58881688)
+    struct.pack_into("<I", b, 4, payload)
+    b[8:8 + 4] = b"unit"
+    struct.pack_into("<I", b, 0x30, 0x58891689)
+    struct.pack_into("<I", b, 0x34, 0x200)
+    b[0x200:0x204] = struct.pack("<I", 0xEA000000)
+    return bytes(b)
+open(d + "/hdr_full.img", "wb").write(mtk(0x20000, 0x10000))
+open(d + "/hdr_cut.img", "wb").write(mtk(0x8000, 0x10000))
+PYGEN
+if python3 -c "import capstone" >/dev/null 2>&1; then
+CF=$(python3 "$S/carve_disasm.py" --arch arm32 carve_check "$IT/hdr_full.img" 2>/dev/null)
+chk "토큰이 하나도 없어도 헤더가 선언한 만큼 있으면 is_full (근거 = 컨테이너 헤더)" \
+    "$(echo "$CF" | sed -n 's/^is_full: //p'):$(echo "$CF" | sed -n 's/^is_full_basis: //p')" "True:컨테이너 헤더"
+CF=$(python3 "$S/carve_disasm.py" --arch arm32 carve_check "$IT/hdr_cut.img" 2>/dev/null)
+chk "헤더가 선언한 것보다 파일이 짧으면 carve 의심 (False)" "$(echo "$CF" | sed -n 's/^is_full: //p')" "False"
+printf 'plain bytes with no header at all\n' > "$IT/nohdr.bin"
+CF=$(python3 "$S/carve_disasm.py" --arch arm32 carve_check "$IT/nohdr.bin" 2>/dev/null)
+chk "헤더가 없는 이미지는 예전 문자열 기준 그대로 (False)" "$(echo "$CF" | sed -n 's/^is_full: //p')" "False"
+else
+    ok "SKIP carve_check 시험 (capstone 미설치 - carve_disasm.py 는 capstone 이 필요합니다)"
+fi
+
+hdr "integration 15. 구문 검사 (이번 통합이 건드린 파일)"
+bash -n "$S/run_full.sh" "$S/run_round.sh" "$S/sync_machine.sh" "$REPO/tests/parts/_lib.sh" && ok "구문 검사 (run_full.sh run_round.sh sync_machine.sh _lib.sh)" || bad "구문 검사 (shell)"
+( cd "$S" && PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import ast, sys
+for f in ("uart_harness.py", "trace_filter.py", "stage_map.py", "carve_disasm.py", "verify.py",
+          "verify_gates.py", "memdump_observe.py"):
+    ast.parse(open(f, encoding="utf-8").read(), f)
+PY
+) && ok "구문 검사 (python)" || bad "구문 검사 (python)"
+
+hdr "integration 16. 시험이 사용자의 트레이스 폴더(~/rehost/_traces)를 건드리지 않는다"
+# run_full.sh 는 TRACE_DIR 이 없으면 $HOME/rehost/_traces 에 쓰고 옛 run_*.log 를 지운다 (TRACE_KEEP).
+# 단독 실행되는 부분 시험이 그 값을 받지 못하면 사용자의 실제 트레이스가 지워진다.
+# HOME 을 임시 폴더로 돌려 두고 단독 실행 부분 하나를 실제로 돌려서 본다 (실제 홈은 읽지 않는다).
+TH="$IT/home"; rm -rf "$TH"; mkdir -p "$TH/rehost/_traces"
+for _n in 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114; do
+    printf 'user trace %s\n' "$_n" > "$TH/rehost/_traces/run_$_n.log"
+done
+TH_BEFORE=$(ls -1 "$TH/rehost/_traces" | tr '\n' ' ')
+cat > "$IT/probe_part.sh" <<'PROBE'
+#!/usr/bin/env bash
+. "${PROBE_LIB:-$REPO/tests/parts/_lib.sh}"
+PW=$(new_ws probe); printf 'x' > "$PW/bl.bin"
+QEMU="$PROBE_QEMU" bash "$S/run_full.sh" "$PW" m "$PW/bl.bin" help 1 shell shell >/dev/null 2>&1
+printf 'TRACE_DIR=%s\n' "${TRACE_DIR:-<unset>}"
+parts_finish
+PROBE
+it_make_qemu "$ROOT/it_con.txt" "$ROOT/it_trc.txt"
+env -u TRACE_DIR HOME="$TH" ROOT="$IT/probe_root" REPO="$REPO" PROBE_QEMU="$BIN/fake-qemu" \
+    bash "$IT/probe_part.sh" > "$IT/probe_out.txt" 2>&1
+chk "단독 실행(TRACE_DIR 없음): 사용자의 트레이스 폴더가 그대로다 (새 파일도 없고 지워진 것도 없다)" \
+    "$(ls -1 "$TH/rehost/_traces" | tr '\n' ' ')" "$TH_BEFORE"
+chk "  실행은 실제로 돌았고 트레이스는 시험 폴더로 갔다" "$([ -f "$IT/probe_root/_traces/run_1.log" ] && echo yes || echo no)" "yes"
+rm -rf "$IT/probe_root"
+env HOME="$TH" TRACE_DIR="$TH/rehost/_traces" ROOT="$IT/probe_root" REPO="$REPO" PROBE_QEMU="$BIN/fake-qemu" \
+    bash "$IT/probe_part.sh" > "$IT/probe_out.txt" 2>&1
+chk "  호출자가 TRACE_DIR 을 실제 폴더로 줘도 시험 폴더로 돌린다 (상속값을 쓰지 않는다)" \
+    "$(ls -1 "$TH/rehost/_traces" | tr '\n' ' '):$(grep -c "^TRACE_DIR=$IT/probe_root/_traces$" "$IT/probe_out.txt")" "$TH_BEFORE:1"
+# smoke.sh 처럼 source 되는 경우: chk 가 이미 정의되어 있으면 부모가 정한 값을 존중하되 실제 폴더는 거절
+SRC_LIB="$REPO/tests/parts/_lib.sh"
+SRC_OUT=$(env HOME="$TH" TRACE_DIR="$TH/rehost/_traces" ROOT="$IT/src_root" \
+    bash -c 'chk() { :; }; . "$1"; echo reached' _ "$SRC_LIB" 2>&1); SRC_RC=$?
+chk "source 된 경우: TRACE_DIR 이 실제 폴더 안이면 거절 (종료 2, 이후 시험이 돌지 않는다)" \
+    "$SRC_RC:$(echo "$SRC_OUT" | grep -c '^reached$')" "2:0"
+SRC_OUT=$(env HOME="$TH" TRACE_DIR="$TH/rehost/_traces/../_traces/." ROOT="$IT/src_root" \
+    bash -c 'chk() { :; }; . "$1"; echo reached' _ "$SRC_LIB" 2>&1); SRC_RC=$?
+chk "  경로를 돌려 써도 같다 (실제 경로로 비교)" "$SRC_RC:$(echo "$SRC_OUT" | grep -c '^reached$')" "2:0"
+SRC_OUT=$(env -u TRACE_DIR HOME="$TH" ROOT="$IT/src_root" \
+    bash -c 'chk() { :; }; . "$1"; echo "TD=$TRACE_DIR"' _ "$SRC_LIB" 2>&1); SRC_RC=$?
+chk "  값이 없으면 부모의 ROOT 안으로 정한다 (~/rehost 로 가지 않는다)" "$SRC_RC:$SRC_OUT" "0:TD=$IT/src_root/_traces"
+SRC_OUT=$(env HOME="$TH" TRACE_DIR="$IT/elsewhere/_traces" ROOT="$IT/src_root" \
+    bash -c 'chk() { :; }; . "$1"; echo "TD=$TRACE_DIR"' _ "$SRC_LIB" 2>&1); SRC_RC=$?
+chk "  부모가 시험용 폴더를 정했으면 그대로 쓴다 (smoke.sh 의 경우)" "$SRC_RC:$SRC_OUT" "0:TD=$IT/elsewhere/_traces"
+chk "  거절한 뒤에도 사용자의 폴더는 그대로" "$(ls -1 "$TH/rehost/_traces" | tr '\n' ' ')" "$TH_BEFORE"
+rm -rf "$TH" "$IT/probe_root" "$IT/src_root" "$IT/probe_part.sh" "$IT/probe_out.txt"
+
+parts_finish
