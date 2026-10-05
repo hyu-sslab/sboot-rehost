@@ -309,6 +309,7 @@ PY
 #include <string.h>
 #include <stdarg.h>
 #include <inttypes.h>
+#include <errno.h>
 #define G_GNUC_UNUSED __attribute__((unused))
 #define g_new0(t, n) ((t *)calloc((n), sizeof(t)))
 #define HOST_LOG(fmt, ...) printf("LOG " fmt "\n", ##__VA_ARGS__)
@@ -324,8 +325,6 @@ static AddressSpace address_space_memory;
 static uint8_t gmem[0x10000];
 static MemTxResult address_space_read(AddressSpace *as, uint64_t a, int attrs, void *buf, size_t n) { (void)as; (void)attrs; if (a + n > sizeof(gmem)) return 1; memcpy(buf, gmem + a, n); return 0; }
 static MemTxResult address_space_write(AddressSpace *as, uint64_t a, int attrs, const void *buf, size_t n) { (void)as; (void)attrs; if (a + n > sizeof(gmem)) return 1; memcpy(gmem + a, buf, n); return 0; }
-#define MEMDUMP_BASE 0x8000ULL
-#define MEMDUMP_SIZE 0x1000ULL
 $MT_PML
 $MT_PID
 $MT_PPM
@@ -341,7 +340,24 @@ static void dump(const char *tag) {
     static const unsigned at[] = { 0x300, 0x310, 0x320, 0x330, 0x340, 0x350, 0x360 };
     for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); i++) printf("%s MEM %x %02x%02x\n", tag, at[i], gmem[at[i]], gmem[at[i] + 1]);
 }
-int main(void) {
+int main(int argc, char **argv) {
+    /* "parse <spec>": the REHOST_MEMDUMP_REGION parser alone.  "guard": init from the
+     * environment as the machine does, then try one write into the region. */
+    if (argc > 2 && !strcmp(argv[1], "parse")) {
+        uint64_t b = 0, n = 0;
+        if (memdump_region_parse(argv[2], &b, &n)) printf("PARSE ok %" PRIx64 " %" PRIx64 "\n", b, n);
+        else printf("PARSE bad\n");
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "guard")) {
+        uint8_t g[4] = { 1, 1, 1, 1 };
+        memdump_guard_init();
+        printf("GUARD %" PRIx64 " %" PRIx64 "\n", g_memdump_base, g_memdump_size);
+        printf("GUARD_WRITE %d\n", rehost_guest_write(0x8000, g, 4));
+        return 0;
+    }
+    setenv("REHOST_MEMDUMP_REGION", "0x8000:0x1000", 1);
+    memdump_guard_init();
     memcpy(gmem + 0x100, "BUILD-A", 7);
     memcpy(gmem + 0x200, "BUILD-B", 7);
     memcpy(gmem + 0x300, "\x01\x02", 2); memcpy(gmem + 0x310, "\x03\x04", 2);
@@ -386,6 +402,25 @@ EOF
         chk "쓰기 경로: memdump 영역에 걸치는 쓰기도 거부"               "$(printf '%s\n' "$MT_EOUT" | grep '^WRITE_OVERLAP' | awk '{print $2}')" "0"
         chk "쓰기 경로: 영역 밖 쓰기는 통과"                          "$(printf '%s\n' "$MT_EOUT" | grep '^WRITE_OUTSIDE' | awk '{print $2}')" "1"
         chk "쓰기 경로: 거부된 쓰기가 메모리를 바꾸지 않았다"            "$(printf '%s\n' "$MT_EOUT" | grep '^MEMDUMP_UNTOUCHED' | awk '{print $2}')" "1"
+        # 영역은 컴파일 상수가 아니라 실행 시점의 REHOST_MEMDUMP_REGION=<base>:<size> 로 온다
+        # (게이트 1 이 보호 영역 안의 정수 상수를 참조로 보기 때문). 형식이 어긋나면 머신이 멈춘다.
+        mt_parse() { "$MT_EN/harness" parse "$1" 2>&1; }
+        chk "영역 지정: 16진 <base>:<size>"                          "$(mt_parse '0x8000:0x1000')" "PARSE ok 8000 1000"
+        chk "영역 지정: 십진도 같은 뜻"                                "$(mt_parse '32768:4096')" "PARSE ok 8000 1000"
+        MT_BADSPEC=""
+        for mt_s in "" abc 0x8000 0x8000: 0x8000:0 :0x10 -1:4 " 1:2" 0x8000:-5 0x8000:0x1000x 0xffffffffffffffff:2 1:99999999999999999999999 99999999999999999999999:1; do
+            [ "$(mt_parse "$mt_s")" = "PARSE bad" ] || MT_BADSPEC="$MT_BADSPEC [$mt_s]"
+        done
+        chk "영역 지정: 어긋난 형식은 전부 거부 (빈 값·크기 0·부호·공백·넘침·찌꺼기)"  "${MT_BADSPEC:-none}" "none"
+        MT_G=$(env -u REHOST_MEMDUMP_REGION "$MT_EN/harness" guard 2>&1); MT_GRC=$?
+        chk "영역 미지정: 종료코드 0"                                  "$MT_GRC" "0"
+        chk "영역 미지정: 보호 꺼짐을 호스트 줄로 남긴다"                "$(printf '%s\n' "$MT_G" | grep -c 'LOG memdump guard: off (REHOST_MEMDUMP_REGION not set')" "1"
+        chk "영역 미지정: 보호 범위 0 이라 쓰기가 막히지 않는다 (소스에는 영역이 없다)"  "$(printf '%s\n' "$MT_G" | grep '^GUARD' | tr '\n' ' ')" "GUARD 0 0 GUARD_WRITE 1 "
+        MT_G=$(REHOST_MEMDUMP_REGION=0x8000:0x1000 "$MT_EN/harness" guard 2>&1); MT_GRC=$?
+        chk "영역 지정: 보호 범위를 읽어 쓰기를 막는다"                  "$MT_GRC/$(printf '%s\n' "$MT_G" | grep '^GUARD' | tr '\n' ' ')" "0/GUARD 8000 1000 GUARD_WRITE 0 "
+        chk "영역 지정: 보호 켜짐과 범위를 호스트 줄로 남긴다"            "$(printf '%s\n' "$MT_G" | grep -c 'LOG memdump guard: host-read region 0x8000 size 0x1000 is never written')" "1"
+        MT_G=$(REHOST_MEMDUMP_REGION=0x8000 "$MT_EN/harness" guard 2>&1); MT_GRC=$?
+        chk "영역 형식 오류: 머신이 멈춘다 (틀린 범위는 없는 것보다 나쁘다)"  "$MT_GRC/$(printf '%s\n' "$MT_G" | grep -c "ERR rehost: REHOST_MEMDUMP_REGION must be <base>:<size>")" "1/1"
     else
         bad "엔진 구간이 호스트 cc 로 컴파일된다" "$(head -5 "$MT_EN/cc.err")"
     fi
@@ -438,6 +473,76 @@ if [ -n "${SBOOT_TEST_QEMU_TREE:-}" ] && [ -f "$SBOOT_TEST_QEMU_TREE/build/build
 else
     printf '  \033[2mSKIP\033[0m QEMU 헤더 컴파일 시험 (SBOOT_TEST_QEMU_TREE 미지정)\n'
 fi
+
+# ---------------------------------------------------------------------------
+# 게이트 1 과의 합 — 채운 템플릿을 memdump_plan.json 의 영역으로 실제 게이트에 넣는다
+# (게이트 1 은 보호 영역 안의 정수 상수를 하나라도 찾으면 실패한다. 영역을 상수로 품은
+#  템플릿은 memdump 채널이 켜진 정직한 머신도 게이트 1 을 통과하지 못한다.)
+# ---------------------------------------------------------------------------
+MT_GATE="$MT_DIR/gate1"; mkdir -p "$MT_GATE/ws"
+MT_RBASE=0x70000000; MT_RSIZE=262144      # 합성 영역 — 기기 값이 아니다
+printf '{"channel":"memdump","region_base":"%s","region_size":%s,"console_size":65536,"source":"cmdline","evidence":"synthetic"}\n' \
+    "$MT_RBASE" "$MT_RSIZE" > "$MT_GATE/ws/memdump_plan.json"
+# 템플릿이 영역 자리표시자를 요구하면 Build 는 계획의 값을 거기에 채운다 — 같은 일을 시험이 한다
+# (나머지 자리표시자는 mt_fill 이 채운다)
+cp "$MT_T_MIX" "$MT_GATE/tmpl.in"
+for mt_n in $(grep -o '{{MEMDUMP_[A-Z0-9_]*}}' "$MT_T_MIX" | tr -d '{}' | sort -u); do
+    case "$mt_n" in *SIZE*) mt_v="$MT_RSIZE";; *) mt_v="$MT_RBASE";; esac
+    sed -i.bak "s/{{$mt_n}}/$mt_v/g" "$MT_GATE/tmpl.in"; rm -f "$MT_GATE/tmpl.in.bak"
+done
+mt_fill "$MT_GATE/tmpl.in" "$MT_GATE/filled.c"
+MT_RANGE=$(PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import verify_gates as vg; print(','.join('%#x:%#x' % r for r in vg.plan_ranges(sys.argv[2])))" "$S" "$MT_GATE/ws")
+chk "게이트 합: 계획에서 읽은 보호 범위"                         "$MT_RANGE" "$(printf '%#x:%#x' "$MT_RBASE" "$MT_RSIZE")"
+: > "$MT_GATE/console.txt"
+mt_scan() {   # $1 = 소스 -> "ok/보호 영역 참조 수"
+    PYTHONDONTWRITEBYTECODE=1 python3 "$S/verify_gates.py" scan --console "$MT_GATE/console.txt" \
+        --protected-ranges "$MT_RANGE" "$1" 2>/dev/null \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%s/%d" % (d["ok"], len(d["protected_hits"])))'
+}
+chk "게이트 합: 채운 템플릿은 보호 영역을 참조하지 않아 게이트 1 통과"   "$(mt_scan "$MT_GATE/filled.c")" "True/0"
+chk "게이트 합: 템플릿에 영역을 담는 자리표시자·상수·표 행이 없다"      "$(grep -c 'MEMDUMP_BASE\|MEMDUMP_SIZE\|RES_MEMDUMP' "$MT_T_MIX")" "0"
+# 대조: 옛 방식(영역을 상수로 품음)은 같은 게이트에서 실패한다 — 위 통과가 헛것이 아님을 보인다
+cp "$MT_GATE/filled.c" "$MT_GATE/legacy.c"
+printf '#define MEMDUMP_BASE %sULL\n#define MEMDUMP_SIZE %sULL\n' "$MT_RBASE" "$MT_RSIZE" >> "$MT_GATE/legacy.c"
+chk "게이트 합 대조: 영역을 상수로 품은 소스는 게이트 1 실패"           "$(mt_scan "$MT_GATE/legacy.c")" "False/1"
+
+# ---------------------------------------------------------------------------
+# STATIC.md "주소 창" 표 — 템플릿이 참조하는 표의 정의가 템플릿 안에 있고 설계의 열과 같다
+# ---------------------------------------------------------------------------
+cat > "$MT_DIR/cols_tmpl.py" <<'PY'
+import re, sys
+t = open(sys.argv[1], encoding="utf-8").read()
+i = t.find('STATIC.md "address windows" table. Every')
+blk = t[i:t.index("*/", i)] if i >= 0 else ""
+a, b = blk.find("Columns:"), blk.find("One row per")
+cols = []
+if a >= 0 and b > a:
+    for ln in blk[a + len("Columns:"):b].splitlines():
+        m = re.match(r"^ \*( {6})(\S.*)$", ln)       # 열 줄은 6칸, 이어지는 설명은 더 깊다
+        if m:
+            first = re.split(r"\s{2,}", m.group(2))[0]
+            cols += [c.strip() for c in first.rstrip(",").split(",") if c.strip()]
+print(",".join(cols))
+PY
+cat > "$MT_DIR/cols_doc.py" <<'PY'
+import re, sys
+line = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.startswith("표의 열:")][0]
+print(",".join(re.findall(r"`(\w+)`(?:\([^)]*\))?(?=[,.]|\s*\()", line)))
+PY
+MT_COLS_TMPL=$(python3 "$MT_DIR/cols_tmpl.py" "$MT_T_MIX")
+chk "주소 창 표: 템플릿이 열 열 개를 정의한다"                   "$MT_COLS_TMPL" "base,size,name,source,model,phase,kind,evidence,bypass,security_effect"
+MT_DOC="$REPO/docs/mediatek/machine.md"
+if [ -f "$MT_DOC" ] && grep -q '^표의 열:' "$MT_DOC"; then
+    chk "주소 창 표: 템플릿의 열이 설계(machine.md §6-3)의 열과 같다"   "$MT_COLS_TMPL" "$(python3 "$MT_DIR/cols_doc.py" "$MT_DOC")"
+else
+    printf '  \033[2mSKIP\033[0m 주소 창 표 열 대조 (machine.md 에 "표의 열:" 줄 없음)\n'
+fi
+for mt_v in "shadow | override | dedicated | catchall" "pre_handoff | post_handoff | both" "dtb | disasm | observed | assumed" "M | V | S"; do
+    chk "주소 창 표: 어휘 \"$mt_v\""                              "$(grep -c -- "$mt_v" "$MT_T_MIX" | awk '{print ($1>=1) ? "yes" : "no"}')" "yes"
+done
+chk "주소 창 표: security_effect 의 뜻(서명 검증 경로)이 적혀 있다"    "$(grep -c 'security_effect  true when the firmware reads the value on a signature-verification' "$MT_T_MIX")" "1"
+# 표를 가리키는 곳은 정의 한 곳과 참조 세 곳 (섀도우 · 읽기 덮어쓰기 · 전용 모델) — 정의 없는 참조가 아니다
+chk "주소 창 표: 정의 1 + 참조 3 (섀도우·읽기 덮어쓰기·전용 모델)"     "$(grep -c 'STATIC.md "address windows" table' "$MT_T_MIX")" "4"
 
 # ---------------------------------------------------------------------------
 # 참조 예제 examples/a136u-mt6833

@@ -46,6 +46,22 @@
  *    that is empty or "no record" is invalid.
  *  - g_post_handoff is first-class: a register whose meaning differs before and after
  *    the warm reset into AArch64 consults it, and every such site cites its bypass id.
+ *  - STATIC.md "address windows" table. Every window this machine opens, every read
+ *    override and every injected or assumed value is one row of a table with that heading
+ *    in STATIC.md (appended, never overwritten). The classifier and the fixers read that
+ *    table, not this source, so a fact only in this file reaches nobody. Columns:
+ *      base, size, name,
+ *      source    dtb | disasm | observed | assumed,
+ *      model     shadow | override | dedicated | catchall,
+ *      phase     pre_handoff | post_handoff | both,
+ *      kind      M | V | S,
+ *      evidence  the disassembled function, the log line or the device-tree node,
+ *      bypass    the "#<id>" of its ledger entry (empty for a window modelled faithfully),
+ *      security_effect  true when the firmware reads the value on a signature-verification
+ *                path (fuse, life cycle, lock state); false otherwise.
+ *    One row per shadow_specs row, per rehost_add_dedicated call, per read_overrides row
+ *    and reg_hooks row (it shares the bypass id of its source tag), and per value that is
+ *    assumed instead of derived (the vector page, the first stage's RAM size).
  */
 
 #include "qemu/osdep.h"
@@ -117,11 +133,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(RehostMixedState, REHOST_MIXED_MACHINE)
 #define VECTOR_PAGE_BASE {{VECTOR_PAGE_BASE}}ULL
 #define VECTOR_PAGE_SIZE ({{VECTOR_PAGE_SIZE_KB}}ULL * KiB)
 
-/* Host-visible kernel-log region (memdump channel, memdump_plan.json). The host reads
- * it; the machine must never write it. Write 0 and 0 when memdump_plan.json is absent
- * (channel off). rehost_guest_write() refuses any write that intersects it. */
-#define MEMDUMP_BASE     {{MEMDUMP_BASE}}ULL
-#define MEMDUMP_SIZE     {{MEMDUMP_SIZE}}ULL
+/* Host-visible kernel-log region (memdump channel, memdump_plan.json): the host reads
+ * it, the machine never writes it. It is deliberately NOT a placeholder or a constant
+ * here. Gate 1 reads any integer constant inside that region as a reference to it, and a
+ * source that names the region cannot show it does not write it. The region arrives at
+ * run time in REHOST_MEMDUMP_REGION=<base>:<size> (see memdump_guard_init), exported by
+ * the run script from memdump_plan.json. Do not add the region to any table in this file
+ * either (reserved_spans, shadow_specs, patch rows). */
 
 /* Kernel VA -> PA, valid ONLY without address-space randomisation (record that
  * condition in every ledger entry that uses it). For rows that name a kernel address. */
@@ -170,6 +188,7 @@ struct RehostMixedState {
     CharFrontend uart_chr;
     uint8_t  rx[256];
     unsigned rx_head, rx_tail, rx_count;
+    uint64_t rx_served, rx_empty, rx_polls;   /* reported on stderr (rehost_rx_report) */
     BlockBackend *medium;              /* the synthesised boot medium (connection point below) */
     QEMUTimer *handoff_timer, *patch_timer, *heartbeat_timer;
 };
@@ -183,6 +202,9 @@ static bool g_patches_enabled = true;
 /* =========================================================================
  * Diagnostic environment variables (read once; none changes what the firmware
  * is told unless noted - those that do must be recorded when used).
+ *   REHOST_MEMDUMP_REGION=<base>:<size>
+ *                            not a diagnostic: the host-read memdump region the machine
+ *                            must never write (see memdump_guard_init)
  *   REHOST_HEARTBEAT=1       host line each virtual second (virtual vs real time)
  *   REHOST_TIME_SCALE=<n>    free-running counters of dedicated timer models run n
  *                            times faster (changes what the firmware measures)
@@ -210,13 +232,51 @@ static G_GNUC_UNUSED uint64_t rehost_virtual_ticks(uint32_t freq_hz) {
  * ========================================================================= */
 
 /* begin: guest memory access */
+/* The host-read region, from REHOST_MEMDUMP_REGION. Size 0 = no guard. */
+static uint64_t g_memdump_base, g_memdump_size;
+
+/* "<base>:<size>", each a C integer (0x.. hex or decimal). Anything else is refused: a
+ * guard that half-parsed would guard a different range than the one the host reads. */
+static bool memdump_region_parse(const char *spec, uint64_t *base, uint64_t *size) {
+    char *end;
+    if (!spec || *spec < '0' || *spec > '9') return false;
+    errno = 0;
+    uint64_t b = strtoull(spec, &end, 0);
+    if (errno || *end != ':' || end[1] < '0' || end[1] > '9') return false;
+    const char *p = end + 1;
+    uint64_t n = strtoull(p, &end, 0);
+    if (errno || *end != '\0' || n == 0 || b + n < b) return false;
+    *base = b;
+    *size = n;
+    return true;
+}
+
+/* Without the variable there is no guard (logged: a silent "off" would read as "on"). A
+ * malformed value stops the machine, like a malformed patch row: the guard is a safety
+ * property, and a wrong range is worse than none. */
+static void memdump_guard_init(void) {
+    const char *v = getenv("REHOST_MEMDUMP_REGION");
+    if (!v || !*v) {
+        HOST_LOG("memdump guard: off (REHOST_MEMDUMP_REGION not set; with the memdump "
+                 "channel on, the run script must export it)");
+        return;
+    }
+    if (!memdump_region_parse(v, &g_memdump_base, &g_memdump_size)) {
+        error_report("rehost: REHOST_MEMDUMP_REGION must be <base>:<size> (C integers, "
+                     "size > 0), got '%s'", v);
+        exit(1);
+    }
+    HOST_LOG("memdump guard: host-read region 0x%" PRIx64 " size 0x%" PRIx64
+             " is never written", g_memdump_base, g_memdump_size);
+}
+
 static bool rehost_guest_read(uint64_t addr, void *buf, size_t len) {
     return address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
                               buf, len) == MEMTX_OK;
 }
 
 static bool in_memdump(uint64_t addr, uint64_t len) {
-    return MEMDUMP_SIZE && addr < MEMDUMP_BASE + MEMDUMP_SIZE && MEMDUMP_BASE < addr + len;
+    return g_memdump_size && addr < g_memdump_base + g_memdump_size && g_memdump_base < addr + len;
 }
 
 /* address_space_write (not a raw RAM pointer) so translated blocks over the written
@@ -236,7 +296,8 @@ static bool rehost_guest_write(uint64_t addr, const void *buf, size_t len) {
 /* =========================================================================
  * Layer 1 - dedicated models (stateful devices)
  * Mapped first so they win over the shadow and catch-all layers. Record each as a
- * ledger entry with its kind (M model / V value / S stub) and the evidence.
+ * ledger entry with its kind (M model / V value / S stub) and the evidence, and one row
+ * of the STATIC.md "address windows" table (model dedicated).
  * ========================================================================= */
 
 typedef struct DedicatedRange { uint64_t base, size; const char *name; } DedicatedRange;
@@ -315,21 +376,41 @@ static void uart_receive(void *opaque, const uint8_t *buf, int sz) {
 /* There is deliberately no function that fills rx[] from inside the machine. Input
  * arrives only through uart_receive above, i.e. from outside QEMU (honesty rule 7). */
 
+/* Reported on stderr, never on the console: scripts/uart_harness.py reads these lines to
+ * learn whether the firmware ever looked at its input, and whether it sits parked polling
+ * it. A line carries only counters - nothing here can reach the console file. Field names
+ * are single letters on purpose (verify.py asks whether a console token appears in a
+ * machine string literal; nothing shorter than five characters can collide).
+ *   s = bytes handed to the firmware   e = reads that found the buffer empty
+ *   p = status-register polls          q = bytes still queued */
+static void rehost_rx_report(RehostMixedState *s) {
+    info_report("REHOST-RX s=%" PRIu64 " e=%" PRIu64 " p=%" PRIu64 " q=%u",
+                s->rx_served, s->rx_empty, s->rx_polls, s->rx_count);
+}
+
 static uint64_t uart_read(void *opaque, hwaddr off, unsigned sz) {
     RehostMixedState *s = opaque;
     if (off == UART_STAT_OFF) {
         uint64_t st = UART_STAT_TX_READY;
         if (s->rx_count > 0) st |= UART_STAT_RX_READY;
+        s->rx_polls++;
+        if (s->rx_polls == 1 || (s->rx_polls & ((1ULL << 20) - 1)) == 0) rehost_rx_report(s);
         return st;
     }
     if (off == UART_RX_OFF && s->rx_count > 0) {
         uint8_t b = s->rx[s->rx_tail];
         s->rx_tail = (s->rx_tail + 1) % sizeof(s->rx);
         s->rx_count--;
+        s->rx_served++;
         /* Required: once can_receive returned 0, QEMU stops feeding this chardev until
          * told the backlog cleared. */
         qemu_chr_fe_accept_input(&s->uart_chr);
+        if (s->rx_count == 0) rehost_rx_report(s);
         return b;
+    }
+    if (off == UART_RX_OFF) {
+        s->rx_empty++;
+        if (s->rx_empty == 1 || (s->rx_empty & ((1ULL << 16) - 1)) == 0) rehost_rx_report(s);
     }
     return 0;
 }
@@ -371,8 +452,10 @@ typedef struct ShadowSpec { const char *name; uint64_t base, size; } ShadowSpec;
 static const ShadowSpec shadow_specs[] = {
     /* {{SHADOW_WINDOWS_BLOCK}}
      * One row per peripheral window from the device tree (or code literals), with the
-     * window's name and the source recorded in STATIC.md "address windows". A window that
-     * overlaps a dedicated model is skipped at map time. */
+     * window's name. Each row has a row in the STATIC.md "address windows" table (model
+     * shadow; columns in the Conventions at the top) - the source column says where the
+     * base and size came from. A window that overlaps a dedicated model is skipped at map
+     * time. */
     { .name = NULL }
 };
 
@@ -385,7 +468,7 @@ typedef struct ShadowWindow {
 
 /* Read overrides: the value a polling loop waits for, injected at read time. Each row
  * is derived from the loop it unblocks (loop address, bit, why) and shares its row with
- * the STATIC.md "address windows" table. */
+ * the STATIC.md "address windows" table (model override; same bypass id as the tag). */
 enum { OVR_SET_BITS, OVR_CLEAR_BITS, OVR_EXACT };
 typedef struct ReadOverride {
     const char *id;       /* bypass id; NULL ends the table */
@@ -518,15 +601,14 @@ static const StagePlace stages[] = {
     { .name = NULL }
 };
 
-/* Memory the firmware reserves for itself and for the host (derived from the
- * bootloader's own reservation log or the device tree). Logged at init so STATIC.md can
- * cite them; the machine does not model them beyond keeping the host-read region
- * unwritten. */
-enum { RES_PLAIN, RES_MEMDUMP };
-typedef struct ReservedSpan { const char *name; uint64_t base, size; int role; } ReservedSpan;
+/* Memory the firmware reserves for itself (derived from the bootloader's own reservation
+ * log or the device tree). Logged at init so STATIC.md can cite them; the machine does not
+ * model them. NOT the host-read memdump region: that one is never listed in this source
+ * (see the note at the top, REHOST_MEMDUMP_REGION). */
+typedef struct ReservedSpan { const char *name; uint64_t base, size; } ReservedSpan;
 static const ReservedSpan reserved_spans[] = {
     /* {{RESERVED_SPANS_BLOCK}}
-     * { "<name>", <base>, <size>, RES_PLAIN | RES_MEMDUMP }, ... */
+     * { "<name>", <base>, <size> }, ... */
     { .name = NULL }
 };
 
@@ -801,7 +883,13 @@ static void rehost_cpu64_cpregs(ARMCPU *cpu) {
  * redistributor was another frame, its private interrupts stayed secure, and no tick ever
  * arrived. Hence: the CPU that runs the monitor FIRST. This is a build-layer premise (a
  * fixer cannot repair it). Whether it applies to a chip is derived from the monitor's own
- * redistributor setup, not assumed. */
+ * redistributor setup, not assumed.
+ *
+ * Stop point name: gic_redistributor_order (the family stop-point table under knowledge/). Its signature
+ * is a kernel that stops ticking (log silent, CPUs idle in WFI, no exception storm) after
+ * the bootloader and the monitor ran normally. The remedy is a REBUILD with the creation
+ * order corrected - the order is decided right here, so this is where a rebuild changes it
+ * (CPU_MONITOR / CPU_BOOT above). A fixer can only treat the next symptom. */
 static void rehost_create_cpus(RehostMixedState *s) {
     Object *o64 = object_new(ARM_CPU_TYPE_NAME("{{CPU64_TYPE}}"));
     object_property_set_bool(o64, "has_el3", {{CPU64_HAS_EL3}}, &error_fatal);
@@ -981,6 +1069,7 @@ static void rehost_init(MachineState *ms) {
     MemoryRegion *sysmem = get_system_memory();
     g_state = s;
     rehost_env_init();
+    memdump_guard_init();
 
     if (ms->ram_size != DRAM_SIZE) {
         warn_report("rehost: -m differs from the derived DRAM size");
@@ -1014,8 +1103,7 @@ static void rehost_init(MachineState *ms) {
     rehost_medium_connect(s);
 
     for (const ReservedSpan *r = reserved_spans; r->name; r++) {
-        HOST_LOG("reserved %s 0x%" PRIx64 " size 0x%" PRIx64 "%s", r->name, r->base, r->size,
-                 r->role == RES_MEMDUMP ? " (host-read, never written)" : "");
+        HOST_LOG("reserved %s 0x%" PRIx64 " size 0x%" PRIx64, r->name, r->base, r->size);
     }
 
     rehost_map_shadows(sysmem);
