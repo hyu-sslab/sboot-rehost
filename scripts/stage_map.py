@@ -37,13 +37,22 @@ Usage:
 One image per run. A chain whose stages live in several images (a preloader
 container, then a bootloader the preloader reads from the medium) is mapped one
 image at a time - `--origin medium --partition <name>` for the later ones - and
-the caller combines them in chain order.
+then combined, in chain order:
+
+  stage_map.py --merge a.json b.json ... [--out stage_map.json] [--quiet]
+
+The merge only concatenates and renumbers: every stage keeps all its fields (each one
+also records the `image` it was derived from, because file_range is an offset into THAT
+image), nothing is re-derived, and the top-level fields of the first map stay what a
+v1 reader expects (`arch` is the first stage's, `arch_supported` is true only if every
+input says so). The inputs are the files the per-image runs wrote.
 
 Output is schema v2: every v1 field is kept, and each stage also carries
 arch, origin, entered_by, entry_pc (absolute), anchors, confidence, container.
 
 Exit codes:
   0  a map was produced (possibly with unresolved bases - see `confidence`)
+  2  --merge: an input is not a stage map (unreadable, not JSON, no stages list)
   3  no entry signature was found for this architecture: caller should report
      BLOCKED_ARCH rather than pretend the image has no stages
 """
@@ -1165,10 +1174,58 @@ def build_map(data, arch, hints, grid, origin="container", partition=None):
     }
 
 
+def merge_maps(paths):
+    """(merged_map, error): the stages of several per-image maps, in the order given.
+
+    No stage is changed except `index` (renumbered from 0 across the whole chain) and
+    `image` (the image its file_range points into, added when the stage has none)."""
+    maps = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return None, "%s: 읽을 수 없습니다 (%s)" % (path, exc)
+        if not isinstance(data, dict) or not isinstance(data.get("stages"), list):
+            return None, "%s: 스테이지 지도가 아닙니다 (stages 목록이 없음)" % path
+        maps.append(data)
+    if not maps:
+        return None, "합칠 지도가 없습니다"
+    first = maps[0]
+    stages, images, notes = [], [], []
+    for data in maps:
+        image = data.get("image")
+        images.append({"image": image, "arch": data.get("arch"),
+                       "image_size": data.get("image_size"),
+                       "stages": len(data["stages"])})
+        for st in data["stages"]:
+            st = dict(st)
+            st["index"] = len(stages)
+            if image and not st.get("image"):
+                st["image"] = image
+            stages.append(st)
+        notes += list(data.get("notes") or [])
+    merged = {k: v for k, v in first.items() if k not in ("stages", "notes")}
+    merged.update({
+        "schema_version": 2,
+        "arch": first.get("arch"),
+        "arch_supported": all(d.get("arch_supported", True) for d in maps),
+        "stages": stages,
+        "notes": notes,
+        "images": images,
+        "merged_from": [os.path.abspath(p) for p in paths],
+    })
+    merged["encrypted_total"] = sum(d.get("encrypted_total", 0) for d in maps)
+    return merged, ""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("image")
+    ap.add_argument("image", nargs="?", default=None,
+                    help="the image to map (not used with --merge)")
+    ap.add_argument("--merge", nargs="+", metavar="MAP", default=None,
+                    help="combine per-image stage maps, in chain order, instead of mapping an image")
     ap.add_argument("--arch", default="arm64", choices=("arm64", "arm32"))
     ap.add_argument("--profile", default=None, help="profiles/<name>.yaml 의 stage_hints 사용")
     ap.add_argument("--origin", default="container",
@@ -1181,6 +1238,28 @@ def main():
     ap.add_argument("--grid", default="0x800", help="엔트로피 격자 크기 (기본 0x800)")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
+
+    if args.merge:
+        if args.image:
+            # `--merge a.json b.json` swallows the file names, but a stray positional
+            # (an image) next to it is a mistake worth saying out loud.
+            ap.error("--merge 와 이미지를 함께 줄 수 없습니다")
+        merged, why = merge_maps(args.merge)
+        if merged is None:
+            print("stage_map: " + why, file=sys.stderr)
+            return 2
+        out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.merge[0])),
+                                       "stage_map.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(merged, fh, ensure_ascii=False, indent=2)
+        if not args.quiet:
+            print(f"stage_map: {out}  (합침 {len(args.merge)}개, 스테이지 {len(merged['stages'])}개)")
+            for s_ in merged["stages"]:
+                print(f"  [{s_['index']}] {s_.get('name')}  {s_.get('state')}  "
+                      f"{s_.get('arch')}/{s_.get('origin')}  entry_pc={s_.get('entry_pc') or '-'}")
+        return 0 if merged["arch_supported"] else 3
+    if not args.image:
+        ap.error("이미지(또는 --merge)가 필요합니다")
 
     with open(args.image, "rb") as fh:
         data = fh.read()

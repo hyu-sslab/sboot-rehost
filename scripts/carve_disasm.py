@@ -109,6 +109,44 @@ CARVE_PROFILES = {
 }
 
 
+def container_extent(data):
+    """(format, extent, how) from the image's OWN header, or None.
+
+    The string yardstick above is tuned to one bootloader's banner; a first-stage
+    container (a preloader) carries none of those strings and was judged a carve.
+    A recognised container header says how much the image must hold: a payload
+    size field (header + payload), or the length a GFH block declares (counted from
+    where that block sits). An image that holds at least what its header declares
+    is not a partial extraction. Only a header whose payload start was CONFIRMED
+    counts: stage_map.parse_container marks a header larger than the file
+    `unconfirmed`, which is exactly a carve.
+    """
+    try:
+        import stage_map
+    except ImportError:
+        return None
+    try:
+        c = stage_map.parse_container(data)
+    except Exception:
+        return None
+    if not c or c.get("payload_offset") is None or c.get("confidence") != "derived":
+        return None
+    po = c["payload_offset"]
+    field = c.get("payload_size_field")
+    if isinstance(field, int) and not isinstance(field, bool) and field > 0:
+        return c["format"], po + field, "페이로드 크기 필드"
+    try:
+        g = stage_map.find_gfh(data, po)
+    except Exception:
+        g = None
+    if not g:
+        return None
+    flen, goff = g.get("file_len"), g.get("file_offset")
+    if isinstance(flen, int) and flen > 0 and isinstance(goff, int):
+        return c["format"], goff + flen, "GFH 가 선언한 길이"
+    return None
+
+
 def carve_check(path):
     """부트로더 이미지가 full 인지 carve(부분 추출)인지 판정."""
     prof = CARVE_PROFILES[ARCH]
@@ -119,11 +157,19 @@ def carve_check(path):
         off = data.find(s)
         if off >= 0:
             found.append((s.decode(errors="replace"), hex(off)))
-    is_full = size >= prof["min_size"] and len(found) >= prof["need"]
+    by_strings = size >= prof["min_size"] and len(found) >= prof["need"]
+    ext = container_extent(data)
+    by_header = bool(ext and size >= ext[1])
+    is_full = by_strings or by_header
     print(f"arch: {ARCH}")
     print(f"size: {size} ({size // 1024} KB, 기준 {prof['min_size'] // 1024} KB 이상)")
     print(f"found_strings: {found}  (기준 {prof['need']} 개 이상)")
+    if ext:
+        print(f"container: {ext[0]}, 헤더가 요구하는 범위 {ext[1]} B ({ext[2]}), 파일 {size} B → "
+              + ("그만큼 있음" if by_header else "모자람 (부분 추출 의심)"))
     print(f"is_full: {is_full}")
+    if is_full:
+        print("is_full_basis: " + ("컨테이너 헤더" if by_header and not by_strings else "문자열 기준"))
 
 
 def score_entry(path, off):
