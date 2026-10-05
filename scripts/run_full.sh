@@ -190,6 +190,15 @@ if [ "$MEMDUMP" = "1" ]; then
     MON_ARGS=(-monitor "unix:$MON_SOCK,server,nowait")
 fi
 
+# A machine that hands the boot between an AArch32 and an AArch64 CPU (the mixed-arch
+# template; its handoff watcher is the marker) was only ever run on one TCG thread.
+# Whether the watcher is safe against a second vCPU thread is not known, so those
+# machines get the single-threaded mode and everything else runs as it always did.
+ACCEL_ARGS=()
+if grep -qs 'handoff_tick' "$WORKDIR"/06_machine/*.c 2>/dev/null; then
+    ACCEL_ARGS=(-accel tcg,thread=single)
+fi
+
 # The console token that means the surface is up. static-analyzer derives it into
 # milestone_tokens.txt; the harness stops trying to interrupt autoboot once it
 # appears and sends the command instead.
@@ -293,6 +302,7 @@ python3 "$HERE/uart_harness.py" \
     ${CHAN_ARGS[@]+"${CHAN_ARGS[@]}"} ${STOP_ARGS[@]+"${STOP_ARGS[@]}"} \
     -- "$QEMU" \
     -M "$MACHINE" -m "$MEM" -display none -serial stdio \
+    ${ACCEL_ARGS[@]+"${ACCEL_ARGS[@]}"} \
     -kernel "$CONTAINER" ${MEDIUM_ARGS[@]+"${MEDIUM_ARGS[@]}"} \
     ${MON_ARGS[@]+"${MON_ARGS[@]}"} \
     -d int,in_asm,nochain -D "$TRACE_TARGET" \
@@ -339,6 +349,10 @@ def b(key):
 def n(key):
     v = d.get(key)
     return "null" if v is None else str(int(v))
+def t(key):          # true / false / null: unknown is not false
+    v = d.get(key)
+    return "null" if v is None else ("true" if v else "false")
+print(f'FP_WAITING={t("waiting_for_input")}')
 print(f'FP_INPUT_OFFERED={b("input_offered")}')
 print(f'FP_PROMPT_SEEN={b("prompt_seen")}')
 print(f'FP_COMMAND_SENT={b("command_sent")}')
@@ -356,7 +370,7 @@ PY
 : "${FP_INPUT_OFFERED:=false}" "${FP_PROMPT_SEEN:=false}" "${FP_COMMAND_SENT:=false}"
 : "${FP_COMMAND_BLIND:=false}" "${FP_INPUT_STARVED:=false}" "${FP_SUPPLY_CAPPED:=false}"
 : "${FP_RX_REPORTED:=false}" "${FP_RX_SERVED:=null}" "${FP_RX_POLLS:=null}"
-: "${FP_BYTES_SENT:=null}"
+: "${FP_BYTES_SENT:=null}" "${FP_WAITING:=null}"
 
 # --- Fingerprint: raw observations only, never a classification ---
 # NOTE: grep -c exits 1 when the count is zero while still printing "0".
@@ -503,6 +517,87 @@ PYM
     fi
 fi
 
+# A stage that prints nothing has no string to look for, and the pipeline writes
+# stage_rungs.json ({"rungs": [{rung, stage, index, entry_pc}]}) to say which rung stands for
+# which stage. Such a rung - one with no token of its own, on any channel - is credited when
+# the trace shows the stage's entry PC EXECUTED (the first instruction of a translated
+# block; a PC named only in a FAR/ELR line is a fault, not an entry). The entry PC is read
+# from stage_map.json, the same value the watch list and verify.py use. A stage NAME does
+# not identify a stage: after `stage_map.py --merge` two images can both hold `stage0`
+# and `stage1` (unlabeled stages are named per image), and a rung -> stage lookup by
+# name alone would credit the rung of a stage that never ran because another stage of the
+# same name did. The stage is therefore resolved by its name AND the entry_pc the rung
+# file carries; when that still leaves two different PCs, by its place in the chain (rung
+# index), which counts only while the watch list lines up one to one with the map's
+# runnable stages. A stage that cannot be told apart is credited nothing. It is a
+# measurement of the guest, so the same dominance below applies: a contaminated round
+# credits nothing.
+#
+# The FIRST stage is the exception (rung index 0): its entry is where the machine itself
+# put the CPU, so seeing that PC executed says nothing about the firmware. It needs a
+# string of its own like every other claim about the first stage.
+RUNGS_FILE="$WORKDIR/stage_rungs.json"
+if [ -s "$RUNGS_FILE" ] && [ -s "$TRACE_STATS" ]; then
+    PC_REACHED=$(python3 - "$HERE" "$RUNGS_FILE" "$WORKDIR/stage_map.json" "$TRACE_STATS" "$TOKEN_FILE" <<'PYR' 2>/dev/null || true
+import json, sys
+here, rungs_f, map_f, stats_f, tok_f = sys.argv[1:6]
+sys.path.insert(0, here)
+import trace_filter as tf
+try:
+    rungs = (json.load(open(rungs_f, encoding="utf-8")) or {}).get("rungs") or []
+    stats = json.load(open(stats_f, encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(0)
+have_token = set()
+try:
+    for ln in open(tok_f, encoding="utf-8", errors="replace"):
+        parts = ln.rstrip("\r\n").split("\t")
+        if len(parts) >= 2 and parts[0].strip():
+            have_token.add(parts[0].strip())
+except OSError:
+    pass
+watch = tf.stage_watch(map_f)
+try:
+    n_exec = sum(1 for st in (json.load(open(map_f, encoding="utf-8")).get("stages") or [])
+                 if st.get("state") == "exec")
+except (OSError, ValueError, AttributeError):
+    n_exec = -1
+aligned = len(watch) == n_exec
+executed = {tf._hex_int(e.get("pc")) for e in stats.get("stage_entries_executed") or []}
+
+
+def stage_pc(r):
+    """The entry PC of the stage a rung stands for, or None when it cannot be told."""
+    cands = [w for w in watch if w["name"] == r.get("stage")]
+    want = tf._hex_int(r.get("entry_pc"))
+    if want is not None:
+        cands = [w for w in cands if tf._hex_int(w["pc"]) == want]
+    pcs = {tf._hex_int(w["pc"]) for w in cands}
+    if len(pcs) == 1:
+        return pcs.pop()
+    idx = r.get("index")
+    if len(pcs) > 1 and aligned and isinstance(idx, int) and 0 <= idx < len(watch) \
+            and watch[idx] in cands:
+        return tf._hex_int(watch[idx]["pc"])
+    return None
+
+
+out = []
+for r in rungs:
+    name = r.get("rung")
+    if not name or name in have_token or r.get("index") == 0:
+        continue
+    pc = stage_pc(r)
+    if pc is not None and pc in executed:
+        out.append(name)
+print(" ".join(out))
+PYR
+)
+    for m in $PC_REACHED; do
+        case " $REACHED " in *" $m "*) ;; *) REACHED="$REACHED $m";; esac
+    done
+fi
+
 # Injection is dominant: a contaminated console credits nothing at all.
 [ "$INJECTED" = "true" ] && REACHED=""
 
@@ -592,6 +687,7 @@ if [ "$TIMEOUT_PROBE" != "0" ] && [ "$MILESTONE" = "none" ] \
             ${PROMPT_ARGS[@]+"${PROMPT_ARGS[@]}"} \
             -- "$QEMU" \
             -M "$MACHINE" -m "$MEM" -display none -serial stdio \
+            ${ACCEL_ARGS[@]+"${ACCEL_ARGS[@]}"} \
             -kernel "$CONTAINER" ${MEDIUM_ARGS[@]+"${MEDIUM_ARGS[@]}"} \
             ${PROBE_MON[@]+"${PROBE_MON[@]}"} \
             -d int,nochain -D "$PROBE_LOG" \
@@ -663,6 +759,7 @@ cat > "$WORKDIR/fingerprint.json" <<JSON
     "rx_served": ${FP_RX_SERVED},
     "rx_polls": ${FP_RX_POLLS},
     "bytes_sent": ${FP_BYTES_SENT},
+    "waiting_for_input": ${FP_WAITING},
     "summary": "${INSUM}",
     "log": "${INLOG}"
   },
@@ -737,6 +834,7 @@ echo "input_starved=$FP_INPUT_STARVED"
 echo "rx_reported=$FP_RX_REPORTED"
 echo "rx_served=$FP_RX_SERVED"
 echo "rx_polls=$FP_RX_POLLS"
+echo "waiting_for_input=$FP_WAITING"
 if [ "$HOST_CHANNEL" = "1" ]; then
     echo "kernel_log=$KLOG"
     echo "kernel_lines=$FP_KLINES"

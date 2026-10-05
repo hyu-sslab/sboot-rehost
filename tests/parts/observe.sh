@@ -544,6 +544,91 @@ chk "한도를 넘으면 정지 파일을 만들고 사유를 기록" \
     "$([ -e "$OB/stop.flag" ] && echo flag || echo none) $(ob_jget "$OB/trace_c.json" "d['early_exit']['limit']")" "flag 10"
 chk "조기 종료 신호 뒤에도 끝까지 읽어 예외를 센다" "$(ob_jget "$OB/trace_c.json" "d['exceptions']")" "30"
 
+# 8b. 말이 없는 스테이지의 칸 (stage_rungs.json): 이름은 스테이지를 가리지 못한다
+# 이미지 둘을 `stage_map.py --merge` 로 합치면 이미지마다 `stage0`·`stage1` 이 다시 생긴다.
+# 칸 → 스테이지를 이름으로만 찾으면 마지막 동명 스테이지가 이겨, 돌지 않은 스테이지의 칸이
+# 다른 스테이지의 실행으로 인정된다. 주소는 전부 이 시험이 지어낸 값이다.
+ob_rg_ws() {   # $1 이름 $2 지도 JSON $3 칸 JSON -> 작업 폴더
+    local wd="$OB/$1"; mkdir -p "$wd/06_machine" "$wd/07_logs" "$wd/fw"
+    printf '### 우회1\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: s\n' > "$wd/06_machine/bypasses.md"
+    printf 'container' > "$wd/bl.bin"; : > "$wd/milestone_tokens.txt"
+    printf '%s' "$2" > "$wd/stage_map.json"; printf '%s' "$3" > "$wd/stage_rungs.json"
+    echo "$wd"
+}
+ob_rg_run() {   # $1 작업폴더 $2 실행된 PC (공백 구분) $3 사다리 -> milestones_reached
+    local wd="$1" pc
+    mkdir -p "$OB/bin_rg"; : > "$OB/rg_trace.txt"
+    for pc in $2; do printf 'IN: f\n0x%016x:  d503201f  nop\n' "$pc" >> "$OB/rg_trace.txt"; done
+    printf 'boot line\n' > "$OB/rg_console.txt"
+    cat > "$OB/bin_rg/fake-qemu" <<FQ
+#!/usr/bin/env bash
+LOG=""
+while [ \$# -gt 0 ]; do case "\$1" in -D) LOG="\$2"; shift 2;; *) shift;; esac; done
+[ -n "\$LOG" ] && cat "$OB/rg_trace.txt" > "\$LOG"
+cat "$OB/rg_console.txt"
+FQ
+    chmod +x "$OB/bin_rg/fake-qemu"
+    QEMU="$OB/bin_rg/fake-qemu" bash "$S/run_full.sh" "$wd" m "$wd/bl.bin" help 1 shell "$3" >/dev/null 2>&1
+    ob_jget "$wd/fingerprint.json" "sorted(d['milestones_reached'])"
+}
+RG_LADDER="stage0_entry,stage1_entry,stage02_entry,stage13_entry"
+RG_MAP='{"schema_version":2,"arch":"arm64","stages":[
+ {"index":0,"name":"stage0","state":"exec","entry_pc":"0x201000","arch":"aarch64","origin":"container","image":"a.img"},
+ {"index":1,"name":"stage1","state":"exec","entry_pc":"0x202000","arch":"aarch64","origin":"container","image":"a.img"},
+ {"index":2,"name":"stage0","state":"exec","entry_pc":"0x48000000","arch":"aarch64","origin":"container","image":"b.img"},
+ {"index":3,"name":"stage1","state":"exec","entry_pc":"0x48100000","arch":"aarch64","origin":"container","image":"b.img"}]}'
+RG_RUNGS='{"schema":1,"rungs":[
+ {"rung":"stage0_entry","stage":"stage0","index":0,"entry_pc":"0x201000"},
+ {"rung":"stage1_entry","stage":"stage1","index":1,"entry_pc":"0x202000"},
+ {"rung":"stage02_entry","stage":"stage0","index":2,"entry_pc":"0x48000000"},
+ {"rung":"stage13_entry","stage":"stage1","index":3,"entry_pc":"0x48100000"}]}'
+RGW=$(ob_rg_ws rg_dup "$RG_MAP" "$RG_RUNGS")
+chk "[칸] 동명 스테이지: 둘째 이미지의 stage1 만 돌았으면 그 칸만 인정 (첫 이미지의 stage1 칸은 아님)" \
+    "$(ob_rg_run "$RGW" "$((0x48100000))" "$RG_LADDER")" "['stage13_entry']"
+chk "[칸] 동명 스테이지: 첫 이미지의 stage1 만 돌았으면 stage1_entry 만 인정" \
+    "$(ob_rg_run "$RGW" "$((0x202000))" "$RG_LADDER")" "['stage1_entry']"
+chk "[칸] 동명 스테이지: 둘 다 돌았으면 둘 다 인정" \
+    "$(ob_rg_run "$RGW" "$((0x202000)) $((0x48100000))" "$RG_LADDER")" "['stage13_entry', 'stage1_entry']"
+chk "[칸] 첫 스테이지(index 0)는 PC 만으로 인정하지 않는다 (동명 스테이지 사이에서도)" \
+    "$(ob_rg_run "$RGW" "$((0x201000)) $((0x48000000))" "$RG_LADDER")" "['stage02_entry']"
+
+# entry_pc 가 없는 칸 (v1 지도): 동명이면 사슬에서의 자리(index)로, 지도와 일대일로 맞을 때만
+RG_RUNGS_NOPC='{"schema":1,"rungs":[
+ {"rung":"stage0_entry","stage":"stage0","index":0},
+ {"rung":"stage1_entry","stage":"stage1","index":1},
+ {"rung":"stage02_entry","stage":"stage0","index":2},
+ {"rung":"stage13_entry","stage":"stage1","index":3}]}'
+RGW=$(ob_rg_ws rg_nopc "$RG_MAP" "$RG_RUNGS_NOPC")
+chk "[칸] entry_pc 가 없어도 지도와 일대일로 맞으면 index 로 구분한다" \
+    "$(ob_rg_run "$RGW" "$((0x48100000))" "$RG_LADDER")" "['stage13_entry']"
+# 지도에 PC 를 못 얻는 실행 스테이지가 하나 더 있으면 감시 목록과 지도가 어긋난다 → 구분 불가이면 인정하지 않는다
+RG_MAP_GAP='{"schema_version":2,"arch":"arm64","stages":[
+ {"index":0,"name":"stage0","state":"exec","entry_pc":"0x201000"},
+ {"index":1,"name":"stage1","state":"exec","entry_pc":"0x202000"},
+ {"index":2,"name":"stage0","state":"exec","entry_pc":"0x48000000"},
+ {"index":3,"name":"stage1","state":"exec","entry_pc":"0x48100000"},
+ {"index":4,"name":"stage4","state":"exec","entry_pc":null}]}'
+RGW=$(ob_rg_ws rg_gap "$RG_MAP_GAP" "$RG_RUNGS_NOPC")
+chk "[칸] 어긋나서 동명 스테이지를 구분할 수 없으면 아무것도 인정하지 않는다 (추측하지 않음)" \
+    "$(ob_rg_run "$RGW" "$((0x48100000))" "$RG_LADDER")" "[]"
+# 칸 파일이 지도와 다른 PC 를 말하면(옛 파일) 인정하지 않는다
+RG_RUNGS_STALE='{"schema":1,"rungs":[
+ {"rung":"alpha_entry","stage":"alpha","index":0,"entry_pc":"0x40080000"},
+ {"rung":"beta_entry","stage":"beta","index":1,"entry_pc":"0x999000"}]}'
+RG_MAP_UNIQ='{"schema_version":2,"arch":"arm64","stages":[
+ {"index":0,"name":"alpha","state":"exec","entry_pc":"0x40080000"},
+ {"index":1,"name":"beta","state":"exec","entry_pc":"0x48200000"}]}'
+RGW=$(ob_rg_ws rg_stale "$RG_MAP_UNIQ" "$RG_RUNGS_STALE")
+chk "[칸] 칸 파일의 entry_pc 가 지도와 다르면 (옛 파일) 지도의 PC 가 실행돼도 인정하지 않는다" \
+    "$(ob_rg_run "$RGW" "$((0x48200000))" "alpha_entry,beta_entry")" "[]"
+# 회귀: 이름이 유일하면 예전처럼 지도의 PC 로 인정
+RG_RUNGS_UNIQ='{"schema":1,"rungs":[
+ {"rung":"alpha_entry","stage":"alpha","index":0,"entry_pc":"0x40080000"},
+ {"rung":"beta_entry","stage":"beta","index":1,"entry_pc":"0x48200000"}]}'
+RGW=$(ob_rg_ws rg_uniq "$RG_MAP_UNIQ" "$RG_RUNGS_UNIQ")
+chk "[칸] 이름이 유일하면 그대로 인정 (회귀)" \
+    "$(ob_rg_run "$RGW" "$((0x48200000))" "alpha_entry,beta_entry")" "['beta_entry']"
+
 # ── 9. 정체 판정: 커널 채널이 움직이면 UART 가 고정이어도 정체가 아니다 ───────
 ob_sc_row() {   # $1=회차 $2=fp_klast $3=fp_kuniq (비우면 커널 필드 없음) [$4=effect]
     local r="{\"round\":$1,\"fp_exc\":0,\"fp_far\":\"none\",\"fp_elr\":\"none\",\"fp_origin_esr\":\"none\",\"fp_origin_far\":\"none\",\"fp_origin_elr\":\"none\",\"fp_milestone\":\"kernel_entry\",\"fp_bytes\":45,\"fp_uniq\":2"

@@ -117,6 +117,10 @@ observation = {
     "rx_reported": bool(inp.get("rx_reported", False)),
     "rx_served": inp.get("rx_served"),
     "rx_polls": inp.get("rx_polls"),
+    # The firmware sat parked on its console input: nothing new on the console in the
+    # final stretch while the machine's RX poll counter kept growing. null = the machine
+    # does not report RX polls, which is not the same as "not waiting".
+    "waiting_for_input": inp.get("waiting_for_input"),
     "input_summary": inp.get("summary", ""),
     "input_log": inp.get("log", ""),
     # Could this run read the boot medium's partition table? "unknown" means the

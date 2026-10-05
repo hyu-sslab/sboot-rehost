@@ -51,10 +51,16 @@ Observation side channels (all optional; without them nothing here changes):
   --stop-file FILE   end the run as soon as FILE exists (trace_filter.py creates it when
                      the exception count passes its limit). A normal end, rc 124.
 
+A bootloader with NO interactive surface (--surface none) gets no input at all: there is
+no gate pattern derived for it, so offering one would be a guess, and "autoboot was
+observed" must not rest on bytes we invented. The harness then only reads the console;
+input_offered and input_starved are both false. Whether the firmware nevertheless sits
+parked on its console input is reported as waiting_for_input (see below).
+
 Usage:
   uart_harness.py --console <file> --input-log <file> [--plan <json>]
                   [--summary <json>] [--timeout N] [--cmd help]
-                  [--prompt-token STR] [--surface shell|fastboot]
+                  [--prompt-token STR] [--surface shell|fastboot|none]
                   [--host-log FILE] [--mark NAME=TOKEN ...] [--stop-file FILE]
                   -- <qemu> <args...>
 
@@ -77,6 +83,7 @@ DEFAULT_INTERVAL = 0.05     # polling step; small so the prompt is noticed quick
 MIN_RESEND = 0.3            # gap between two refills; polling is faster than typing
 QUIET_RESEND = 0.4          # fallback: console silent this long -> firmware is waiting
 MAX_REFILLS = 40            # bound on how much we may pour in; reported when hit
+QUIET_WINDOW_S = 10.0       # waiting_for_input: the longest final stretch that is judged
 
 # The machine's out-of-band consumption report (machine_full.c.tmpl rehost_rx_report).
 # It goes to stderr, never to the console, so it cannot contaminate the guest
@@ -160,6 +167,7 @@ class Guest:
         self.rx_polls = None
         self.rx_pending = None
         self.rx_reports = 0
+        self.poll_samples = []           # (wall clock, polls) for every report
         # Optional observation side channels, set by main() before the readers start.
         self.t0 = time.time()
         self.host_log = None             # open file or None
@@ -214,6 +222,7 @@ class Guest:
                     (self.rx_served, self.rx_empty,
                      self.rx_polls, self.rx_pending) = (int(g) for g in match.groups())
                     self.rx_reports += 1
+                    self.poll_samples.append((time.time(), self.rx_polls))
             try:
                 sys.stderr.buffer.write(raw)
                 sys.stderr.buffer.flush()
@@ -236,6 +245,34 @@ class Guest:
             return False
         with self.lock:
             return token.encode() in self.seen
+
+
+def parked_on_input(samples, ended, quiet_since, started):
+    """True/False/None: was the firmware found waiting on its console input?
+
+    True needs BOTH of these in the final stretch of the run: the console said nothing
+    new, and the machine's RX status-poll counter kept growing. A firmware that has
+    nothing left to print and keeps asking "is there a byte for me?" is parked on its
+    input; one that is silent because it died, or hung somewhere that does not poll,
+    shows no growth. None when the machine reports nothing (an older machine, or one
+    built without the counters) - "never told us" is not "not waiting".
+
+    The machine reports sparsely (the first poll, then every ~1M polls), so growth is
+    judged between reports: a report inside the window that exceeds the last count
+    from before the window means that many polls happened in it."""
+    elapsed = ended - started
+    if not samples or elapsed < 1.0:
+        return None
+    window = min(QUIET_WINDOW_S, elapsed / 4.0)
+    since = ended - window
+    if quiet_since > since:
+        return False                       # the console was still moving: not parked
+    before = 0
+    for t, polls in samples:
+        if t <= since:
+            before = polls
+    grew = any(t > since and polls > before for t, polls in samples)
+    return bool(grew)
 
 
 def main():
@@ -324,9 +361,17 @@ def main():
     rc = None
     early_exit = None
 
+    # No surface, no input: there is no derived gate to feed, and a pattern we made up
+    # would turn "autoboot was observed" into "autoboot was observed after we typed".
+    offer_input = args.surface != "none"
+    if not offer_input:
+        state = "COLLECT"
+        inlog.write("# 표면 없음(--surface none) — 입력을 주지 않고 콘솔만 읽습니다\n")
+        inlog.flush()
+
     # Prime immediately: a gate that opens early is the case a first shot at t=0
     # is for, and the buffer holds the bytes until something reads them.
-    if send(pattern, "autoboot 중단 시도 (최초 공급)"):
+    if offer_input and send(pattern, "autoboot 중단 시도 (최초 공급)"):
         last_send = started
         refills = 1
 
@@ -386,6 +431,7 @@ def main():
     # that did reach the surface is not reported as one that did not.
     if prompt_at is None and guest.prompt_seen(args.prompt_token):
         prompt_at = time.time() - started
+    ended = time.time()
 
     if rc is None:
         guest.proc.terminate()
@@ -399,6 +445,8 @@ def main():
     with guest.lock:
         if guest.marks:
             guest.check_marks()
+        if guest.console_len != last_console_len:
+            last_console_change = time.time()
     console.close()
     if guest.host_log is not None:
         guest.host_log.close()
@@ -434,9 +482,16 @@ def main():
     # The gate was looking and we had nothing to give it. That is a harness
     # failure, not a decision the firmware made, and the two must not be
     # recorded as the same observation.
+    # Without a surface nothing was offered, so "the firmware never read what we gave
+    # it" cannot be said - the only honest value is false.
     summary["input_starved"] = bool(
-        snap["have_reports"] and (snap["polls"] or 0) > 0 and (snap["served"] or 0) == 0)
+        offer_input and snap["have_reports"] and (snap["polls"] or 0) > 0
+        and (snap["served"] or 0) == 0)
     summary["input_offered"] = sent_bytes > 0
+    # Parked on the console input: silent, and still polling it (None = not reported).
+    with guest.lock:
+        poll_samples = list(guest.poll_samples)
+    summary["waiting_for_input"] = parked_on_input(poll_samples, ended, last_console_change, started)
     # Side-channel fields appear only when asked for, so a run without them writes
     # the same summary it always did.
     if guest.marks:

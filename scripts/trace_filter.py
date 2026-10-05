@@ -23,6 +23,13 @@ Usage (QEMU writes into a FIFO, this reads it):
 `entry_pc`; v1: `base.load_base` + entry offset - the same value verify.py item 4
 searches for), so the watch list and the check cannot drift apart.
 
+A PC can show up in a trace without having been executed: an exception block prints FAR
+and ELR, and a data abort whose address equals a stage's entry says nothing about that
+stage running. `stage_entries_executed` therefore lists only the PCs seen as the first
+instruction of a translated block (`0x<pc>:  <insn>`, what -d in_asm prints) - the
+sightings that can stand for "the stage was entered". `stage_entries_seen` keeps the
+older, looser meaning for verify.py.
+
 Output is a normal text log, so everything downstream keeps working: the head
 carries the first exception blocks, the tail carries the last matching lines, and
 the middle is replaced by one line saying what was dropped.
@@ -98,6 +105,11 @@ def pc_pattern(pc):
     return digits, re.compile(r"0x0*%s(?![0-9a-f])" % digits)
 
 
+def exec_pattern(digits):
+    """The same PC as the first thing on an in_asm instruction line: `0x<pc>:`."""
+    return re.compile(r"^\s*0x0*%s\s*:" % digits)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -133,16 +145,19 @@ def main():
     # zero-padded print of the PC counts and a longer number that merely starts with
     # the same digits does not.
     pending_watch = {}
+    pending_exec = {}
     for pc in watch:
         digits, rx = pc_pattern(pc)
         if rx is not None:
             pending_watch[pc] = (digits, rx)
+            pending_exec[pc] = (digits, exec_pattern(digits))
 
     early_exit = None
     pending_markers = []            # sightings made inside an exception block
     head = []                       # verbatim start of the trace
     tail = collections.deque(maxlen=args.tail_lines)
     seen_pc = {}                    # pc -> line number of first sighting
+    exec_pc = {}                    # pc -> line number of first sighting AS EXECUTED code
     exc_total = 0
     lines_total = 0
     bytes_total = 0
@@ -186,6 +201,14 @@ def main():
                 # Inside an exception block the marker waits: splicing it into the
                 # block would shift the lines fp_origin reads as the origin.
                 (pending_markers if in_block > 0 else head).append(marker)
+        # A PC first met in a FAR/ELR line is not yet an entry; keep looking for the
+        # instruction line, so a fault that merely names the address cannot stand in
+        # for the stage having run.
+        if pending_exec:
+            low = line.lower()
+            for pc in [p for p, (d, rx) in pending_exec.items() if d in low and rx.match(low)]:
+                exec_pc[pc] = lines_total
+                del pending_exec[pc]
 
         if in_block > 0:
             head.append(line)
@@ -210,6 +233,7 @@ def main():
             with open(args.stats, "w", encoding="utf-8") as fh:
                 json.dump({"exceptions": 0, "lines_in": 0, "bytes_in": 0,
                            "lines_kept": 0, "stage_entries_seen": [],
+                           "stage_entries_executed": [],
                            "watch": watch, "watch_stages": watch_stages,
                            "early_exit": None},
                           fh, ensure_ascii=False, indent=2)
@@ -234,6 +258,10 @@ def main():
                 "stage_entries_seen": [
                     {"pc": pc, "line": n}
                     for pc, n in sorted(seen_pc.items(), key=lambda kv: kv[1])
+                ],
+                "stage_entries_executed": [
+                    {"pc": pc, "line": n}
+                    for pc, n in sorted(exec_pc.items(), key=lambda kv: kv[1])
                 ],
                 "watch": watch,
                 "watch_stages": watch_stages,

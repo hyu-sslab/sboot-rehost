@@ -615,6 +615,11 @@ def derive_from_bootloader_log(text):
     """
     out = []
     for raw in text.splitlines():
+        # Our own host diagnostics may name a range (a machine reporting what it mapped);
+        # that is the machine speaking, not the bootloader, and would produce a false or
+        # conflicting candidate. Defence in depth: the pipeline filters them first too.
+        if HOST_LINE.match(raw.strip().encode("utf-8", "replace")):
+            continue
         line = re.sub(r"^\d+(?:\.\d+)?\s+", "", raw.strip())     # optional epoch stamp
         if not RING_NAME.search(line):
             continue
