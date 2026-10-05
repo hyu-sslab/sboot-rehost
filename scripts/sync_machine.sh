@@ -22,6 +22,12 @@
 #   2. hw/arm/<machine with '-' replaced by '_'>.c   - the name Build is told to use
 #   3. hw/arm/<same basename>                        - a file already there
 #
+# Touched-file manifest (C5): every file this script adds to the tree or overwrites is
+# also recorded in $QEMU_ROOT/.sboot_touched through qemu_tree.sh, so that Build can put
+# the tree back to pristine before the next firmware ("A" added, "M" an original QEMU
+# file modified). Recording never changes the mapping, the JSON or the exit code - a
+# failure is a warning on stderr, because a sync that cannot be recorded is still a sync.
+#
 # Exit: 0 synced (or nothing to do), 3 a source could not be mapped.
 # stdout: one JSON object.
 
@@ -65,6 +71,9 @@ mapped_dest() {   # $1 = basename -> echoes dest path or empty
     printf ''
 }
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REC_ADDED=(); REC_EXISTING=()   # paths relative to the tree, split by whether dest was there before
+
 SYNCED=0; UNMAPPED=""; TARGETS=""
 for cur in "$SRC"/*.c "$SRC"/*.h; do
     [ -f "$cur" ] || continue
@@ -75,11 +84,18 @@ for cur in "$SRC"/*.c "$SRC"/*.h; do
         continue
     fi
     if ! cmp -s "$cur" "$dest"; then
+        existed=0; [ -e "$dest" ] && existed=1
         cp "$cur" "$dest" || {
             UNMAPPED="${UNMAPPED:+$UNMAPPED, }$base(복사 실패)"
             continue
         }
         SYNCED=$((SYNCED + 1))
+        case "$dest" in
+            "$QEMU_ROOT"/*)
+                if [ "$existed" -eq 0 ]; then REC_ADDED+=("${dest#"$QEMU_ROOT"/}")
+                else REC_EXISTING+=("${dest#"$QEMU_ROOT"/}"); fi ;;
+            *) echo "sync_machine: 트리 밖에 복사해 장부(.sboot_touched)에 적지 않습니다: $dest" >&2 ;;
+        esac
     fi
     TARGETS="${TARGETS:+$TARGETS, }$base -> $dest"
     # Remember the mapping so the next round does not have to rediscover it.
@@ -87,6 +103,20 @@ for cur in "$SRC"/*.c "$SRC"/*.h; do
         printf '%s\t%s\n' "$base" "$dest" >> "$MAP"
     fi
 done
+
+# Record what was touched. A dest that did not exist is certainly new ("A"); one that
+# did may be an original QEMU file or a copy an earlier step left, which only the pristine
+# tarball can tell apart, so qemu_tree.sh decides.
+if [ -f "$HERE/qemu_tree.sh" ]; then
+    if [ "${#REC_ADDED[@]}" -gt 0 ]; then
+        QEMU_SRC="$QEMU_ROOT" bash "$HERE/qemu_tree.sh" record --kind A "${REC_ADDED[@]}" >/dev/null \
+            || echo "sync_machine: 더한 파일을 장부에 적지 못했습니다" >&2
+    fi
+    if [ "${#REC_EXISTING[@]}" -gt 0 ]; then
+        QEMU_SRC="$QEMU_ROOT" bash "$HERE/qemu_tree.sh" record "${REC_EXISTING[@]}" >/dev/null \
+            || echo "sync_machine: 덮어쓴 파일을 장부에 적지 못했습니다 (pristine tarball 이 없으면 M/A 를 가를 수 없습니다)" >&2
+    fi
+fi
 
 if [ -n "$UNMAPPED" ]; then
     printf '{"synced":%d,"unmapped":"%s","targets":"%s","reason":"QEMU 트리에서 대상 파일을 찾지 못했습니다 — hw/arm/%s 로 복사하고 meson.build 에 등록했는지 확인하세요"}\n' \
