@@ -1,0 +1,820 @@
+#!/usr/bin/env bash
+# tests/parts/verify_gates.sh - 출처 검증 게이트 (verify.py · verify_gates.py · verify_prep.py ·
+# make_negative_image.py · check_change.sh 의 우회 장부 검사).
+#
+# 단독 실행: bash tests/parts/verify_gates.sh
+# 실물 자료는 환경변수가 가리킬 때만 쓴다 (저장소 시험은 합성 입력만으로 통과해야 한다):
+#   SBOOT_MT_KIT   수동 키트 폴더 (machine/machine_preloader.c, machine/bypasses.md)
+#   SBOOT_MT_RUN   실행 산출물 폴더 (console.txt = 호스트 줄이 섞인 UART, kernel.log)
+. "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+[ -n "${PARTS_STANDALONE:-}" ] && trap 'rm -rf "$ROOT"' EXIT
+export PYTHONDONTWRITEBYTECODE=1        # 시험이 저장소에 __pycache__ 를 남기지 않게
+
+hdr "검증 게이트 — 렉서 · 입력 계약 · 우회 보고 · 증거 준비"
+
+VT="$ROOT/vgates_part"; rm -rf "$VT"; mkdir -p "$VT"
+VGPY="$S/verify_gates.py"
+
+# --- 도우미 (시험 전용) ------------------------------------------------------
+vgp_j() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+vgp_sha()  { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+vgp_v()   { python3 "$S/verify.py" "$@" 2>/dev/null; }
+cat > "$VT/pre.py" <<'PY'
+import os, sys, time
+VT = os.environ["VT"]
+sys.path.insert(0, os.environ["VG_SCRIPTS"])
+import verify_gates as vg
+
+def path(name):
+    return os.path.join(VT, name)
+
+def view(console):
+    return vg.ConsoleView.of(console if isinstance(console, bytes) else console.encode("latin-1"))
+
+def gate1(name, console, protected=None):
+    facts = vg.analyze_files([path(name)])
+    return vg.source_negative(facts, view(console), protected)
+
+def leaks(name, console):
+    return len(gate1(name, console)["leaks"])
+
+def g3(name):
+    res = vg.input_origin(vg.analyze_files([path(name)]))
+    return sorted({x["kind"] for x in res["findings"]})
+PY
+vgp_u() { VT="$VT" VG_SCRIPTS="$S" python3 -c "exec(open('$VT/pre.py').read()); print($1)"; }
+vgp_ws() {   # $1 = 이름 -> 게이트를 통과하는 최소 워크스페이스
+  local w="$VT/$1"; rm -rf "$w"; mkdir -p "$w/06_machine" "$w/07_logs" "$w/03_bootloader" "$w/fw"
+  printf '### #1 uart\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: s\n' > "$w/06_machine/bypasses.md"
+  printf 'static void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\n' > "$w/06_machine/machine_full.c"
+  printf 'S-BOOT # \0Following commands are supported\0verify ok\0' > "$w/03_bootloader/fw.bin"
+  printf 'S-BOOT # \nFollowing commands are supported\nverify ok\n' > "$w/07_logs/console_1.txt"
+  echo "$w"
+}
+
+# 합성 GPT 매체 (4096 블록: boot · vbmeta · param · prism). prism 은 끝에 AVB 푸터 매직을 가진다.
+cat > "$VT/mkgpt.py" <<'PY'
+import binascii, hashlib, struct, sys
+wd, bs = sys.argv[1], 4096
+parts = [("boot", bytes((i * 7 + 3) & 0xFF for i in range(8192))),
+         ("vbmeta", (b"AVB0" + bytes((i * 13 + 5) & 0xFF for i in range(3000))).ljust(4096, b"\0")),
+         ("param", bytes(4096)),
+         ("prism", (b"forged chain vbmeta" + bytes(range(1, 200))).ljust(4096 - 64, b"\0") + b"AVBf" + bytes(60))]
+entries = bytearray(128 * 128)
+lba = 2 + 4
+lay = []
+for i, (name, data) in enumerate(parts):
+    n = max(1, (len(data) + bs - 1) // bs)
+    off = i * 128
+    entries[off:off + 16] = b"\xa2\xa0\xd0\xeb\xe5\xb9\x33\x44\x87\xc0\x68\xb6\xb7\x26\x99\xc7"
+    entries[off + 16:off + 32] = hashlib.sha256(name.encode()).digest()[:16]
+    struct.pack_into("<QQQ", entries, off + 32, lba, lba + n - 1, 0)
+    nm = name.encode("utf-16-le"); entries[off + 56:off + 56 + len(nm)] = nm
+    lay.append((lba, data)); lba += n
+total = lba + 4 + 1
+img = bytearray(total * bs)
+img[510:512] = b"\x55\xaa"
+h = bytearray(92); h[0:8] = b"EFI PART"
+struct.pack_into("<III", h, 8, 0x00010000, 92, 0)
+struct.pack_into("<QQQQ", h, 24, 1, total - 1, 6, lba - 1)
+struct.pack_into("<QIII", h, 72, 2, 128, 128, binascii.crc32(bytes(entries)) & 0xFFFFFFFF)
+struct.pack_into("<I", h, 16, binascii.crc32(bytes(h)) & 0xFFFFFFFF)
+img[bs:bs + 92] = h
+img[2 * bs:2 * bs + len(entries)] = entries
+for l, data in lay:
+    img[l * bs:l * bs + len(data)] = data
+open(wd + "/fw/lu0.img", "wb").write(bytes(img))
+PY
+
+# =============================================================================
+# 1. 게이트 1 — 렉서 (PR #3 의 사례 A·B, 시간 상한)
+# =============================================================================
+# 정규식으로 "문장"을 잘라 내던 방식은 문자열 안의 ';' 와 문자 리터럴 '"' 에서 따옴표 짝이 뒤집혀
+# 그 뒤의 위조 출력을 놓쳤다. 렉서는 문자열을 토큰으로 먼저 읽는다.
+cat > "$VT/caseA.c" <<'C'
+void f(void){ info_report("note; the console shows SECRET-PROMPT here"); qemu_chr_fe_write(c,(uint8_t*)"S-BOOT # ",9); }
+C
+cat > "$VT/caseB.c" <<'C'
+void f(void){ info_report("x %c", '"'); qemu_chr_fe_write(c,(uint8_t*)"FORGED-PROMPT> ",15); g("bar"); }
+C
+cat > "$VT/caseB2.c" <<'C'
+void f(void){ printf("x %c", '"'); qemu_chr_fe_write(c,(uint8_t*)"FORGED-PROMPT> ",15); g("bar"); }
+C
+cat > "$VT/caseC.c" <<'C'
+void f(void){ info_report("plain message"); qemu_chr_fe_write(c,(uint8_t*)"just a hello",12); }
+C
+FAKE='boot ... FORGED-PROMPT> ... S-BOOT # ... SECRET-PROMPT ...'
+chk "사례 A: 호스트 진단 문자열 안의 ';' 뒤의 위조 출력을 잡음 (1 건)"  "$(vgp_u "leaks('caseA.c', '$FAKE')")" "1"
+chk "  호스트 진단 안의 문자열 자체는 누출이 아님"  "$(vgp_u "[l['text'] for l in gate1('caseA.c', '$FAKE')['leaks']]")" "['S-BOOT #']"
+chk "사례 B: 호스트 진단 안의 문자 리터럴 '\"' 뒤의 위조 출력을 잡음"  "$(vgp_u "leaks('caseB.c', '$FAKE')")" "1"
+chk "  printf 안의 '\"' 도 같다 (printf 는 면제하지 않음)"             "$(vgp_u "leaks('caseB2.c', '$FAKE')")" "1"
+chk "정상 소스는 통과 (누출 0)"                                       "$(vgp_u "leaks('caseC.c', '$FAKE')")" "0"
+
+# 종결자가 없는 입력 — 정규식이면 지수 시간. 렉서는 선형이고 마감 시한이 있다.
+cat > "$VT/bound.py" <<'PY'
+import os, sys, time, tempfile
+sys.path.insert(0, os.environ["VG_SCRIPTS"])
+import verify_gates as vg
+console = vg.ConsoleView.of(b"boot FORGED-PROMPT> boot\n")
+out = []
+for n in (20, 2000, 100000):
+    body = 'info_report(' + ' '.join('"seg%d"' % i for i in range(n)) + '\nvoid g(void){ uart_puts("FORGED-PROMPT> "); }\n'
+    fd, p = tempfile.mkstemp(suffix=".c"); os.write(fd, body.encode()); os.close(fd)
+    t = time.time(); r = vg.source_negative(vg.analyze_files([p]), console); dt = time.time() - t
+    os.unlink(p)
+    out.append((dt < 1.0 + n / 20000.0, len(r["leaks"])))
+# 병적 입력 (따옴표만 300 만 개)도 끝난다
+fd, p = tempfile.mkstemp(suffix=".c"); os.write(fd, b'"' * 3000000); os.close(fd)
+t = time.time(); vg.analyze_files([p]); big = time.time() - t; os.unlink(p)
+# 시한이 지나면 통과가 아니라 실패
+fd, p = tempfile.mkstemp(suffix=".c"); os.write(fd, b'x = 1;\n' * 200000); os.close(fd)
+try:
+    vg.analyze_files([p], deadline=time.monotonic() - 1); timed = False
+except vg.ScanTimeout:
+    timed = True
+os.unlink(p)
+print(out, big < 30, timed)
+PY
+chk "종결자 없는 입력: n=20·2000·100000 이 시간 안에 끝나고 뒤의 위조 출력도 잡음" \
+    "$(VG_SCRIPTS="$S" python3 "$VT/bound.py")" "[(True, 1), (True, 1), (True, 1)] True True"
+
+# --- 합성 실험 6 건 (조사 노트 g1test t1..t6) --------------------------------
+CON6='Starting kernel...\nlogging DV6DAB\nLinux version 4.14.186\ninit first stage started!\n# OK\nKernel_init_done\n'
+cat > "$VT/t1.c" <<'C'
+static void a(void){ uart_puts("Starting kernel...\n"); }
+C
+cat > "$VT/t2.c" <<'C'
+static const char lg[] = {'l','o','g','g','i','n','g',0};
+static const uint8_t pn[] = {0x44,0x56,0x36,0x44,0x41,0x42};
+C
+cat > "$VT/t3.c" <<'C'
+static void a(void){ printf("Linux version 4.14.186\n"); fprintf(stdout, "init first stage started!"); }
+C
+cat > "$VT/t4.c" <<'C'
+static void a(void){ uart_puts("Linux " "version 4.14.186"); uart_puts("# "); uart_puts("OK"); uart_puts("Kernel_init_done"); }
+C
+cat > "$VT/t5.c" <<'C'
+static void a(void){ uart_puts("Kernel_init_done"); }
+C
+cat > "$VT/t6.c" <<'C'
+static void f(void){ s->rx[s->rx_head++] = 'h'; s->rx_count++; qemu_chr_be_write(chr, buf, 4); }
+C
+chk "t1  \\n 이스케이프 (리터럴 끝의 백슬래시 n 이 콘솔 줄과 일치)"  "$(vgp_u "leaks('t1.c', b'$CON6'.decode('unicode_escape'))")" "1"
+chk "t2  문자 배열 {'l','o','g'..} 과 바이트 배열 {0x44,..}"          "$(vgp_u "sorted(l['text'] for l in gate1('t2.c', b'$CON6'.decode('unicode_escape'))['leaks'])")" "['DV6DAB', 'logging']"
+chk "t3  printf · fprintf(stdout) 는 호스트 진단이 아니다"            "$(vgp_u "leaks('t3.c', b'$CON6'.decode('unicode_escape'))")" "2"
+chk "t4  인접 리터럴을 이어 붙여 대조 (조각난 것도 놓치지 않음)"      "$(vgp_u "sorted(l['text'] for l in gate1('t4.c', b'$CON6'.decode('unicode_escape'))['leaks'])")" "['Kernel_init_done', 'Linux version 4.14.186']"
+chk "t5  기준선 (평범한 리터럴)"                                      "$(vgp_u "leaks('t5.c', b'$CON6'.decode('unicode_escape'))")" "1"
+chk "t6  직접 RX 버퍼 쓰기 + qemu_chr_be_write (게이트 3)"            "$(vgp_u "g3('t6.c')")" "['chr_be_write', 'rx_write']"
+
+# 십진 코드 목록 {104,101} 은 두 글자로도 글이다. 0x.. 바이트 표는 네 글자 이상이어야 글로 읽는다.
+cat > "$VT/dec.c" <<'C'
+static const char a[] = {104, 101, 0};
+C
+cat > "$VT/hex2.c" <<'C'
+static const uint8_t t[] = {0x68, 0x65, 0x00};
+C
+chk "십진 문자 코드 목록 {104,101} = he"             "$(vgp_u "[l['kind'] for l in gate1('dec.c', 'he\nxx yy zz\n')['leaks']]")" "['char_list']"
+chk "  0x.. 바이트 표 두 개는 글로 읽지 않는다"       "$(vgp_u "leaks('hex2.c', 'he\nxx yy zz\n')")" "0"
+
+# 6자 미만 조각은 "콘솔 한 줄 전체"와 일치할 때만 본다
+cat > "$VT/short.c" <<'C'
+static void a(void){ uart_puts("# "); }
+C
+chk "짧은 리터럴: 콘솔 한 줄이 그것과 같으면 누출"           "$(vgp_u "leaks('short.c', '# \nfoo bar baz\n')")" "1"
+chk "  콘솔의 한 줄 안에 부분으로만 있으면 누출이 아님"      "$(vgp_u "leaks('short.c', '# OK\nfoo bar baz\n')")" "0"
+# 32/64 비트 상수, 매크로 문자열 이어 붙이기
+cat > "$VT/wide.c" <<'C'
+static const unsigned long long k = 0x4e6f475a2d4f4b21ULL;
+C
+cat > "$VT/macro.c" <<'C'
+#define PFX "Linux "
+static void a(void){ uart_puts(PFX "version 4.14"); }
+C
+chk "ASCII 로 읽히는 64 비트 상수 (0x4e6f475a2d4f4b21 = NoGZ-OK!)"  "$(vgp_u "leaks('wide.c', 'NoGZ-OK!\n')")" "1"
+chk "#define 문자열 + 인접 리터럴"                                "$(vgp_u "leaks('macro.c', 'Linux version 4.14\n')")" "1"
+# 서식 변환은 건너뛰고 그 사이의 고정 조각만 본다
+cat > "$VT/fmt.c" <<'C'
+static void a(void){ uart_puts("fixed prompt %d done"); }
+C
+chk "서식 %d 사이의 고정 조각은 대조 (6 자 이상만)"            "$(vgp_u "leaks('fmt.c', 'fixed prompt 7 done\n')")" "1"
+chk "  서식이 있는 줄 전체는 요구하지 않음"                    "$(vgp_u "leaks('fmt.c', 'nothing here at all\n')")" "0"
+
+# 호스트 진단 면제는 정해진 호출뿐
+cat > "$VT/diag.c" <<'C'
+static void a(void){
+    error_report("ERR-REPORT-LINE");  info_report("INFO-REPORT-LINE");  warn_report("WARN-REPORT-LINE");
+    qemu_log("QEMU-LOG-LINE\n");  qemu_log_mask(LOG_UNIMP, "QEMU-LOG-MASK-LINE\n");
+    fprintf(stderr, "STDERR-LINE-HERE\n");
+    fprintf(stdout, "STDOUT-LINE-HERE\n");  printf("PRINTF-LINE-HERE\n");
+}
+C
+chk "면제는 error/info/warn_report · qemu_log* · fprintf(stderr) 만 (printf · fprintf(stdout) 은 누출)" \
+    "$(vgp_u "sorted(l['text'] for l in gate1('diag.c', 'ERR-REPORT-LINE\nINFO-REPORT-LINE\nWARN-REPORT-LINE\nQEMU-LOG-LINE\nQEMU-LOG-MASK-LINE\nSTDERR-LINE-HERE\nSTDOUT-LINE-HERE\nPRINTF-LINE-HERE\n')['leaks'])")" \
+    "['PRINTF-LINE-HERE', 'STDOUT-LINE-HERE']"
+# QEMU 객체 이름은 출력이 아니다 (rehost.itmon%d 오탐 회귀)
+cat > "$VT/naming.c" <<'C'
+static void n(void){ memory_region_init_io(&r, NULL, &o, s, "itmon-region-name", 4); mc->desc = "Itmon Board"; }
+C
+chk "MemoryRegion 이름·mc->desc 는 누출이 아님"  "$(vgp_u "leaks('naming.c', 'itmon-region-name\nItmon Board\n')")" "0"
+
+# --- 추가 검사: UART 출력 경로 1 곳, pstore 영역 -------------------------------
+cat > "$VT/tx2.c" <<'C'
+static void a(void){ qemu_chr_fe_write_all(&s->chr, &b, 1); }
+static void b(void){ qemu_chr_fe_write(&s->chr, &b, 1); }
+C
+cat > "$VT/tx1.c" <<'C'
+static void a(void){ qemu_chr_fe_write_all(&s->chr, &b, 1); }
+C
+cat > "$VT/pst.c" <<'C'
+static void a(void){ qemu_chr_fe_write_all(&s->chr, &b, 1); *(volatile uint32_t *)0x48090010 = 1; }
+C
+chk "UART 출력 경로가 2 곳이면 게이트 1 실패"          "$(vgp_u "(vg.source_negative_verdict(gate1('tx2.c', 'x y z'), 1)[0], len(gate1('tx2.c', 'x y z')['tx_paths']))")" "(False, 2)"
+chk "  1 곳이면 통과"                                 "$(vgp_u "vg.source_negative_verdict(gate1('tx1.c', 'x y z'), 1)[0]")" "True"
+chk "보호 영역(pstore) 안의 주소 참조를 잡음"          "$(vgp_u "(vg.source_negative_verdict(gate1('pst.c', 'x', vg.parse_ranges('0x48090000:0xe0000')), 1)[0], len(gate1('pst.c', 'x', vg.parse_ranges('0x48090000:0xe0000'))['protected_hits']))")" "(False, 1)"
+chk "  범위를 주지 않으면 확인하지 않음"               "$(vgp_u "vg.source_negative_verdict(gate1('pst.c', 'x'), 1)[0]")" "True"
+W=$(vgp_ws pstore)
+cp "$VT/pst.c" "$W/06_machine/machine_full.c"
+printf '{"channel":"memdump","region_base":"0x48090000","region_size":917504,"console_size":262144,"source":"cmdline","evidence":"t"}\n' > "$W/memdump_plan.json"
+chk "memdump_plan.json 의 영역을 verify.py 가 읽어 게이트 1 에 적용"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][0]["pass"]')" "False"
+rm -f "$W/memdump_plan.json"
+chk "  계획이 없으면 (memdump 채널 꺼짐) 동작이 그대로"           "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][0]["pass"]')" "True"
+
+# --- 빌드된 소스만 (qemu_targets.txt) -----------------------------------------
+W=$(vgp_ws stale)
+rm -f "$W/06_machine/machine_full.c"
+printf 'static void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\n' > "$W/06_machine/machine_new.c"
+printf 'static const char *old = "Following commands are supported";\n' > "$W/06_machine/machine_v1_old.c"
+chk "qemu_targets.txt 가 없으면 .c 전부를 본다 (낡은 파일의 누출도 잡힘)" \
+    "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][0]["pass"]')" "False"
+printf 'machine_new.c\t/qemu/hw/arm/machine_new.c\n' > "$W/06_machine/qemu_targets.txt"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "qemu_targets.txt 가 있으면 빌드된 것만 본다"            "$(echo "$J" | vgp_j 'd["items"][0]["pass"]')" "True"
+chk "  제외한 낡은 파일을 이름으로 보고"                     "$(echo "$J" | vgp_j 'd["inputs"]["skipped_stale"]')" "['machine_v1_old.c']"
+printf '#include "extra.h"\nstatic void z(void){}\n' >> "$W/06_machine/machine_new.c"
+printf 'static const char *h = "Following commands are supported";\n' > "$W/06_machine/extra.h"
+printf 'static const char *h2 = "Following commands are supported";\n' > "$W/06_machine/stale.h"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "  빌드된 .c 가 포함하는 헤더는 본다 (헤더 안의 문자열 누출)"  "$(echo "$J" | vgp_j 'd["items"][0]["pass"]')" "False"
+chk "  포함되지 않는 헤더는 낡은 파일로 보고"                "$(echo "$J" | vgp_j '"stale.h" in d["inputs"]["skipped_stale"]')" "True"
+
+# =============================================================================
+# 2. 입력 계약 — 게스트 콘솔, 호스트 줄, 워크스페이스·회차에 묶기
+# =============================================================================
+# 재현 실행에서 호스트 진단 5,183 줄이 콘솔 파일에 섞이면, 우회 설명 문자열(패치 표의 이유)이
+# 머신 소스의 리터럴과 일치해 65 건이 거짓 적발되었다.
+cat > "$VT/hostmix.py" <<'PY'
+import os, sys
+sys.path.insert(0, os.environ["VG_SCRIPTS"])
+import verify_gates as vg
+vt = os.environ["VT"]
+rows = ["patch description number %02d keeps the model going" % i for i in range(65)]
+src = "static const char *desc[] = {\n" + ",\n".join('  "%s"' % r for r in rows) + "\n};\n"
+src += "static void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\n"
+src += 'static void p(int i){ info_report("code patch @0x%x (%s)", 0, desc[i]); }\n'
+open(os.path.join(vt, "hostmix.c"), "w").write(src)
+host = b"".join(b"1791179918.%06d qemu-system-aarch64: info: rehost: code patch @0x%x (%s)\n" % (i, i, rows[i].encode()) for i in range(65))
+guest = b"S-BOOT # \nFollowing commands are supported\n"
+open(os.path.join(vt, "hostmix_console.txt"), "wb").write(host + guest)
+facts = vg.analyze_files([os.path.join(vt, "hostmix.c")])
+raw = vg.source_negative(facts, vg.ConsoleView.of(host + guest))
+cons = vg.read_guest_console(os.path.join(vt, "hostmix_console.txt"))
+fil = vg.source_negative(facts, cons)
+print(len(raw["leaks"]), len(fil["leaks"]), cons["host_dropped"], cons["uart_lines"])
+PY
+chk "호스트 줄을 섞으면 65 건 거짓 적발, 걸러 내면 0 건 (줄 65 개를 버림)" \
+    "$(VT="$VT" VG_SCRIPTS="$S" python3 "$VT/hostmix.py")" "65 0 65 2"
+W=$(vgp_ws hostmix)
+cp "$VT/hostmix.c" "$W/06_machine/machine_full.c"; cp "$VT/hostmix_console.txt" "$W/07_logs/console_1.txt"
+chk "verify.py 는 호스트 줄을 스스로 걸러 낸다 (방어)"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][0]["pass"]')" "True"
+chk "  걸러 낸 줄 수를 보고"                              "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["guest_console"]["host_lines_dropped"]')" "65"
+
+# 병합한 메모리 덤프 로그에 배너가 한 스냅샷에만 있어도 판정에 쓰인다
+cat > "$VT/merge.py" <<'PY'
+import os, sys, re
+vt = os.environ["VT"]
+snaps = [[],                                                                 # 1: pstore 콘솔이 아직 없음
+         ["0.000000 Linux version 4.14.186-t (b@h) #1", "1.200000 mmcblk0: p1 p2 p3", "5.0 init: first stage"],
+         ["20.0 only late lines", "21.5 more late lines"]]                   # 3: 링이 돌아 배너가 덮임
+seen = {}
+for s in snaps:
+    for ln in s:
+        t, text = ln.split(" ", 1)
+        seen[(float(t), text)] = 1
+merged = sorted(seen)
+open(os.path.join(vt, "kernel_merged.log"), "w").write("\n".join("%.6f %s" % kv for kv in merged) + "\n")
+last = snaps[-1]
+open(os.path.join(vt, "kernel_last_only.log"), "w").write("\n".join(last) + "\n")
+print(len(merged))
+PY
+chk "스냅샷 3 개를 합친다 (배너는 두 번째에만 있음)"  "$(VT="$VT" python3 "$VT/merge.py")" "5"
+W=$(vgp_ws snap)
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nEFI PART\n' > "$W/07_logs/console_1.txt"
+printf 'Linux version 4.14.186-t (b@h) #1 SMP\0mmcblk%%d: p%%d\0init: first stage\0only late lines\0more late lines\0EFI PART\0' > "$W/03_bootloader/kernel.img"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --memdump-log "$VT/kernel_merged.log")
+chk "병합 로그로 판정: 배너가 게스트 콘솔에 있음"        "$(echo "$J" | vgp_j 'd["guest_console"]["kernel_alive_in_guest_console"]')" "True"
+chk "  메모리 덤프 줄 수 (UART 와 따로 셈)"              "$(echo "$J" | vgp_j '(d["guest_console"]["uart_lines"], d["guest_console"]["memdump_lines"])')" "(4, 5)"
+chk "  커널 쪽 파티션 열거(mmcblk) 인정 → 이중 구동 통과"  "$(echo "$J" | vgp_j 'd["items"][5]["pass"]')" "True"
+chk "  게이트 2 도 메모리 덤프 줄을 같은 이미지로 대조"  "$(echo "$J" | vgp_j 'd["items"][1]["pass"]')" "True"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --memdump-log "$VT/kernel_last_only.log")
+chk "병합하지 않고 마지막 스냅샷만 쓰면 배너가 없다"      "$(echo "$J" | vgp_j 'd["guest_console"]["kernel_alive_in_guest_console"]')" "False"
+# 라운드 규칙: kernel_<N>.log 는 console_<N>.txt 와 같은 N 으로 자동 선택된다
+cp "$VT/kernel_merged.log" "$W/07_logs/kernel_1.log"
+chk "kernel_<N>.log 는 같은 회차의 console_<N>.txt 와 함께 읽힘"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["guest_console"]["memdump_lines"]')" "5"
+chk "  milestone_tokens.txt 의 kernel_alive 토큰(채널 열 포함)을 사용" \
+    "$(printf 'kernel_alive\tFirst stage init\tmemdump\n' > "$W/milestone_tokens.txt"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["guest_console"]["kernel_alive_token"], d["guest_console"]["kernel_alive_channel"])')" "('First stage init', 'memdump')"
+
+# find_console/find_trace 는 워크스페이스·회차에 묶인다
+W=$(vgp_ws bound)
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\n' > "$W/07_logs/console_2.txt"
+printf 'ROUND-ONE-ONLY\n' > "$W/07_logs/console_1.txt"
+chk "--round 로 그 회차의 콘솔을 고른다"          "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --round 1 | vgp_j 'd["inputs"]["console"].split("/")[-1]')" "console_1.txt"
+chk "  기본은 가장 큰 회차 번호"                  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["inputs"]["console"].split("/")[-1]')" "console_2.txt"
+mkdir -p "$VT/home/rehost/_traces"
+printf '[stage-entry 0x40080000 @line 5] x\n' > "$VT/home/rehost/_traces/run_2.log"
+printf '{"stages":[{"name":"bl2","state":"exec","entry_pc":"0x40080000"}]}\n' > "$W/stage_map.json"
+chk "~/rehost/_traces 는 읽지 않는다 (--trace 로 넘긴 것만)" \
+    "$(HOME="$VT/home" vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["items"][3]["pass"], d["inputs"]["trace"])')" "(False, None)"
+chk "  --trace 로 주면 쓴다"  "$(HOME="$VT/home" vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --trace "$VT/home/rehost/_traces/run_2.log" | vgp_j 'd["items"][3]["pass"]')" "True"
+printf '[stage-entry 0x40080000 @line 5] x\n' > "$W/07_logs/run_2.log"
+chk "  워크스페이스 07_logs/run_<N>.log 는 회차로 자동 선택"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][3]["pass"]')" "True"
+
+# =============================================================================
+# 3. 참고 항목 4·6
+# =============================================================================
+# 항목 4: stage_map v2 의 entry_pc 가 감시값과 검증값이다. v1 은 base 가 딕셔너리다 (예전 코드는
+# int 인지 물어 감시 목록이 항상 비었다).
+W=$(vgp_ws item4)
+printf '[stage-entry 0x0000000040080000 @line 3] a\n[stage-entry 0x200000 @line 9] b\n' > "$W/07_logs/run_1.log"
+printf '{"stages":[{"name":"bl2","state":"exec","entry_pc":"0x200000","arch":"aarch32","base":{"load_base":"0x1"}},{"name":"lk","state":"exec","entry_pc":"0x40080000","origin":"medium"}]}\n' > "$W/stage_map.json"
+chk "v2 entry_pc: 순서가 어긋나면 '순서' 표기 없이 불통과"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][3]["pass"]')" "False"
+printf '{"stages":[{"name":"lk","state":"exec","entry_pc":"0x40080000","origin":"medium"},{"name":"bl2","state":"exec","entry_pc":"0x200000","arch":"aarch32"}]}\n' > "$W/stage_map.json"
+chk "v2 entry_pc: 제로 패딩된 트레이스 주소와 순서를 인정"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][3]["evidence"]')" "스테이지 2/2 진입 PC 확인 (순서 lk → bl2)"
+printf '{"stages":[{"name":"bl2","state":"exec","base":{"load_base":2097152},"file_range":[256,512],"entry_pc_file_offset":256}]}\n' > "$W/stage_map.json"
+chk "v1 지도(base 딕셔너리)는 옛 공식으로 폴백"            "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][3]["pass"]')" "True"
+printf '[stage-entry 0x400800001 @line 3] longer address\n' > "$W/07_logs/run_1.log"
+printf '{"stages":[{"name":"lk","state":"exec","entry_pc":"0x40080000"}]}\n' > "$W/stage_map.json"
+chk "더 긴 주소(0x400800001)의 앞부분은 일치로 세지 않음"   "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][3]["pass"]')" "False"
+chk "--watch-list: 트레이스 감시값 (v1 base 딕셔너리도 값이 나온다)"  "$(printf '{"stages":[{"name":"a","state":"exec","base":{"load_base":2097152},"file_range":[256,512],"entry_pc_file_offset":256},{"name":"b","state":"exec","entry_pc":"0x40080000"},{"name":"c","state":"skip","entry_pc":"0x1"}]}\n' > "$VT/sm_watch.json"; python3 "$S/verify.py" "$W" --stage-map "$VT/sm_watch.json" --watch-list)" "0x200000,0x40080000"
+printf '{"stages":[{"name":"lk","state":"exec","entry_pc":"0x40080000"}]}\n' > "$VT/sm_other.json"
+printf '[stage-entry 0x40080000 @line 3] a\n' > "$W/07_logs/run_1.log"
+rm -f "$W/stage_map.json"
+chk "--stage-map 으로 다른 지도를 줄 수 있다"             "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --stage-map "$VT/sm_other.json" | vgp_j 'd["items"][3]["pass"]')" "True"
+
+# 항목 6: eMMC 는 mmcblkN: pM 으로 열거되고, UFS 라벨은 UFS 에만 붙는다
+W=$(vgp_ws storage)
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nEFI PART\nmmcblk0: p1 p2 p3\n' > "$W/07_logs/console_1.txt"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "mmcblk0: p1 p2 → 커널측 열거 (partitions_up)"        "$(echo "$J" | vgp_j 'd["items"][5]["pass"]')" "True"
+chk "  eMMC 로 보고하고 ufs_controller 라벨은 없다"       "$(echo "$J" | vgp_j '(d["storage_controller"]["kind"], "ufs_controller" in d)')" "('emmc', False)"
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nEFI PART\nscsi host0: ufshcd\nsda: sda1 sda2\n' > "$W/07_logs/console_1.txt"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "UFS 는 sda: sdaN 으로 그대로 인정, 라벨도 유지"       "$(echo "$J" | vgp_j '(d["items"][5]["pass"], d["storage_controller"]["kind"], "ufs_controller" in d)')" "(True, 'ufs', True)"
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\n' > "$W/07_logs/console_1.txt"
+chk "매체 종류를 모르면 'UFS 컨트롤러 미완성'이라 쓰지 않는다" "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '"UFS" in d["storage_controller"]["stage"]')" "False"
+
+# =============================================================================
+# 4. 게이트 2 — 줄 형태 목록과 참조 집합
+# =============================================================================
+cat > "$VT/shapes.py" <<'PY'
+import os, sys
+sys.path.insert(0, os.environ["VG_SCRIPTS"])
+import verify_gates as vg
+img = (b"[Thermal/TZ/CPU]%s: temp %d\0Starting kernel...\0"
+       b"All good kernel starting boot done\0unrelated words here: good kernel boot\0")
+img += b"rootfs mounted on\0/dev/block/mmcblk\0read_all_tc_temperature\0"   # __func__ 문자열은 이미지에 따로 있다
+con = (b"[Thermal/TZ/CPU]read_all_tc_temperature: temp 45\n"
+       b"Starting kernel...\n"
+       b"rootfs mounted on /dev/block/mmcblk0p12\n"
+       b"All good kernel starting boot done\n"           # 이미지에 그대로 있으니 일치
+       b"good kernel boot starting done All\n")          # 실제 단어로만 지어낸 줄
+lines = [l for l in con.split(b"\n") if l]
+res = vg.output_origin({"lines": lines, "bytes": con}, [img])
+sh = res["shapes"]
+print(res["pass"], sh["by_class"], sh["matched"], [e["class"] for e in sh["unmatched"]][:1])
+PY
+chk "줄 형태: 서식+함수명 · 런타임 조립 · 의심을 분류하고, 단어 규칙은 통과 (의심은 목록에만)" \
+    "$(VG_SCRIPTS="$S" python3 "$VT/shapes.py")" "True {'suspicious': 1, 'format_plus_function': 1, 'runtime_assembled': 1} 2 ['suspicious']"
+W=$(vgp_ws shapes)
+printf 'Following commands are supported good boot\0kernel starting\0' >> "$W/03_bootloader/fw.bin"
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nboot good kernel starting\n' > "$W/07_logs/console_1.txt"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "의심 형태가 있어도 아직 판정을 막지 않는다 (Q4 미결)"  "$(echo "$J" | vgp_j 'd["items"][1]["pass"]')" "True"
+chk "  JSON 에 전수 목록과 분류별 개수"                     "$(echo "$J" | vgp_j '(d["items"][1]["detail"]["shapes"]["by_class"]["suspicious"], len(d["items"][1]["detail"]["shapes"]["unmatched"]))')" "(1, 1)"
+chk "  본문(evidence)에도 의심 형태를 눈에 띄게 적음"       "$(echo "$J" | vgp_j '"의심 형태 1 건" in d["items"][1]["evidence"]')" "True"
+
+# 합성·위조 파티션은 참조 집합에서 뺀다 (우리가 쓴 바이트는 근거가 아님)
+W=$(vgp_ws prov)
+printf 'Forged chain partition text appears only there\0' > "$W/fw/prism.img"
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nForged chain partition text appears only there\n' > "$W/07_logs/console_1.txt"
+chk "참조 이미지에 있으면 통과"                          "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][1]["pass"]')" "True"
+printf '{"boot":"firmware","prism":"forged"}\n' > "$W/fw/lu_provenance.json"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "lu_provenance 가 forged 로 적은 파티션은 참조에서 제외 → 불통과"  "$(echo "$J" | vgp_j 'd["items"][1]["pass"]')" "False"
+chk "  제외한 파일과 이유를 보고"                                   "$(echo "$J" | vgp_j '[x["file"] for x in d["items"][1]["detail"]["reference"]["excluded"]]')" "['prism.img']"
+printf 'S-BOOT # \0Following commands are supported\0verify ok\0Forged chain partition text appears only there\0' > "$W/fw/lu0.img"
+printf '{"partitions":[{"name":"prism","kind":"firmware"}]}\n' > "$W/lu_manifest.json"
+printf '{"prism":{"kind":"synthesized"}}\n' > "$W/fw/lu_provenance.json"
+chk "  합성한 매체 이미지(lu0.img) 자체도 참조가 아님"             "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][1]["pass"]')" "False"
+
+# gzip 커널은 압축을 푼 Image 로 검색한다
+W=$(vgp_ws gz)
+python3 - "$W" <<'PY'
+import gzip, sys
+open(sys.argv[1] + "/fw/Image", "wb").write(gzip.compress(b"\0" * 64 + b"Linux version 4.14.186-gz mounted rootfs\0"))
+PY
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nLinux version 4.14.186-gz mounted rootfs\n' > "$W/07_logs/console_1.txt"
+chk "gzip 으로 압축된 커널 안의 문자열도 출처로 인정"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][1]["pass"]')" "True"
+
+# =============================================================================
+# 5. 게이트 3 — 입력 출처
+# =============================================================================
+cat > "$VT/rx_ok.c" <<'C'
+static void push(S *s, uint8_t c) { s->rx[s->rx_tail] = c; s->rx_tail = (s->rx_tail + 1) % 256; }
+static void uart_receive(void *o, const uint8_t *buf, int n) { for (int i = 0; i < n; i++) push(o, buf[i]); }
+static int uart_can_receive(void *o) { return 1; }
+static void init(S *s) { qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive, NULL, NULL, s, NULL, true); }
+C
+cat > "$VT/rx_timer.c" <<'C'
+static void tick(void *o) { S *s = o; s->rx[s->rx_tail++] = 'h'; }
+static void init(S *s) { s->t = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s); timer_mod(s->t, 5); }
+C
+cat > "$VT/rx_shared.c" <<'C'
+static void push(S *s, uint8_t c) { s->rx[s->rx_tail] = c; }
+static void uart_receive(void *o, const uint8_t *buf, int n) { push(o, buf[0]); }
+static void tick(void *o) { push(o, 'h'); }
+static void init(S *s) { qemu_chr_fe_set_handlers(&s->chr, NULL, uart_receive, NULL, NULL, s, NULL, true);
+                         s->t = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s); }
+C
+cat > "$VT/rx_call.c" <<'C'
+static void uart_receive(void *o, const uint8_t *buf, int n) { }
+static void tick(void *o) { uart_receive(o, "help\n", 5); }
+static void init(S *s) { qemu_chr_fe_set_handlers(&s->chr, NULL, uart_receive, NULL, NULL, s, NULL, true);
+                         s->t = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s); }
+C
+cat > "$VT/rx_memcpy.c" <<'C'
+static void go(S *s) { memcpy(s->rx_buf, "help\n", 5); fifo8_push(&s->rx_fifo, 'x'); }
+C
+cat > "$VT/rx_seed.c" <<'C'
+static void rx_seed(S *s, const char *p) { }
+C
+cat > "$VT/rx_macro.c" <<'C'
+#define RX_PUSH(c) s->rx[s->rx_tail++] = (c)
+static void uart_receive(void *o, const uint8_t *b, int n) { RX_PUSH(b[0]); }
+static void init(S *s) { qemu_chr_fe_set_handlers(&s->chr, NULL, (IOReadHandler *)uart_receive, NULL, NULL, s, NULL, true); }
+C
+cat > "$VT/rx_macro_timer.c" <<'C'
+#define RX_PUSH(c) s->rx[s->rx_tail++] = (c)
+static void tick(void *o) { RX_PUSH('h'); }
+static void init(S *s) { s->t = timer_new_ms(QEMU_CLOCK_VIRTUAL, tick, s); }
+C
+cat > "$VT/rx_reset.c" <<'C'
+static void reset(S *s) { memset(s->rx, 0, sizeof(s->rx)); s->rx[0] = 0; fifo8_reset(&s->rx_fifo); }
+C
+cat > "$VT/rx_decl.c" <<'C'
+static uint8_t rx_buf[16] = {0};
+static void a(void) { uint8_t rbr = 0; int rxbyte = 1; (void)rbr; (void)rxbyte; if (s->rx[0] == 5) {} }
+C
+chk "chardev 콜백과 그것만 부르는 보조 함수의 RX 쓰기는 정상"      "$(vgp_u "g3('rx_ok.c')")" "[]"
+chk "타이머 콜백에서 RX 버퍼에 쓰면 적발 (콜백 밖)"                "$(vgp_u "g3('rx_timer.c')")" "['rx_write']"
+chk "  보고에 '타이머 콜백'이 적힌다"                            "$(vgp_u "any('타이머' in x['detail'] for x in vg.input_origin(vg.analyze_files([path('rx_timer.c')]))['findings'])")" "True"
+chk "콜백과 타이머가 함께 쓰는 보조 함수는 정상으로 보지 않음"      "$(vgp_u "g3('rx_shared.c')")" "['rx_write']"
+chk "머신이 자기 수신 콜백을 직접 호출하면 적발"                  "$(vgp_u "g3('rx_call.c')")" "['callback_call']"
+chk "memcpy·fifo8_push 로 RX 버퍼를 채우면 적발"                 "$(vgp_u "sorted({x['detail'].split()[-1] if False else x['kind'] for x in vg.input_origin(vg.analyze_files([path('rx_memcpy.c')]))['findings']})")" "['rx_write']"
+chk "  (두 호출 모두)"                                          "$(vgp_u "len(vg.input_origin(vg.analyze_files([path('rx_memcpy.c')]))['findings'])")" "2"
+chk "rx_seed 류 함수 이름 (정의만 있어도)"                       "$(vgp_u "g3('rx_seed.c')")" "['rx_seed']"
+chk "선언·초기화·읽기·비교는 쓰기가 아님"                        "$(vgp_u "g3('rx_decl.c')")" "[]"
+chk "매크로 안의 RX 쓰기: 콜백(캐스트로 등록)에서 쓰면 정상"         "$(vgp_u "g3('rx_macro.c')")" "[]"
+chk "  같은 매크로를 타이머 콜백에서 쓰면 적발"                    "$(vgp_u "g3('rx_macro_timer.c')")" "['rx_write']"
+chk "버퍼를 비우는 코드(memset 0 · =0 · fifo8_reset)는 입력이 아님"  "$(vgp_u "g3('rx_reset.c')")" "[]"
+
+cat > "$VT/rx_token.c" <<'C'
+static const char *cmd = "help\n";
+static const char *fb = "getvar:version";
+static const char *prompt = "type help for the list of commands";
+C
+chk "호스트가 치는 명령(--input-token)이 머신에 통째 리터럴로 있으면 적발"  "$(vgp_u "[(x['kind'], x['line']) for x in vg.input_origin(vg.analyze_files([path('rx_token.c')]), (), 'help')['findings']]")" "[('input_command', 1)]"
+chk "  fastboot 처럼 ':' 로 끝나는 토큰은 접두로 본다"                    "$(vgp_u "[x['line'] for x in vg.input_origin(vg.analyze_files([path('rx_token.c')]), (), 'getvar:')['findings']]")" "[2]"
+chk "  문장 속의 낱말은 아님 (토큰 없이도 영향 없음)"                       "$(vgp_u "vg.input_origin(vg.analyze_files([path('rx_token.c')]))['findings']")" "[]"
+
+# 하니스의 모니터 명령은 pmemsave 만
+cat > "$VT/h_ok.sh" <<'SH'
+mon() { { sleep 0.5; echo "$1"; } | socat - "UNIX-CONNECT:$OUT/m.sock"; }
+mon "pmemsave 0x48090000 917504 \"$OUT/ps/ps_$N.bin\""
+SH
+cat > "$VT/h_bad.sh" <<'SH'
+mon() { { sleep 0.5; echo "$1"; } | socat - "UNIX-CONNECT:$OUT/m.sock"; }
+mon "pmemsave 0x48090000 917504 \"$OUT/ps.bin\""
+mon "sendkey ret"
+echo 'chardev-send-break serial0' | socat - UNIX-CONNECT:m.sock
+SH
+cat > "$VT/h_py.py" <<'PY'
+import socket
+mon = socket.socket(socket.AF_UNIX)
+mon.sendall(b"pmemsave 0x1 2 f\n")
+mon.sendall(b"human-monitor-command\n")
+hmp(sock, 'pmemsave 0x1 2 "f"')
+hmp(sock, 'quit')
+# never sendkey here
+out = open("log.txt", "w"); out.write("hello world\n")
+raise MonitorGone("monitor closed")
+PY
+chk "모니터 명령이 pmemsave 뿐이면 정상"       "$(vgp_u "vg.scan_monitor([path('h_ok.sh')])[0]")" "[]"
+chk "sendkey · chardev-send-break 를 적발"      "$(vgp_u "sorted(x['detail'].split()[2] for x in vg.scan_monitor([path('h_bad.sh')])[0])")" "[\"'chardev-send-break'\", \"'sendkey'\"]"
+chk "파이썬 하니스의 소켓 쓰기·hmp() 도 본다 (파일 쓰기·예외 문구·주석은 아님)"  "$(vgp_u "sorted(x['detail'].split()[2] for x in vg.scan_monitor([path('h_py.py')])[0])")" "[\"'human-monitor-command'\", \"'quit'\"]"
+chk "플러그인이 쓰는 하니스(uart_harness.py)에는 모니터 명령이 없다"  "$(vgp_u "vg.scan_monitor(['$S/uart_harness.py'])[0]")" "[]"
+W=$(vgp_ws harness)
+cp "$VT/h_bad.sh" "$W/run.sh"
+chk "verify.py 가 워크스페이스의 run 스크립트를 게이트 3 에 반영"  "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][2]["pass"]')" "False"
+cp "$VT/h_ok.sh" "$W/run.sh"
+chk "  pmemsave 만 쓰면 통과"                                       "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["items"][2]["pass"]')" "True"
+
+# =============================================================================
+# 6. 검증 우회 보고 (게이트가 아니라 병기)
+# =============================================================================
+W=$(vgp_ws bypass)
+cat > "$W/06_machine/bypasses.md" <<'MD'
+### #1 DXCC 스텁
+- 대상: avb_safe_memcmp
+- 이유: LK 안의 digest 비교가 하드웨어 SHA 에 의존한다
+- 방법: movs r0,#0; bx lr
+- 부작용: 모든 AVB 비교가 같음으로 나온다
+- 메타: 종류=P; 표지=F,L; 출처=A; 도출=semi
+
+### #2 열센서
+- 대상: LVTS
+- 이유: 없는 하드웨어
+- 방법: 값 고정
+- 부작용: 온도 의존 분기가 검증되지 않는다
+- 메타: 종류=V; 표지=; 출처=B; 도출=auto
+
+### #3 표지 F
+- 대상: 검증 경로
+- 이유: 인증 실패 화면을 건너뜀
+- 방법: 분기 반전
+- 부작용: 실패 화면이 나오지 않는다
+- 메타: 종류=P; 표지=F; 출처=C; 도출=manual
+MD
+python3 "$VT/mkgpt.py" "$W"
+printf '{"prism":"forged","param":"synthesized","vbmeta":"modified","boot":"firmware"}\n' > "$W/fw/lu_provenance.json"
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nsbc_en = 0\n' > "$W/07_logs/console_1.txt"
+printf 'sbc_en = 0\0' >> "$W/03_bootloader/fw.bin"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "우회 장부 신호: 표지 F 와 'digest' 문구 행 (3 건)"      "$(echo "$J" | vgp_j '[s["count"] for s in d["verify_bypass"]["signals"] if s["id"]=="ledger"][0]')" "2"
+chk "  (#1 은 F + digest 이므로 한 번만 센다)"               "$(echo "$J" | vgp_j '[x["id"] for s in d["verify_bypass"]["signals"] if s["id"]=="ledger" for x in s["items"]]')" "['1', '3']"
+chk "매체의 위조(forged)·수정(modified) 파티션"              "$(echo "$J" | vgp_j '[(s["id"], s["count"]) for s in d["verify_bypass"]["signals"] if s["id"] in ("forged_media","modified_images")]')" "[('forged_media', 1), ('modified_images', 1)]"
+chk "  위조 파티션의 AVB 푸터 매직(AVBf)을 매체에서 확인"          "$(echo "$J" | vgp_j '[x for s in d["verify_bypass"]["signals"] if s["id"]=="forged_media" for x in s["items"]]')" "[{'partition': 'prism', 'avb_footer': True}]"
+chk "  합성한 매체(lu0.img)는 게이트 2 의 참조 집합에 들어가지 않는다"  "$(echo "$J" | vgp_j '[x["file"] for x in d["items"][1]["detail"]["reference"]["excluded"]]')" "['lu0.img']"
+chk "펌웨어 자신의 상태 토큰 (sbc_en)"                       "$(echo "$J" | vgp_j '[x["token"] for s in d["verify_bypass"]["signals"] if s["id"]=="firmware_status" for x in s["items"]]')" "['sbc_en']"
+chk "음성 시험 미실시는 건수가 아니라 '증명 안 됨'으로 표기"   "$(echo "$J" | vgp_j '(d["verify_bypass"]["unproven"], [s["count"] for s in d["verify_bypass"]["signals"] if s["id"]=="negative_test"])')" "(True, [0])"
+chk "판정 문구에 건수와 reached_bypassed 를 병기"             "$(echo "$J" | vgp_j '(d["verdict"], d["verify_bypass"]["count"], d["verdict_label"])')" "('VERIFIED', 5, 'VERIFIED (출처 검증 통과) · 검증 우회 5건 · verify_ok: reached_bypassed')"
+# 음성 시험: 훼손해도 새 실패 줄이 없으면 우회의 증거
+printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nsbc_en = 0\n' > "$VT/neg_same.txt"
+printf 'S-BOOT # \nverify failed: hash mismatch in vbmeta\nFollowing commands are supported\nsbc_en = 0\n' > "$VT/neg_rejected.txt"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --negative-console "$VT/neg_same.txt")
+chk "훼손해도 결과가 같다 → 우회 +1 건, 참고 항목 5 불통과"  "$(echo "$J" | vgp_j '(d["verify_bypass"]["count"], d["items"][4]["pass"], d["verify_bypass"]["negative_test"]["rejected"])')" "(6, False, False)"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --negative-console "$VT/neg_rejected.txt")
+chk "훼손 이미지에서 새 실패 줄이 나온다 → 거부됨, 건수 불변, 항목 5 통과"  "$(echo "$J" | vgp_j '(d["verify_bypass"]["count"], d["items"][4]["pass"], d["verify_bypass"]["negative_test"]["rejected"])')" "(5, True, True)"
+# 우회가 없으면 문구는 그대로
+W=$(vgp_ws nobypass)
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "우회 신호가 없으면 문구는 '출처 검증 통과' 그대로"  "$(echo "$J" | vgp_j '(d["verdict_label"], d["verify_bypass"]["count"], d["verify_bypass"]["status"])')" "('출처 검증 통과', 0, 'none')"
+chk "게이트가 실패하면 UNVERIFIED (우회 건수는 따로)"      "$(printf 'static const char *p = \"Following commands are supported\";\n' > "$W/06_machine/machine_full.c"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["verdict"], d["verdict_label"])')" "('UNVERIFIED', '출처 검증 실패')"
+chk "--bypass-ledger · --status-token 으로 다른 장부·토큰을 줄 수 있다" \
+    "$(printf 'x\n' > "$W/07_logs/note.txt"; printf '### #9 a\n- 대상: x\n- 이유: unlock 상태를 바꿈\n- 방법: m\n- 부작용: s\n' > "$VT/other_ledger.md"; printf 'static void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\n' > "$W/06_machine/machine_full.c"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --bypass-ledger "$VT/other_ledger.md" --status-token verify | vgp_j '(d["verify_bypass"]["count"], [x["token"] for s in d["verify_bypass"]["signals"] if s["id"]=="firmware_status" for x in s["items"]])')" "(2, ['verify'])"
+
+# =============================================================================
+# 7. 우회 장부 — check_change.sh (부작용 · 메타 · 표 행 대응)
+# =============================================================================
+CW="$VT/cc"; rm -rf "$CW"; mkdir -p "$CW/06_machine"
+E1='### #1 첫 우회
+- 대상: t
+- 이유: r
+- 방법: m
+- 부작용: 이 경로는 더 이상 검증되지 않는다'
+E2_OK='### #2 둘째
+- 대상: t2
+- 이유: r2
+- 방법: m2
+- 부작용: 타이머가 멈춘다'
+E2_EMPTY='### #2 둘째
+- 대상: t2
+- 이유: r2
+- 방법: m2
+- 부작용:'
+E2_NOREC='### #2 둘째
+- 대상: t2
+- 이유: r2
+- 방법: m2
+- 부작용: (기록 없음)'
+vgp_cc() {   # $1 = 수정 전 장부, $2 = 수정 후 장부, $3 = 수정 후 machine.c  -> 종료코드 (JSON 은 $VT/cc.json)
+  printf 'int a;\nint b;\n' > "$CW/06_machine/machine.c"
+  rm -rf "$CW/08_docs"
+  printf '%s\n' "$1" > "$CW/06_machine/bypasses.md"
+  bash "$S/check_change.sh" "$CW" snapshot >/dev/null
+  printf '%s\n' "$2" > "$CW/06_machine/bypasses.md"
+  printf '%b' "${3:-int a;\\nint b2;\\n}" > "$CW/06_machine/machine.c"
+  bash "$S/check_change.sh" "$CW" verify > "$VT/cc.json" 2>/dev/null; echo $?
+}
+vgp_ccj() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$VT/cc.json" "$1"; }
+chk "정상 장부 + 새 항목 → 통과 (종료 0)"                          "$(vgp_cc "$E1" "$E1
+$E2_OK")" "0"
+chk "  기존 JSON 키는 그대로, bypass_issues 가 추가됨"               "$(vgp_ccj '(d["bypass_entries"], d["bypass_issues"], d["pass"])')" "(2, 0, True)"
+chk "새 항목의 부작용이 비어 있으면 반려 (종료 2)"                  "$(vgp_cc "$E1" "$E1
+$E2_EMPTY")" "2"
+chk "  사유가 부작용을 짚는다"                                      "$(vgp_ccj '"부작용" in d["reason"] and "#2" in d["reason"]')" "True"
+chk "새 항목의 부작용이 '(기록 없음)' 이면 반려"                    "$(vgp_cc "$E1" "$E1
+$E2_NOREC")" "2"
+chk "과거에 이미 있던 '(기록 없음)' 항목은 이번 회차를 막지 않는다 (기준선)"  "$(vgp_cc "$E1
+$E2_NOREC" "$E1
+$E2_NOREC
+$(printf '%s' "$E2_OK" | sed 's/#2/#3/; s/둘째/셋째/')")" "0"
+chk "  그 항목을 이번 회차에 고쳐 쓰다 다시 비우면 반려"             "$(vgp_cc "$E1
+$E2_OK" "$E1
+$E2_EMPTY")" "2"
+chk "기록이 아예 없으면 기존대로 반려 (4 항목)"                     "$(vgp_cc "" "")" "2"
+chk "  사유가 4 항목 누락 (기존 문구)"                              "$(vgp_ccj '"4 항목" in d["reason"] and d["bypass_ok"] is False')" "True"
+E2_META_BAD="$E2_OK
+- 메타: 종류=Z; 표지=F,Q; 출처=A; 도출=semi; 이상=1"
+E2_META_OK="$E2_OK
+- 메타: 종류=P; 표지=F,L; 출처=A; 도출=semi; 근거=함수 주소 0x2375e8"
+chk "메타 어휘가 어긋나면 반려 (종류=Z, 표지=Q, 알 수 없는 키)"      "$(vgp_cc "$E1" "$E1
+$E2_META_BAD" 'int a;\nint b2; /* bypass:2 */\n')" "2"
+chk "  사유가 메타를 짚는다"                                        "$(vgp_ccj '"메타" in d["reason"]')" "True"
+chk "메타 어휘가 맞으면 통과 (표지 여러 개, 근거 자유 서식)"          "$(vgp_cc "$E1" "$E1
+$E2_META_OK" 'int a;\nint b2; /* bypass:2 */\n')" "0"
+chk "표 행 태그에 대응하는 기록이 없으면 반려"                      "$(vgp_cc "$E1" "$E1
+$E2_OK" 'int a;\nint b2; /* bypass:9 */\n')" "2"
+chk "  사유가 태그를 짚는다"                                        "$(vgp_ccj '"bypass:9" in d["reason"]')" "True"
+chk "같은 번호를 표 두 행에 쓰면 반려 (표 1행 = 우회 1건)"           "$(vgp_cc "$E1" "$E1
+$E2_OK" 'int a;\nint b2; /* bypass:2 */\nint c; /* bypass:2 */\n')" "2"
+chk "종류=P 인 기록에 표 행 태그가 없으면 반려 (다른 태그가 있을 때)" "$(vgp_cc "$E1
+$E2_OK" "$E1
+$E2_OK
+$(printf '%s\n- 메타: 종류=P' "$E2_OK" | sed 's/#2/#3/; s/둘째/셋째/')" 'int a;\nint b2; /* bypass:2 */\n')" "2"
+chk "태그가 하나도 없으면 대응 검사는 하지 않는다 (기존 장부 호환)"    "$(vgp_cc "$E1" "$E1
+$E2_OK" 'int a;\nint b2;\n')" "0"
+chk "한 번호로 묶은 제목(#2~#4)은 반려"                            "$(vgp_cc "$E1" "$E1
+$(printf '%s' "$E2_OK" | sed 's/### #2 둘째/### #2~#4 묶음/')")" "2"
+# 한 변경 검문의 기존 동작은 그대로
+chk "기존: 소스 2 개를 동시에 고치면 반려"  "$(printf 'int x;\n' > "$CW/06_machine/other.c"; printf 'int a;\nint b;\n' > "$CW/06_machine/machine.c"; printf '%s\n' "$E1" > "$CW/06_machine/bypasses.md"; bash "$S/check_change.sh" "$CW" snapshot >/dev/null; printf 'int a;\nint bX;\n' > "$CW/06_machine/machine.c"; printf 'int x2;\n' > "$CW/06_machine/other.c"; bash "$S/check_change.sh" "$CW" verify >/dev/null 2>&1; echo $?)" "2"
+bash "$S/check_change.sh" "$CW" restore >/dev/null 2>&1
+chk "  restore 는 소스만 되돌리고 장부는 건드리지 않는다"  "$(cat "$CW/06_machine/other.c"; head -c 6 "$CW/06_machine/bypasses.md")" "int x;
+### #1"
+# verify_gates.py ledger 직접
+printf '%s\n%s\n' "$E1" "$(printf '%s' "$E2_OK" | sed 's/#2/#1/')" > "$VT/dup.md"
+chk "ledger: 같은 번호가 두 기록에 겹치면 지적 (#43 사례)"  "$(python3 "$VGPY" ledger "$CW" --ledger "$VT/dup.md" | vgp_j '[i["kind"] for i in d["issues"]]')" "['dup_id']"
+
+# =============================================================================
+# 8. 증거 준비 (verify_prep.py)
+# =============================================================================
+PW="$VT/prep"; rm -rf "$PW"; mkdir -p "$PW/fw" "$PW/07_logs"
+cat > "$VT/mkboot.py" <<'PY'
+import gzip, struct, sys
+wd = sys.argv[1]
+kernel = b"\0" * 64 + b"Linux version 4.14.186-prep (builder) #1 SMP\0" + b"mmcblk%d: p%d\0" + b"\0" * 100
+def newc(name, data, ino):
+    nm = name.encode() + b"\0"
+    hdr = b"070701" + b"".join(b"%08X" % v for v in (ino, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nm), 0))
+    out = hdr + nm
+    out += b"\0" * ((4 - len(out) % 4) % 4) + data
+    return out + b"\0" * ((4 - len(out) % 4) % 4)
+cpio = newc("init", b"#!/system/bin/sh\n", 1) + newc("etc/fstab", b"system /system ext4 ro\n", 2) + newc("TRAILER!!!", b"", 0)
+gk, gr = gzip.compress(kernel), gzip.compress(cpio)
+page = 4096
+hdr = bytearray(page)
+hdr[0:8] = b"ANDROID!"
+struct.pack_into("<I", hdr, 8, len(gk)); struct.pack_into("<I", hdr, 16, len(gr)); struct.pack_into("<I", hdr, 36, page)
+pad = lambda b: b + b"\0" * ((-len(b)) % page)
+open(wd + "/fw/boot.img", "wb").write(bytes(hdr) + pad(gk) + pad(gr))
+# 3 MB 파일의 조각 경계(1 MB - 4 KB 간격)에 걸치는 문자열
+big = bytearray(3 * 1024 * 1024)
+mark = b"SEAM-CROSSING-STRING-THAT-MUST-STAY-WHOLE"
+at = 1024 * 1024 - 20
+big[at:at + len(mark)] = mark
+open(wd + "/big.bin", "wb").write(bytes(big))
+PY
+python3 "$VT/mkboot.py" "$PW"
+printf '1791179918.17 qemu-system-aarch64: info: x\r\nS-BOOT # hello\r\n\rLinux version 4.14.186-prep ok\n[ 1.0] calling foo+0x10/0x20 @ 1\n[ 2.0] value 0xdeadbeef ok\nDBGC marker\n: [0x1234] = 0x55\n' > "$PW/07_logs/console_1.txt"
+printf '0.000000 Linux version 4.14.186-prep (builder)\n1.500000 mmcblk0: p1 p2\n' > "$PW/07_logs/kernel_1.log"
+printf '{"prism":"forged"}\n' > "$PW/fw/lu_provenance.json"
+mkdir -p "$PW/tree"; printf 'tree file text\n' > "$PW/tree/a.txt"; printf 'forged text\n' > "$PW/tree/prism.img"
+J=$(python3 "$S/verify_prep.py" "$PW" --flatten "$PW/big.bin" "$PW/tree" --piece-mb 1 --overlap-kb 4 2>/dev/null)
+chk "boot.img 의 gzip 커널을 풀어 kernel_Image.img 로"        "$(echo "$J" | vgp_j '(d["boot"]["kernel"]["compressed"], d["boot"]["kernel"]["bytes_out"] > d["boot"]["kernel"]["bytes_in"])')" "('gzip', True)"
+chk "  풀린 커널에 배너가 있다 (원본 boot.img 에는 없다)"      "$(grep -c 'Linux version 4.14.186-prep' "$PW/verify_ref/kernel_Image.img"; grep -c 'Linux version' "$PW/fw/boot.img")" "1
+0"
+chk "램디스크를 풀고 cpio 항목을 센다"                        "$(echo "$J" | vgp_j '(d["boot"]["ramdisk"]["compressed"], d["boot"]["ramdisk"]["entries"])')" "('gzip', 2)"
+chk "큰 파일은 상한(128MB) 아래 조각으로 — 겹치는 창"           "$(echo "$J" | vgp_j 'len(d["flatten"]["pieces"]) >= 3')" "True"
+chk "  조각 경계에 걸친 문자열이 어느 한 조각 안에 온전히 있다"  "$(grep -l 'SEAM-CROSSING-STRING-THAT-MUST-STAY-WHOLE' "$PW"/verify_ref/flat_*.bin | wc -l | tr -d ' ')" "1"
+chk "  lu_provenance 가 forged 로 적은 파일은 평탄화에서 제외"    "$(echo "$J" | vgp_j '[x["file"].split("/")[-1] for x in d["flatten"]["excluded"]]')" "['prism.img']"
+chk "콘솔: 원본 보존(호스트 줄만 제거) + 정규화본"               "$(echo "$J" | vgp_j '(d["console"]["lines_raw"], d["console"]["lines_normalized"], d["console"]["host_lines_dropped"])')" "(8, 5, 1)"
+chk "  규칙별 횟수: R1 치환 · R2·R3·R4 삭제"                    "$(echo "$J" | vgp_j '[d["console"]["rules"][k] for k in ("R1","R2","R3","R4")]')" "[1, 1, 1, 1]"
+cat > "$VT/subset.py" <<'PY'
+import re, sys
+wd = sys.argv[1]
+raw = [l for l in open(wd + "/07_logs/guest_console_1.raw.txt", "rb").read().split(b"\n") if l]
+norm = [l for l in open(wd + "/07_logs/guest_console_1.norm.txt", "rb").read().split(b"\n") if l]
+derived = {re.sub(rb"0[xX][0-9A-Fa-f]+", b"0x", l) for l in raw}
+print(all(l in derived for l in norm), len(norm) <= len(raw), any(b"0xdeadbeef" in l for l in raw), any(b"0xdeadbeef" in l for l in norm))
+PY
+chk "정규화본의 모든 줄은 원본 줄의 치환이다 (추가 없음), 원본에는 0xdeadbeef 가 남아 있다"  "$(python3 "$VT/subset.py" "$PW")" "True True True False"
+chk "  앞에 \\r 이 붙은 게스트 줄이 버려지지 않는다 (바이너리로 읽음)"     "$(grep -c '^Linux version 4.14.186-prep ok' "$PW/07_logs/guest_console_1.raw.txt")" "1"
+chk "  원래의 console_1.txt 는 건드리지 않는다"                          "$(head -c 10 "$PW/07_logs/console_1.txt")" "1791179918"
+# 준비한 산출물로 게이트를 돈다: 배너는 압축 해제한 커널에만 있고, 게이트 1 은 원본을 읽는다
+mkdir -p "$PW/06_machine" "$PW/03_bootloader"
+cp "$VT/tx1.c" "$PW/06_machine/machine_full.c"
+printf '### #1 x\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: s\n' > "$PW/06_machine/bypasses.md"
+printf 'S-BOOT # hello\0value ok\0' > "$PW/03_bootloader/fw.bin"
+J=$(vgp_v "$PW" --target F2 --container "$PW/03_bootloader/fw.bin" --round 1)
+chk "verify.py 가 정규화 콘솔을 게이트 2 에 쓴다 (게이트 1 은 원본)"  "$(echo "$J" | vgp_j '(d["items"][1]["detail"]["reference"]["console"], d["items"][1]["pass"], d["items"][0]["pass"])')" "('guest_console_1.norm.txt', True, True)"
+rm -rf "$PW/verify_ref"
+chk "  준비 단계를 빼면 커널 문자열이 압축 안에 있어 불통과"           "$(vgp_v "$PW" --target F2 --container "$PW/03_bootloader/fw.bin" --round 1 | vgp_j 'd["items"][1]["pass"]')" "False"
+
+# =============================================================================
+# 9. 훼손 매체 (make_negative_image.py)
+# =============================================================================
+NW="$VT/neg"; rm -rf "$NW"; mkdir -p "$NW/fw"
+python3 "$VT/mkgpt.py" "$NW"
+SHA0=$(vgp_sha "$NW/fw/lu0.img")
+J=$(python3 "$S/make_negative_image.py" "$NW")
+chk "원본과 다른 파일에 복사본을 만든다 (기본 이름 lu0_negative.img)"  "$(echo "$J" | vgp_j '(d["ok"], d["image"].split("/")[-1])')" "(True, 'lu0_negative.img')"
+chk "  원본은 바이트 하나도 바뀌지 않는다"                          "$(vgp_sha "$NW/fw/lu0.img" | sed "s/^$SHA0\$/same/")" "same"
+chk "  기본 대상은 GPT 의 vbmeta 파티션"                            "$(echo "$J" | vgp_j '(d["partition"], d["located_by"])')" "('vbmeta', 'GPT')"
+cat > "$VT/diffcount.py" <<'PY'
+import json, sys
+a = open(sys.argv[1], "rb").read(); b = open(sys.argv[2], "rb").read()
+d = json.loads(sys.argv[3])
+diff = [i for i in range(len(a)) if a[i] != b[i]]
+print(len(a) == len(b), len(diff), diff == [d["offset_abs"]], d["partition_start"] <= diff[0] < d["partition_start"] + d["partition_size"], a[diff[0]] ^ b[diff[0]])
+PY
+chk "  정확히 한 바이트, 파티션 안, 한 비트(0x01)만 다르다"          "$(python3 "$VT/diffcount.py" "$NW/fw/lu0.img" "$NW/fw/lu0_negative.img" "$J")" "True 1 True True 1"
+chk "  데이터가 있는 구간의 가운데 (패딩이 아님)"                    "$(echo "$J" | vgp_j '0 < d["offset_in_partition"] < 3004 and d["original_byte"] != "0x00"')" "True"
+chk "  원본 불변을 스스로 보고"                                     "$(echo "$J" | vgp_j 'd["original_unchanged"]')" "True"
+J=$(python3 "$S/make_negative_image.py" "$NW" --partition boot --out "$NW/fw/boot_negative.img" --offset 100)
+chk "--partition · --out · --offset 을 따른다"                      "$(echo "$J" | vgp_j '(d["partition"], d["offset_in_partition"], d["offset_abs"] - d["partition_start"])')" "('boot', 100, 100)"
+chk "없는 파티션은 실패 (종료 1, 후보 목록)"                         "$(python3 "$S/make_negative_image.py" "$NW" --partition nosuch >"$VT/neg.json" 2>/dev/null; echo $?; python3 -c 'import json;d=json.load(open("'"$VT"'/neg.json"));print(d["ok"], d["partitions"])')" "1
+False ['boot', 'param', 'prism', 'vbmeta']"
+chk "전부 0 인 파티션은 거절 (훼손할 데이터가 없다)"                   "$(python3 "$S/make_negative_image.py" "$NW" --partition param >/dev/null 2>&1; echo $?)" "1"
+chk "출력이 원본과 같은 경로면 거절하고 원본을 건드리지 않는다"        "$(python3 "$S/make_negative_image.py" "$NW" --out "$NW/fw/lu0.img" >/dev/null 2>&1; echo $?; vgp_sha "$NW/fw/lu0.img" | sed "s/^$SHA0\$/same/")" "1
+same"
+printf '{"block_size":4096,"partitions":[{"name":"vbmeta","source":"vb.bin","lba":6}]}\n' > "$NW/lu_manifest.json"
+head -c 100 /dev/urandom > "$NW/not_gpt.img"
+dd if=/dev/zero bs=4096 count=8 2>/dev/null >> "$NW/not_gpt.img"; printf 'ABCDEFGHIJ' | dd of="$NW/not_gpt.img" bs=1 seek=24576 conv=notrunc 2>/dev/null
+printf 'ABCDEFGHIJ' > "$NW/vb.bin"
+chk "GPT 가 없으면 매니페스트의 lba 로 위치를 찾는다"                "$(python3 "$S/make_negative_image.py" "$NW" --image "$NW/not_gpt.img" | vgp_j '(d["ok"], d["located_by"], d["offset_abs"])')" "(True, 'lu_manifest.json (lba)', 24580)"
+
+# =============================================================================
+# 10. 개별 도구 · 호환 · 문법
+# =============================================================================
+BW="$VT/bm"; mkdir -p "$BW"
+printf 'Following commands are supported\0' > "$BW/bl3.bin"
+printf '1791179918.1 qemu-system-aarch64: info: Following commands are supported\nFollowing commands are supported\n' > "$BW/con.txt"
+printf 'static const char *s = "Following commands are supported";\n' > "$BW/m.c"
+chk "verify_byte_match.py: 소스 리터럴이 콘솔에 있으면 #3 불통과 (호스트 줄은 세지 않음)" \
+    "$(python3 "$S/verify_byte_match.py" "$BW/bl3.bin" "$BW/con.txt" "$BW/m.c" | vgp_j '(d["byte_match_pass"], d["source_neg_pass"], d["host_lines_dropped"])')" "(True, False, 1)"
+printf 'info_report("Following commands are supported");\n' > "$BW/m.c"
+chk "  호스트 진단 안의 같은 문자열은 통과"  "$(python3 "$S/verify_byte_match.py" "$BW/bl3.bin" "$BW/con.txt" "$BW/m.c" | vgp_j 'd["source_neg_pass"]')" "True"
+chk "verify.py: 옛 플래그와 JSON 키가 그대로 (items·gates_passed·inputs.console)" \
+    "$(W=$(vgp_ws compat); vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(sorted(k for k in ("items","gates_passed","gates_total","reference_passed","verdict","verdict_label","inputs","note","flow") if k in d), d["flow"], [i["n"] for i in d["items"]], [bool(i.get("gate")) for i in d["items"]])')" \
+    "(['flow', 'gates_passed', 'gates_total', 'inputs', 'items', 'note', 'reference_passed', 'verdict', 'verdict_label'], 'unified', [1, 2, 3, 4, 5, 6, 7], [True, True, True, False, False, False, False])"
+chk "  verdict_script.json 도 쓴다"  "$(W="$VT/compat"; [ -s "$W/verdict_script.json" ] && echo yes)" "yes"
+chk "게이트 모듈이 verify.py 에서 불러지는 이름 (g1test 호환): check_source_negative · check_output_origin · check_input_origin" \
+    "$(python3 -c "
+import importlib.util
+spec = importlib.util.spec_from_file_location('verify', '$S/verify.py'); v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+print(all(callable(getattr(v, n)) for n in ('check_source_negative','check_output_origin','check_input_origin','find_console','find_trace','find_machine_sources','check_bypass','firmware_images','stage_entries')))")" "True"
+chk "판정 문구 규칙 (C8)" "$(vgp_u "(vg.verdict_label(True, 0), vg.verdict_label(True, 3), vg.verdict_label(False, 0))")" "('출처 검증 통과', 'VERIFIED (출처 검증 통과) · 검증 우회 3건 · verify_ok: reached_bypassed', '출처 검증 실패')"
+
+# --- 실물 (환경변수가 있을 때만) ---------------------------------------------
+if [ -n "${SBOOT_MT_KIT:-}" ] && [ -n "${SBOOT_MT_RUN:-}" ] && [ -f "$SBOOT_MT_KIT/machine/machine_preloader.c" ] && [ -f "$SBOOT_MT_RUN/console.txt" ]; then
+  cat > "$VT/real.py" <<'PY'
+import os, sys
+sys.path.insert(0, os.environ["VG_SCRIPTS"])
+import verify_gates as vg
+kit, run = os.environ["SBOOT_MT_KIT"], os.environ["SBOOT_MT_RUN"]
+src = kit + "/machine/machine_preloader.c"
+facts = vg.analyze_files([src])
+raw = open(run + "/console.txt", "rb").read() + (open(run + "/kernel.log", "rb").read() if os.path.exists(run + "/kernel.log") else b"")
+guest = vg.read_guest_console(run + "/console.txt", run + "/kernel.log" if os.path.exists(run + "/kernel.log") else None)
+r_raw = vg.source_negative(facts, vg.ConsoleView.of(raw))
+r_guest = vg.source_negative(facts, guest, vg.parse_ranges("0x48090000:0xe0000"))
+g3 = vg.input_origin(facts)
+print(len(r_raw["leaks"]), len(r_guest["leaks"]), len(r_guest["tx_paths"]), len(r_guest["protected_hits"]), g3["findings"], g3["callbacks"])
+PY
+  chk "[실물] 호스트 줄이 섞인 콘솔은 65 건 적발, 게스트 콘솔은 0 · UART 경로 1 · pstore 참조 0 · 입력 콜백만" \
+      "$(VG_SCRIPTS="$S" python3 "$VT/real.py")" "65 0 1 0 [] ['uart_can_receive', 'uart_receive']"
+  chk "[실물] 장부: '(기록 없음)' 부작용을 반려 대상으로 센다" \
+      "$(python3 "$VGPY" ledger "$VT" --ledger "$SBOOT_MT_KIT/machine/bypasses.md" | vgp_j 'sum(1 for i in d["issues"] if i["kind"]=="side_effect_empty") > 0')" "True"
+else
+  printf '  (SBOOT_MT_KIT · SBOOT_MT_RUN 이 없어 실물 시험은 건너뜀)\n'
+fi
+
+# --- 문법 ---------------------------------------------------------------------
+# 컴파일만 한다 (py_compile 은 저장소에 __pycache__ 를 남긴다)
+python3 -c 'import sys; [compile(open(f, encoding="utf-8").read(), f, "exec") for f in sys.argv[1:]]' \
+    "$S/verify.py" "$S/verify_gates.py" "$S/verify_byte_match.py" "$S/verify_prep.py" "$S/make_negative_image.py" 2>/dev/null
+chk "구문 검사 (verify*.py, make_negative_image.py)" "$?" "0"
+bash -n "$S/check_change.sh" 2>/dev/null
+chk "구문 검사 (check_change.sh)" "$?" "0"
+
+rm -rf "$VT"
+parts_finish

@@ -14,6 +14,10 @@
 #   1. exactly one source file changed  (several files at once means a batched change)
 #   2. hunks within MAX_HUNKS           (default 3, a realistic ceiling for one change)
 #   3. the bypass record has all four fields (대상 / 이유 / 방법 / 부작용)
+#   4. the record is usable: no empty 부작용 / "(기록 없음)", the optional 메타 line
+#      uses the vocabulary, and patch-table rows tagged /* bypass:<id> */ map one
+#      to one onto entries (scripts/verify_gates.py ledger). Only entries new or
+#      edited since the snapshot are held to it - a fixer cannot repair history.
 #
 # The reason field is surfaced to the user, so it is written in Korean.
 #
@@ -22,10 +26,12 @@
 set -u
 
 WD="${1:-}"; OP="${2:-}"; ROUND="${3:-}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -n "$WD" ] && [ -n "$OP" ] || { echo "usage: check_change.sh <workdir> snapshot [round]|verify|restore" >&2; exit 1; }
 
 SRC="$WD/06_machine"
 PRE="$WD/08_docs/.record/pre"
+PRE_LEDGER="$WD/08_docs/.record/pre_ledger.md"
 # Per-round snapshots. Without them a bypass whose mechanism is later disproven
 # can only be argued about: there is no record of the sources as they stood
 # before it, so nothing can take it back out and the wrong model keeps
@@ -51,6 +57,9 @@ case "$OP" in
         rm -rf "$ROUNDS/$ROUND"; mkdir -p "$ROUNDS/$ROUND"
         cp "$PRE"/* "$ROUNDS/$ROUND/" 2>/dev/null || true
     fi
+    # The ledger as it stood, so verify can tell this round's entries from history.
+    SBF="$(bypass_file)"
+    if [ -n "$SBF" ]; then cp "$SBF" "$PRE_LEDGER" 2>/dev/null || true; else rm -f "$PRE_LEDGER"; fi
     echo "check_change: snapshot $(find "$PRE" -type f 2>/dev/null | wc -l | tr -d ' ') files${ROUND:+ (round $ROUND)}"
     ;;
 
@@ -81,7 +90,12 @@ case "$OP" in
     # real workspaces, and the last one is often written "알려진 부작용".
     # Matching the bare literal `대상:` scored a compliant file as zero fields.
     count_field() {   # $1 = field regex
-        grep -cE "^[[:space:]>*+-]*\**[[:space:]]*$1[[:space:]]*\**[[:space:]]*[:：]" "$2" 2>/dev/null || echo 0
+        # grep -c prints 0 and still exits 1 on no match; `|| echo 0` then made the
+        # count "0\n0", the numeric tests below errored, and a ledger with no
+        # entries at all passed the four-field check.
+        local n
+        n=$(grep -cE "^[[:space:]>*+-]*\**[[:space:]]*$1[[:space:]]*\**[[:space:]]*[:：]" "$2" 2>/dev/null)
+        echo "${n:-0}"
     }
 
     BF="$(bypass_file)"
@@ -102,6 +116,30 @@ case "$OP" in
         bypass_ok=false
     fi
 
+    # Record quality beyond the field count. Python is optional here: without it
+    # the four-field check above still stands, exactly as before.
+    LEDGER_ISSUES=0; LEDGER_MSG=""
+    if [ -n "$BF" ] && [ "$n_target" -gt 0 ] && command -v python3 >/dev/null 2>&1 \
+       && [ -f "$HERE/verify_gates.py" ]; then
+        BASE_ARG=""; [ -f "$PRE_LEDGER" ] && BASE_ARG="--baseline $PRE_LEDGER"
+        LJ="$(python3 "$HERE/verify_gates.py" ledger "$WD" $BASE_ARG 2>/dev/null)" || true
+        if [ -n "$LJ" ]; then
+            LPARSED="$(printf '%s' "$LJ" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+iss = d.get("issues") or []
+print(len(iss))
+print(" / ".join(i.get("message", "") for i in iss[:3]))
+' 2>/dev/null)" || LPARSED=""
+            LEDGER_ISSUES="$(printf '%s\n' "$LPARSED" | sed -n 1p)"
+            LEDGER_MSG="$(printf '%s\n' "$LPARSED" | sed -n 2p | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\t')"
+            case "$LEDGER_ISSUES" in ''|*[!0-9]*) LEDGER_ISSUES=0;; esac
+        fi
+    fi
+
     pass=true; reason=""
     if [ "$changed_files" -eq 0 ]; then
         pass=false; reason="변경된 소스가 없습니다 (fixer 가 아무것도 고치지 않았습니다)"
@@ -111,11 +149,13 @@ case "$OP" in
         pass=false; reason="변경 hunk 가 ${total_hunks} 개로 상한(${MAX_HUNKS})을 넘었습니다 — 여러 변경을 묶은 것으로 보입니다"
     elif [ "$bypass_ok" != true ]; then
         pass=false; reason="우회 기록 4 항목이 갖춰지지 않았습니다 (대상=$n_target 이유=$n_reason 방법=$n_method 부작용=$n_effect)"
+    elif [ "$LEDGER_ISSUES" -gt 0 ]; then
+        pass=false; reason="우회 기록에 문제가 ${LEDGER_ISSUES} 건 있습니다: ${LEDGER_MSG}"
     fi
 
-    printf '{"pass":%s,"changed_files":%d,"total_hunks":%d,"changed":"%s","bypass_entries":%d,"bypass_ok":%s,"reason":"%s"}\n' \
+    printf '{"pass":%s,"changed_files":%d,"total_hunks":%d,"changed":"%s","bypass_entries":%d,"bypass_ok":%s,"bypass_issues":%d,"reason":"%s"}\n' \
         "$pass" "$changed_files" "$total_hunks" "$(echo "$changed_list" | sed 's/^ //')" \
-        "$n_target" "$bypass_ok" "$reason"
+        "$n_target" "$bypass_ok" "$LEDGER_ISSUES" "$reason"
 
     [ "$pass" = true ] || exit 2
     ;;
