@@ -22,6 +22,12 @@
 #   2. hw/arm/<machine with '-' replaced by '_'>.c   - the name Build is told to use
 #   3. hw/arm/<same basename>                        - a file already there
 #
+# The map follows the workspace: a source that was deleted or renamed is dropped from
+# qemu_targets.txt before the sources are mapped. verify.py reads that file as "the list
+# of sources that were built" and reports a workspace .c that is not in it as stale; a
+# line for a file that no longer exists would keep naming a built source nobody can read.
+# (The copy already in the QEMU tree is left as it is - removing it is Build's decision.)
+#
 # Touched-file manifest (C5): every file this script adds to the tree or overwrites is
 # also recorded in $QEMU_ROOT/.sboot_touched through qemu_tree.sh, so that Build can put
 # the tree back to pristine before the next firmware ("A" added, "M" an original QEMU
@@ -63,7 +69,9 @@ mapped_dest() {   # $1 = basename -> echoes dest path or empty
         if [ -n "$line" ]; then printf '%s' "${line#*$TAB}"; return 0; fi
     fi
     case "$base" in
-        machine.c|machine_kernel.c)
+        machine.c|machine_kernel.c|machine_full.c)
+            # machine_full.c is what the unified Build writes into the workspace, and it
+            # is told to copy it into the tree as hw/arm/<machine>.c - the same name.
             [ -f "$HW/$MACHINE_FILE" ] && { printf '%s' "$HW/$MACHINE_FILE"; return 0; }
             ;;
     esac
@@ -72,6 +80,27 @@ mapped_dest() {   # $1 = basename -> echoes dest path or empty
 }
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+
+# Drop map lines whose source is gone from the workspace. Rewritten through a temporary
+# file so an interruption never leaves a half-written map.
+if [ -f "$MAP" ]; then
+    KEEP_TMP="$MAP.tmp.$$"; : > "$KEEP_TMP"; DROPPED=0
+    while IFS= read -r mline || [ -n "$mline" ]; do
+        mbase="${mline%%$TAB*}"
+        if [ -n "$mbase" ] && { [ -f "$SRC/$mbase" ] || [ "$mbase" = "$mline" ]; }; then
+            printf '%s\n' "$mline" >> "$KEEP_TMP"
+        else
+            DROPPED=$((DROPPED + 1))
+        fi
+    done < "$MAP"
+    if [ "$DROPPED" -gt 0 ]; then
+        mv "$KEEP_TMP" "$MAP"
+        echo "sync_machine: 워크스페이스에 없는 소스 ${DROPPED} 개를 qemu_targets.txt 에서 뺐습니다" >&2
+    else
+        rm -f "$KEEP_TMP"
+    fi
+fi
+
 REC_ADDED=(); REC_EXISTING=()   # paths relative to the tree, split by whether dest was there before
 
 SYNCED=0; UNMAPPED=""; TARGETS=""

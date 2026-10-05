@@ -1,14 +1,21 @@
 ---
 name: init
-description: 설치 후 1회 실행하는 환경 구축 명령. QEMU 10.2.2 빌드와 의존성(capstone·ninja·dtc·lz4·simg2img)을 설치하고, 작업 루트 rehost_workspaces/ 와 펌웨어 드롭 폴더 _inbox/ 를 만든다. QEMU 빌드가 약 18 분 걸리므로 실행 명령과 분리돼 있다. 끝나면 사용자가 _inbox/ 에 펌웨어를 넣고 /sboot-rehost:start 를 부른다.
+description: 설치 후 1회 실행하는 환경 구축 명령. 옛 환경(플러그인 캐시, 옛 QEMU, 임시 파일)을 먼저 정리해 최신 상태를 보장하고, QEMU 10.2.2 기준 빌드와 의존성(capstone·ninja·dtc·lz4·simg2img)을 환경 매니페스트에 맞춰 설치하며, 작업 루트 rehost_workspaces/ 와 펌웨어 드롭 폴더 _inbox/ 를 만든다. 지운 것은 경로와 크기로 보고한다. --clean 은 L1~L3 를 조건 없이, --wipe-workspaces 는 작업 기록을 보관 폴더로 옮긴다. QEMU 빌드가 약 18 분 걸리므로 실행 명령과 분리돼 있다. 끝나면 사용자가 _inbox/ 에 펌웨어를 넣고 /sboot-rehost:start 를 부른다.
 disable-model-invocation: true
 ---
 
 당신은 **환경 구축** 오케스트레이터. 이 명령은 **한 번만** 부르면 된다.
 
 ```
-/sboot-rehost:init
+/sboot-rehost:init [--clean] [--wipe-workspaces] [--replace-unmarked]
 ```
+
+| 인자 | 뜻 |
+|---|---|
+| (없음) | **옛 것으로 입증된 것만** 정리한다. 환경이 매니페스트와 일치하면 검사만 하고 끝난다 |
+| `--clean` | L1~L3 를 **조건 없이** 지우고 처음부터 다시 만든다 (표지 없는 것은 그래도 지우지 않는다) |
+| `--wipe-workspaces` | L4: `rehost_workspaces/<id>` 를 **삭제하지 않고** `rehost_workspaces/_archive/<id>_<시각>` 으로 옮긴다 |
+| `--replace-unmarked` | 표지 없는 QEMU 트리를 지우지 않고 **옆으로 옮긴** 뒤 새로 만든다 |
 
 ## 왜 실행 명령과 분리돼 있나
 
@@ -16,11 +23,33 @@ QEMU 10.2.2 빌드가 **약 18 분** 걸린다. 이걸 `start` 안에 넣으면 
 줄 알았던 사용자가 20 분을 기다리게 되고, 그동안 무엇이 진행 중인지도 흐려진다.
 환경은 한 번 만들면 펌웨어가 몇 개든 재사용되므로 분리하는 편이 맞다.
 
-**두 번째 펌웨어부터는 부를 필요가 없다.** 이미 있으면 검사만 하고 끝난다.
+**두 번째 펌웨어부터는 부를 필요가 없다.** 매니페스트와 일치하면 검사만 하고 끝난다.
+
+## 무엇이 "깨끗한 최신 상태"인가
+
+옛 QEMU, 옛 도구, 옛 캐시가 남아 **최신 플러그인이 아닌 환경**으로 진행하는 일을 막는다.
+판정은 플러그인 버전이 아니라 **환경 개정 번호**로 한다 — 플러그인 버전은 문서만 고쳐도
+오르는데 그때마다 18 분을 들일 이유가 없다.
+
+| 파일 | 위치 | 내용 |
+|---|---|---|
+| 요구 `env_manifest.json` | 플러그인 안 | `env_revision`, QEMU 버전, pip 최소 버전, 필수 도구 |
+| 현재 `~/.sboot/env.json` | 사용자 Linux 쪽 | 만들 때의 `env_revision`·QEMU·pip 버전·시각·플러그인 버전, **`created_by: sboot-rehost`** |
+
+| 층 | 대상 | 기본 | `--clean` |
+|---|---|---|---|
+| **L1** 플러그인 | 캐시의 옛 버전 폴더, `__pycache__` | 삭제 (최신 하나만 남김) | 같음 |
+| **L2** 도구 체인 | `~/qemu-build` 의 트리·tarball, `env.json`, init 이 설치한 pip 모듈 | **매니페스트와 어긋날 때만** 삭제 후 재구축 | 무조건 삭제 |
+| **L3** 임시·파생물 | `/tmp/sboot_*`, `~/rehost/_traces/run_*.log` | 마지막 수정이 1 시간 이전인 것만 | 전부 |
+| **L4** 워크스페이스 | `rehost_workspaces/<id>` | **보존.** 옛 버전이 만든 것(`.sboot_version` 이 다르거나 없음)을 보고만 | `--wipe-workspaces` 일 때만 보관 이동 |
+
+**표지가 있는 것만 지운다.** 트리는 `.sboot_created`, tarball 은 `<tarball>.sboot_created`,
+`env.json` 은 `created_by`. 표지가 없으면 `skipped_no_marker` 로 보고하고 **어떤 인자로도
+지우지 않는다** — 사용자가 따로 설치한 QEMU 를 init 이 지우면 안 된다.
 
 ---
 
-## Step 0 — 옛 버전을 먼저 없앤다 (건너뛰지 않는다)
+## Step 0 — 옛 버전을 먼저 없앤다 (L1, 건너뛰지 않는다)
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/purge_cache.sh"
@@ -55,25 +84,72 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/purge_cache.sh"
   → Claude Code 재시작 후 /sboot-rehost:init 을 다시 부르세요
 ```
 
-이어서 버전 게이트를 확인한다.
+## Step 1 — 버전 게이트
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_version.sh"
 ```
 
-## Step 1 — 작업 폴더 (이 명령의 핵심)
+## Step 2 — 환경 매니페스트 비교 (읽기 전용)
 
 ```bash
-mkdir -p <cwd>/rehost_workspaces/_inbox
-cp "${CLAUDE_PLUGIN_ROOT}/scripts/inbox_readme.txt" \
-   <cwd>/rehost_workspaces/_inbox/DROP_FIRMWARE_HERE.txt
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --status
 ```
 
-- 작업 루트는 **현재 폴더(cwd) 밑**이다. 경로를 지어내지 않는다.
-- **이미 있으면 덮어쓰지 않는다.** 다른 펌웨어의 작업물이 들어 있을 수 있다.
-- 전부 `.gitignore` 대상이므로 플러그인 저장소 안에서 실행해도 git 에 섞이지 않는다.
+`status` 로 무엇이 일어날지 정해진다.
 
-## Step 2 — 의존성
+| `status` | 뜻 | 이후 |
+|---|---|---|
+| `ok` | 표지·`env.json` 이 요구와 일치하고 빌드 산출물이 있음 | 재구축 없음 (검사만) |
+| `incomplete` | 표지는 맞고 빌드가 끝나지 않음 | 그 트리에서 **이어서** 빌드 |
+| `stale` | 표지는 있으나 `env_revision`·QEMU 버전이 어긋나거나 산출물이 없음 | 삭제 후 **재구축** |
+| `missing` | 트리가 없음 | **새로 구축** |
+| `unmarked` | 표지 없는 트리가 있음 (사용자가 설치했거나 옛 `setup_env.sh` 가 만든 것) | **지우지 않는다.** Step 4 의 안내 |
+
+`pip_outdated` 가 있으면 그 모듈만 다시 설치된다 (QEMU 는 그대로).
+
+**재구축이 일어나면(`ok` 가 아니면) 시작 전에 알린다.**
+
+```
+== QEMU 를 다시 만듭니다 ==
+| 이유   | <status 의 reasons> |
+| 소요   | 약 18 분 (백그라운드) |
+```
+
+## Step 3 — 정리 (L2 · L3 · L4)
+
+`--clean` 이나 `--wipe-workspaces` 를 받았으면 **지우기 전에 목록과 크기를 먼저 보인다.**
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --dry-run [--clean] [--wipe-workspaces] \
+     --workspaces-root "<cwd>/rehost_workspaces"
+```
+
+그다음 실제로 실행한다 (같은 인자, `--dry-run` 만 뺀다).
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" [--clean] [--wipe-workspaces] \
+     --workspaces-root "<cwd>/rehost_workspaces"
+```
+
+JSON 한 개가 나온다. 이것이 보고의 근거다 — 응답에 적은 것이 아니라 **이 출력**을 옮긴다.
+
+| 키 | 내용 |
+|---|---|
+| `removed` | 지운 것 `{path, bytes, layer}` (pip 모듈은 `pip:<이름>`, bytes 는 `null`) |
+| `kept` | 남긴 것과 이유 |
+| `skipped_no_marker` | **표지가 없어 지우지 않은 것**과 이유 |
+| `workspaces_old` | 옛 버전이 만든 워크스페이스 (보고만) |
+| `archived` | `--wipe-workspaces` 로 옮긴 것 `{from, to, bytes}` |
+| `failed` | 지우지 못한 것 — **숨기지 않고 보고한다** |
+| `l2` | 매니페스트 비교 결과 (`status_after`, `rebuild_needed`) |
+
+- 종료코드 `1` 이고 `needs_restart` 이면 Step 0 의 재시작 안내와 같다. 멈춘다.
+- L4 는 **삭제가 아니라 이동**이다. `_inbox/` 와 `_archive/` 는 건드리지 않는다.
+- **이 단계는 재구축을 시작하기 전에 끝낸다.** 백그라운드 빌드의 로그(`/tmp/sboot_setup.log`)를
+  L3 정리가 지우지 않게 하려는 순서다.
+
+## Step 4 — 재구축 (필요할 때만)
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
@@ -81,13 +157,52 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
 
 | 결과 | 할 일 |
 |---|---|
-| `ok: true` | "환경 OK" 보고하고 끝 |
-| 문제 있음 | `setup_env.sh` 를 **백그라운드**로 실행하고 **진짜 PID** 를 보고 |
+| `ok: true` | "환경 OK" 보고하고 Step 5 로 |
+| 문제 있음 | 아래 순서로 `setup_env.sh` 를 실행 |
+
+먼저 **계획만** 확인한다 (설치하지 않는다). 막히면 여기서 알게 된다.
 
 ```bash
-bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" > /tmp/sboot_setup.log 2>&1 &
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" --dry-run [--replace-unmarked]
+```
+
+| 종료코드 | 뜻 | 할 일 |
+|---|---|---|
+| `0` | `action` 이 `reuse`·`resume`·`rebuild`·`fresh` | 아래로 진행 |
+| **`4`** | **표지 없는 QEMU 트리** (`blocked_unmarked`) | **여기서 정지.** 아래 안내 후 종료 |
+
+종료코드 4 는 그 트리를 이 플러그인이 만들었다는 증거가 없다는 뜻이다. 지우지 않고 보고한다.
+
+```
+== 출처 불명의 QEMU 트리가 있습니다 ==
+| 위치 | ~/qemu-build/qemu-10.2.2 (표지 없음) |
+| 조치 | 지우지 않았습니다 |
+
+옛 setup_env.sh 가 만든 것이 맞다면, 옆으로 옮기고(삭제 아님) 새로 만듭니다:
+  /sboot-rehost:init --replace-unmarked
+옮긴 트리는 ~/qemu-build/qemu-10.2.2.unmarked.<시각> 에 그대로 남습니다.
+```
+
+사용자가 `--replace-unmarked` 를 주지 않았다면 **스스로 옮기지 않는다.** 그것을 줬다면
+`setup_env.sh --replace-unmarked` 로 진행한다.
+
+그 외에는 **18 분이 걸린다는 것을 알리고** `setup_env.sh` 를 **백그라운드**로 실행하고
+**진짜 PID** 를 보고한다.
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" [--replace-unmarked] > /tmp/sboot_setup.log 2>&1 &
 echo "PID $!"
 ```
+
+`setup_env.sh` 가 하는 것:
+
+| 단계 | 내용 |
+|---|---|
+| 판정 | `clean_env.sh --status` 와 같은 판정 — `ok` 면 QEMU 를 다시 만들지 않는다 |
+| 설치 | apt (sudo), pip (매니페스트의 최소 버전 지정 후 **실제 버전을 다시 읽어 강제**) |
+| QEMU | **패치 없는 기준(pristine) 빌드.** 코어 패치는 계열마다 달라 `start` 의 Build 가 적용한다 |
+| tarball | 트리 옆에 둔다. Build 가 트리를 되돌릴 때의 원본이다 (`qemu_tree.sh reset`) |
+| 기록 | 트리에 `.sboot_created`, 끝나면 `~/.sboot/env.json` |
 
 설치되는 것:
 
@@ -102,13 +217,41 @@ echo "PID $!"
 
 셸이 Windows 면 `wsl_bridge.sh` 가 WSL 로 전환한다. 대용량 쓰기는 WSL ext4 에 둔다.
 
-## Step 3 — 완료 보고
+## Step 5 — 작업 폴더
+
+```bash
+mkdir -p <cwd>/rehost_workspaces/_inbox
+cp "${CLAUDE_PLUGIN_ROOT}/scripts/inbox_readme.txt" \
+   <cwd>/rehost_workspaces/_inbox/DROP_FIRMWARE_HERE.txt
+```
+
+- 작업 루트는 **현재 폴더(cwd) 밑**이다. 경로를 지어내지 않는다.
+- **이미 있으면 덮어쓰지 않는다.** 다른 펌웨어의 작업물이 들어 있을 수 있다.
+- `--wipe-workspaces` 로 워크스페이스를 옮긴 뒤에도 `_inbox/` 는 그대로 있다.
+- 전부 `.gitignore` 대상이므로 플러그인 저장소 안에서 실행해도 git 에 섞이지 않는다.
+
+## Step 6 — 완료 보고
+
+**지운 것은 경로와 크기로, 지우지 못한 것은 이유와 함께, 남긴 것은 한 줄로** 보고한다.
+Step 3 의 JSON 을 옮기고, 응답에만 있는 사실을 만들어 넣지 않는다.
 
 ```
 == 환경 준비 완료 ==
 | 작업 루트 | <cwd>/rehost_workspaces/ |
 | 드롭 폴더 | <cwd>/rehost_workspaces/_inbox/  ← 여기에 펌웨어를 넣으세요 |
-| 의존성    | OK  (또는: 백그라운드 설치 중 — PID <pid>, 약 18분) |
+| 환경      | env_revision <N>, QEMU 10.2.2  (OK / 백그라운드 설치 중 — PID <pid>, 약 18분) |
+
+지운 것 (총 <크기>)
+| 층 | 경로 | 크기 |
+| L1 | ~/.claude/plugins/cache/.../sboot-rehost/0.17.0 | 3.1 MB |
+| L2 | ~/qemu-build/qemu-10.2.2 (env_revision 0 < 1) | 1.9 GB |
+| L3 | /tmp/sboot_setup.log | 12 KB |
+
+지우지 못한 것 / 지우지 않은 것
+| ~/qemu-build/qemu-10.2.2.unmarked.20261005T101500 | 표지 없음 — 이 플러그인이 만든 것으로 확인되지 않음 |
+
+남긴 것
+| 워크스페이스 2 건 (옛 버전 1 건: <id> — .sboot_version 없음) | --wipe-workspaces 로 보관 이동 가능 |
 
 다음:
   1) 펌웨어(.zip / BL_*.tar.md5 / AP_*.tar.md5)를 _inbox/ 에 넣으세요
@@ -126,5 +269,9 @@ echo "PID $!"
 - **PID 는 진짜 PID 다.** 백그라운드로 돌렸다고만 말하고 붙이지 않으면 사용자가
   진행 여부를 확인할 수 없다.
 - **옛 캐시 삭제를 보고만 하고 넘어가지 않는다.** 종료코드 1 이면 멈춘다.
+- **표지가 없는 것을 지우지 않는다.** `--clean` 이어도 그렇다. 지우지 못한 것은 이유와 함께 보고한다.
+- **작업 기록을 조용히 지우지 않는다.** L4 는 보고가 기본이고, `--wipe-workspaces` 도 삭제가 아니라 이동이다.
+- **재구축은 시작 전에 알린다.** 18 분을 말없이 쓰지 않는다.
 - **이 명령은 워크스페이스도 `INPUT.md` 도 만들지 않는다.** 그건 펌웨어를 받은
   `start` 의 일이다. 펌웨어 없이 만들면 무엇을 대상으로 하는지 없는 껍데기가 남는다.
+  (워크스페이스의 `.sboot_version` 표지도 `start` 가 쓴다 — L4 가 옛 것을 가리는 근거다.)
