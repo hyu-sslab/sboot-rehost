@@ -55,7 +55,7 @@ Depth references (procedure, not classification):
 
 | name | log signature | owning fixer | treatment |
 |---|---|---|---|
-| `avb_verify_fail` | the bootloader's own AVB path reports a verification failure | `fixer-secureboot` | ⚠ **first ask whether it SHOULD fail.** In the negative test a corrupted vbmeta must fail - that is a pass, not a fault. If the image is intact, the fault is in what we fed it: check the vbmeta/keystorage partitions in the boot medium, then the RPMB rollback answer. **Patching the verification out forfeits the whole claim** |
+| `avb_verify_fail` | the bootloader's own AVB path reports a verification failure | `fixer-secureboot` | ⚠ **first ask whether it SHOULD fail.** In the negative test a corrupted vbmeta must fail - that is a pass, not a fault. If the image is intact, the fault is in what we fed it: check the vbmeta/keystorage partitions in the boot medium, then the RPMB rollback answer. **First derive where the digest is computed.** Software hash: **patching the verification out forfeits the whole claim.** Hardware engine (the digest path goes through an SMC or engine MMIO): an untouched pass is impossible without an engine, so the order is **model the engine -> labelled bypass (flag F, the cell becomes `reached_bypassed`) -> stop**; a bypass is never silent and never loosens the recording rule |
 | `rollback_index_unavailable` | verification stalls or fails right after an RPMB read | `fixer-secureboot` | answer the RPMB read from the modelled key/counter store. Derive the expected index from the image, do not invent a value that merely makes it pass |
 | `keystore_partition_missing` | the bootloader cannot find its key store on the medium | `fixer-storage` | the synthesised medium is missing that partition. Add it in `build_lu.py` with the name the bootloader actually looks for (derive the name from its strings) |
 
@@ -126,9 +126,13 @@ Apply a byte patch **only when the original 4 bytes match the expected pre-image
   firmware takes a wrong branch. Derive the awaited bit instead.
 - **Do not solve `console_silent` by printing from the machine.** That is
   self-injection; the provenance gate catches it and voids the milestone.
-- **Do not patch out `avb_verify_fail`.** The images are genuinely signed, so a
-  failure means our model or our medium is wrong. Patching it forfeits the one
-  claim this flow exists to make.
+- **Do not patch out `avb_verify_fail` when the hash is software.** The images are
+  genuinely signed, so a failure means our model or our medium is wrong. Patching it
+  forfeits the one claim this flow exists to make. **When the hash is a hardware
+  engine that is not modelled, that premise is false:** model the engine first; only
+  if that is infeasible patch the comparison as a **labelled bypass** (flag F, 4-field
+  record with a real 부작용, `/* bypass:<id> */` row, cell `reached_bypassed`); otherwise
+  stop (`fixer-secureboot`).
 - **Do not name a kernel class while the run is still in a bootloader stage.**
   Check the 위치 column; a misnamed stop point sends a fixer to a stage that is
   not even running yet.

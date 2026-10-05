@@ -14,6 +14,8 @@ You have no domain boundary. You may edit any machine source, rebuild, and run.
 That freedom exists because a fault with no owner often spans what the domains
 split apart - and it is exactly why the rules below are not optional.
 
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+
 ## What you are for, and what you are not for
 
 **You are for**: a stop point whose mechanism is understood but belongs to no

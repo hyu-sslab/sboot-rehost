@@ -3,6 +3,9 @@
 The trap table for `fixer-storage`. **A new wall is one new row here.**
 Classification table: `knowledge/faults_unified.md`.
 
+The walls below are UFS. **eMMC controllers (MediaTek MSDC) have their own
+section further down** - the method is the same, the walls are not.
+
 ## What this is for
 
 This is where rehosting happens *by implementing the controller*. The
@@ -68,6 +71,46 @@ separate `system`/`vendor` raw images - often ext4, mounting as
 `EXT4-fs (sda): mounted filesystem` / `VFS: Mounted root (ext4 filesystem)` -
 **completes at `partitions_up`** and never has a final rung. Keeping `super_mounted` as a
 required rung there would demand a goal that cannot exist.
+
+## eMMC controller (MSDC) - walls seen on one MediaTek device
+
+The method is the one above: **use the driver as the instrument**, observe what
+the real driver does to the controller and model only that. The table is
+**knowledge rows, not code** - you read the signature and then correct the model
+you wrote. Register and DMA semantics here come from **one** controller
+(MediaTek MSDC); that they hold on another eMMC controller is **unverified**.
+Register names are as that vendor driver spells them. **Offsets and bit
+positions are derived from the driver's own accesses, never taken from this
+table.**
+
+An eMMC controller is also driven **twice** - by the bootloader and later by the
+kernel - and the two drivers program it differently. A model fitted to one driver
+breaks under the other.
+
+| name | log signature | treatment |
+|---|---|---|
+| `emmc_sd_probe_answered` | the bootloader's medium init fails or falls onto the SD path, and its log shows SD-only probe commands (CMD8 with the 0x1aa check pattern, CMD55/ACMD41, CMD5) that the model **answered** | an eMMC device does not answer those commands. Let them time out through the controller's command-timeout status instead of fabricating a response |
+| `emmc_36bit_addr` | the kernel reports `mmcblk0 … 0 B` although the bootloader read the same medium | the kernel's controller driver uses **36-bit DMA addresses**, so a buffer above 4 GiB needs the high address bits (the EXT_CSD read is where it shows first). Implement the high-address register (`DMA_SA_H4B`) and the `PTR_H4` / `NEXT_H4` fields of the GPD and BD descriptors. Derive their offsets from the driver's accesses |
+| `emmc_wp_group` | `Start 0x… of disk mmcblk0 not write group aligned` while partitions are added, or `PIO Data Timeout: CMD<31>` after a write-protect query | two faces of the write-protect group model. (a) report a write-group size the partition starts satisfy in CSD / EXT_CSD - take the unit from the failing check, not from this row. (b) answer the write-protect status queries (CMD30 / CMD31) with 0 instead of letting them time out |
+| `msdc_dma_rerun` | **a different Oops on every run** (kernfs, inode, slab) or corrupted freed buffers while MMC reads are in flight | the model leaves the DMA `START` bit set in the register, so every read-modify-write of `DMA_CTRL` starts the transfer again and overwrites a buffer the kernel already freed. `START` is a **write-1 pulse** and reads back 0; in descriptor mode run a GPD only while its `HWO` bit is 1. Suspect this **before** any patch of an allocator or I/O scheduler |
+| `msdc_basic_len` | a small buffer (4 KiB on the device studied) is followed by far more overwritten memory (about 124 KiB there) | basic-DMA mode: the model ignores `DMA_LEN`. Move exactly `DMA_LEN` bytes per `START` |
+| `msdc_write_lost` | part of a written file reads back as zero blocks (a mapped library crashes in userspace; the on-disk image differs from the source) | `BLK_NUM` is an **upper bound**, not a count to wait for: the model waited until that many blocks had arrived before writing, so a shorter write was dropped. Write the actual bytes at each `START` immediately and clear the transfer state at the next data command or stop command. **Compare the written image with its source (`cmp`) before blaming userspace** |
+
+**Lesson, promoted from the one run that paid for it:** random Oops over freed
+memory means **the DMA model re-ran a transfer** until shown otherwise. On the
+device studied, three patches against an I/O scheduler treated what
+`msdc_dma_rerun` caused, and nobody took them back out after the real cause was
+fixed. Take a symptom patch back out and re-verify once its cause is fixed.
+
+### eMMC milestones
+
+The UFS ladder above (`sda: sda1 …`) does not apply; a separate rung exists for
+the medium itself.
+
+| milestone | what to observe | channel |
+|---|---|---|
+| `medium_up` | the bootloader's own medium-init line naming the eMMC type. **It is the primary evidence for the medium type** - a `ufshci` node in the DTB is a SoC-shared node and is no evidence on its own | UART |
+| `partitions_up` | `mmcblk\d+: p\d+` in the kernel log (the **memory-dump** channel when the UART is silent) | memdump |
 
 ## When the value lives in code - `.ko` disassembly (ask static-analyzer)
 

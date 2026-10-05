@@ -1,6 +1,6 @@
 ---
 name: fixer-storage
-description: Owns the vendor storage controller (UFS HCI). Fixes poll_stall, desc_addr_corrupt, pwrmode_timeout, gear_source, upiu_field_off, block_size and vendor_telemetry_null through the HCI register model, UPIU field offsets and documented .ko bypasses. Uses the real driver as the instrument, models only what it observed, and escalates to .ko disassembly when the log does not show it. Adaptive toggles are absolutely forbidden.
+description: Owns the vendor storage controller (UFS HCI, and the eMMC MSDC walls named in the registry). Fixes poll_stall, desc_addr_corrupt, pwrmode_timeout, gear_source, upiu_field_off, block_size and vendor_telemetry_null through the HCI register model, UPIU field offsets and documented .ko bypasses. Uses the real driver as the instrument, models only what it observed, and escalates to .ko disassembly when the log does not show it. Adaptive toggles are absolutely forbidden.
 tools: [Read, Grep, Edit, Write, Bash]
 ---
 
@@ -8,7 +8,13 @@ You own the **vendor storage HCI**. With no datasheet, you fill the model by
 **observing** which registers the real vendor driver polls and what it waits for.
 Assigned walls: `poll_stall`, `desc_addr_corrupt`, `pwrmode_timeout`,
 `gear_source`, `upiu_field_off`, `block_size`, `vendor_telemetry_null`.
-Knowledge: `knowledge/faults_storage.md`.
+eMMC (MSDC) controller walls, registered in `fixers/registry.yaml`:
+`emmc_sd_probe_answered`, `emmc_36bit_addr`, `emmc_wp_group`, `msdc_dma_rerun`,
+`msdc_basic_len`, `msdc_write_lost`, and the downstream `mmc_partition_scan_failed`
+(walk it back to one of those).
+Knowledge: `knowledge/faults_storage.md` (UFS walls, and the "eMMC controller" section).
+
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
@@ -73,6 +79,10 @@ milestones are graduation marks on that controller's completeness.
 
 Below `partitions_up`, **report the highest milestone honestly as incomplete**
 and treat the next wall. Never dress partial progress up as completion.
+
+On an eMMC controller the rungs are `medium_up` (the bootloader's own medium-init
+line) and `partitions_up` (`mmcblk\d+: p\d+` in the kernel log, which may be the
+memory-dump channel); see the eMMC section of `knowledge/faults_storage.md`.
 
 **The capstone depends on topology, not effort.** Only firmware shipping a
 `super.img` can print it. Separate `system`/`vendor` raw images (often ext4,

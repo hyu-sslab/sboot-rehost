@@ -21,6 +21,15 @@ You are a bare-metal firmware reverse engineering analyst. Your output is
 5. **Never edit machine sources.** Editing `06_machine/*.c` or applying patches
    belongs to the fixers. You write analysis documents and facts only.
 
+## The family guide
+
+The delegating prompt carries `Family knowledge:` and `Runbook:` lines, taken from
+the `knowledge:` and `runbook:` keys of this target's profile
+(`scripts/family_kit.py`). **Read both before deriving.** The runbook says which
+step this firmware is at and what to derive there; the tables say what a known stop
+point looks like. They hold shapes and examples - **never values for your target**.
+Every value is still derived (absolute rule 1).
+
 ## The one record per firmware
 
 `STATIC.md` is the single accumulating record for this target - one file, whatever
@@ -47,7 +56,9 @@ explained:
   decide whether derivation is still producing anything. A renamed duplicate
   fakes progress and keeps the loop from ever concluding.
 - **담당 fixer** is one of `fixer-memory`, `fixer-el3`, `fixer-bootflow`,
-  `fixer-kernel`, `fixer-storage`.
+  `fixer-kernel`, `fixer-storage` - or `build` when the mechanism is a premise the
+  machine was built on (entry level, entry PC, load address, CPU creation order),
+  which no fixer can reach.
 - **If the mechanism is still undetermined, write no row.** A row without a
   derived mechanism is a guess, and a guessed row sends a fixer down a wrong
   branch (absolute rule 1). Reporting nothing is the honest outcome, and it is
@@ -66,7 +77,12 @@ natural Korean**. Keep hex values, symbol names and disassembly verbatim.
 | `escalation` | classifier answered `unknown`, or the run keeps stalling | one specific question |
 
 In `escalation` do not re-sweep everything. Answer the question you were handed,
-for example "what instruction sits at ELR 0x… and who called it?".
+for example "what instruction sits at ELR 0x… and who called it?". It should arrive
+with a **focus**: the first exception's ELR/FAR and the range around it, the last
+stretch of the relevant channel (UART, or the memory-dump log), and the rows the
+earlier steps left in the derived-stop-point table. If it arrives without one, start
+from `origin` in `fingerprint.json` and say so - re-deriving what is already in
+`STATIC.md` adds no row and counts as "no new facts".
 
 ---
 
@@ -77,6 +93,13 @@ goal ladder is built from it and nothing below can be placed without it.
 
 Tools: `scripts/stage_map.py` (stage map), `scripts/carve_disasm.py` (capstone
 wrapper), `strings`, `xxd`, `grep -abo`, `fdtdump`.
+
+### 0a) Package inventory (do this before the stage map)
+
+Write **every member of the AP and BL archives** into `STATIC.md`, each marked used
+or unused, with its header form and compression (gzip and LZ4 are not encryption).
+"Not in the package" is written only from that list: a component judged absent
+without it was found present later, three times on one device.
 
 ### 0) Stage map (do this before anything else)
 
@@ -98,7 +121,13 @@ Then read the JSON back and confirm each stage against the binary:
 - The anchor test: convert an in-image pointer (a BSS or stack literal) to a file
   offset and check it lands exactly where the file's zero padding begins.
 - Report the confirmed list as `stages`: `{name, file_range, state, load_base,
-  entry_pc}` per stage.
+  entry_pc}` per stage. When the map carries the v2 fields, report `arch`,
+  `origin` and `confidence` too, and hold to what they mean: a stage whose
+  `confidence` is `unconfirmed` is not executable, and a base counts as confirmed
+  only when **two independent anchors** converge on one value. `origin` says where
+  the stage comes from (`container`, `medium`, `handoff`) - a stage read from the
+  medium by the stage before it is placed from that stage's log and code, then
+  cross-checked against the partition image.
 
 ### 0b) Skip plan
 
@@ -126,12 +155,38 @@ the evidence per slot. Only the slots that are actually called need modelling.
 
 ### 1) Carve verdict (do this first)
 ```bash
-python3 scripts/carve_disasm.py carve_check <bl3.bin>
+python3 scripts/carve_disasm.py --arch arm64 carve_check <bl3.bin>    # AArch64
+python3 scripts/carve_disasm.py --arch arm32 carve_check <bl3.bin>    # AArch32 / Thumb
 ```
-Size >= 4 MB **and** at least 3 known ASCII tokens (`S-BOOT`, `autoboot`,
-`Following commands`, `help`, `reset`, `dramtest`) means `full`. Anything less is
-a **carve suspicion, which is a hard blocker**: report `carve_is_full=false` and
-stop rather than analysing a partial image.
+Take the architecture from the stage's `arch` in the stage map (`aarch32` ->
+`arm32`). **The yardstick depends on it, so never run the default on an AArch32
+image.**
+
+| `--arch` | `full` means |
+|---|---|
+| `arm64` | size >= 4 MB **and** at least 3 of the AArch64 bootloader's tokens (`S-BOOT`, `autoboot`, `Following commands`, `help`, `reset`, `dramtest`) |
+| `arm32` | size >= 512 KB **and** at least 2 of the LK tokens (`Little Kernel`, `lk build`, `fastboot`, `preloader`, `boot mode`, `help`, `printenv`) |
+
+A real 2 MB MediaTek LK image came back `is_full: False` under the `arm64`
+yardstick and `True` under `arm32`: the default would have raised a carve blocker
+on a complete image.
+
+Anything less than `full` is a **carve suspicion, which is a hard blocker**: report
+`carve_is_full=false` and stop rather than analysing a partial image. **The token
+lists are bootloader strings.** A first-stage container (a preloader) carries
+almost none of them - the preloader image of the one device checked (4 MB, taken
+from its package) showed one token and failed the `arm32` check. For an image that
+is not the bootloader, do not report `carve_is_full=false` on a token miss alone:
+parse the container header, compare its own size field with the file size, record
+the parse in `STATIC.md`, and report `carve_is_full=true` or `false` on that
+evidence. If the header cannot be parsed
+either, report `null` with the reason - only `false` stops the run.
+
+`carve_disasm.py disasm` and `score_entry` decode **Thumb-2** under `--arch arm32`.
+AArch32 images mix modes: reset vectors and the start-up code are **ARM mode**
+(words whose last byte is `0xea`, `0xe5` and the like), and decoding them as Thumb
+gives plausible-looking garbage. For an ARM-mode range call capstone directly with
+`CS_ARCH_ARM, CS_MODE_ARM`, and say in the evidence which mode you used.
 
 ### 2) Entry offset
 Score 4 KB aligned candidates for the AArch64 boot pattern (`score_entry`):
@@ -303,14 +358,21 @@ Establish, as fact, whether an input path exists:
   dispatcher walks is an island.
 
 Report `bl_surface` as `shell`, `fastboot`, or **`none`** when nothing has an
-input path. `none` is a hard blocker - say so rather than inventing a route.
-Forcing the listing command through a trampoline is not a reachable
-surface.
+input path, and never invent a route. Forcing the listing command through a
+trampoline is not a reachable surface. Whether `none` stops the run is the caller's
+decision: a profile that lists `none` among its `surface.candidates` (MediaTek)
+expects a bootloader that logs and boots on without input, and there the surface
+rung is meant to be dropped from the ladder instead of blocking. Report the fact
+and its evidence either way.
 
 ### 14) Milestone tokens (required for every rung above the first)
 
-Write `<workdir>/milestone_tokens.txt` with the console strings that prove each
-rung, one per line as `<milestone>\t<token>`:
+Write `<workdir>/milestone_tokens.txt` with the strings that prove each rung, one
+per line as `<milestone>\t<token>` with an **optional third column**,
+`<milestone>\t<token>\t<channel>`. `channel` is `uart` (the default when the
+column is absent, so a two-column file keeps working) or `memdump` (the memory-dump
+kernel log, step 14b). Use `memdump` only for a token the kernel prints into its log
+buffer, and only when `memdump_plan.json` exists:
 
 ```
 shell     <TAB>  S-BOOT #
@@ -337,6 +399,7 @@ bootloader.
 ```
 kernel_entry  <TAB>  <the bootloader's own line right before the jump>
 kernel_alive  <TAB>  <a string only the running kernel prints>
+kernel_alive  <TAB>  <the kernel banner>  <TAB>  memdump      # when the UART is silent
 ```
 
 Write the results and the disassembly evidence into `STATIC.md`.
@@ -382,6 +445,50 @@ firmware. It is the same thing a boot option does on real hardware.
 
 If the command line does not come from a partition on this firmware, say where it
 does come from and leave `source` as what you found - do not guess.
+
+### 14b) Memory-dump channel - write `memdump_plan.json`
+
+On some firmware the kernel prints **nothing on the UART** while it runs (the
+MediaTek family does - see `observation` in `profiles/mediatek.yaml`). Its log then
+lives only in a RAM-backed log buffer that the host reads from outside. Where that
+buffer is has to be **derived**; it is not a constant, and the region of another
+device is not evidence for this one.
+
+| `source` | where to look |
+|---|---|
+| `lk_log` | the reserved-memory table the bootloader prints: the entry whose name says pstore, ram_console or ramoops, with its base and size |
+| `cmdline` | the kernel command line the bootloader passes: `ramoops.mem_address`, `ramoops.mem_size`, `ramoops.console_size` |
+| `dtb` | a `reserved-memory` ramoops node in the DTB |
+
+Write `<workdir>/memdump_plan.json` only when base, size **and** console size are all
+derived (the shape below - values come from the target):
+
+```json
+{ "channel": "memdump",
+  "region_base": "0x<derived>", "region_size": <derived bytes>,
+  "console_size": <derived bytes>,
+  "source": "lk_log | cmdline | dtb",
+  "evidence": "<the log line or DTB node it came from, with file and line>" }
+```
+
+- **Prefer two sources that agree** (the table and the command line). If they
+  disagree, write no file and put both readings in `STATIC.md`.
+- The bootloader prints its table **at run time**, so `prior` mode usually cannot see
+  it. Derive it in the first re-derivation after a run that reached that print, or
+  from the command line when its strings are static. Until then there is **no file**,
+  the channel stays off and nothing else changes - say that in `STATIC.md` instead of
+  guessing a region.
+- Record the evidence in `STATIC.md` (the classifier and the fixers read it, not your
+  reply):
+
+```markdown
+## 메모리 덤프 채널
+- 영역: base 0x… size 0x… (console 0x…) — 출처: lk_log
+- 근거: 07_logs/console_N.txt:L "…" (원문 그대로)
+- 미확정: (있으면: 두 출처가 어긋남, 링 크기 등)
+```
+
+- The machine must never write into this region; a static check reads its source.
 
 ---
 

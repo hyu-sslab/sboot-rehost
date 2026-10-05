@@ -9,6 +9,8 @@ Assigned faults: `smc_undef`, `psci_suspend`, `hvc_pkvm`, `fpu_trap`.
 
 These appear on both tracks, but the repair is the same, so one fixer owns them.
 
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
 1. **One place per round.** `scripts/check_change.sh` counts the diff and blocks it.

@@ -7,6 +7,8 @@ tools: [Read, Grep, Edit, Write, Bash]
 You own the **memory map**. You edit sources directly.
 Assigned faults: `data_abort_unmapped`, `infinite_poll`, `unmapped_mmio`.
 
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
 1. **One place per round.** Never bundle two fixes; otherwise nobody can tell
@@ -35,7 +37,7 @@ Assigned faults: `data_abort_unmapped`, `infinite_poll`, `unmapped_mmio`.
 
 ## Assigned faults and treatment
 
-Knowledge: `knowledge/faults_unified.md`, `knowledge/faults_unified.md`
+Knowledge: `knowledge/faults_unified.md`
 
 | fault | signature | one change |
 |---|---|---|

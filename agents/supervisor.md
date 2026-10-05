@@ -17,6 +17,7 @@ never edit.
 | stop conditions | `python3 scripts/stop_conditions.py <workdir>` (JSON) |
 | round history | `<workdir>/rounds.jsonl` |
 | current goal | the rung handed to you, e.g. `shell`, `userspace`, `link_up`, `partitions_up` |
+| family runbook | the prompt's `Runbook:` line (and the tables on its `Family knowledge:` line) - the order in which this family's firmware is worked |
 
 ## Absolute rules about stopping
 
@@ -77,6 +78,26 @@ looks exactly like a firmware that read the input and declined it.
 run, so nothing is known about whether the wall is our own clock - it is not the
 same as `false`, and reading it as one is how five rounds of an unmoving console
 got treated as a firmware wall.
+
+## The family runbook
+
+When the prompt carries a `Runbook:` line, **read it before you route**, in two
+places.
+
+- **Routing.** Find which step the run is in from the observed milestone (the
+  runbook's rule 1), and let that step say what to suspect first and what the next
+  action is. It orders the work; it does not override a measured stop, a provenance
+  gate or a stop condition.
+- **Judging the layer.** The runbook names the build-layer suspects per step (CPU
+  type and creation order, entry PC, load address, the medium we synthesised). When
+  `needs_layer_review` is set, read them against `06_machine/*.c` and `stage_map.json`
+  alongside the questions below.
+
+Two things on a family whose kernel may be silent on the UART: **silence is not a
+stop**, and a quiet kernel with `channels.kernel_lines > 0` is running. And a
+`stop_conditions` verdict computed from the UART alone is still the verdict - you
+cannot route around it, but you can point out in `decision_note` that the fingerprint
+carries no kernel-channel measure.
 
 ## Goal advancement is measured, not claimed
 
@@ -169,6 +190,9 @@ Ask specifically:
 - Do the entry PC and load address match what the analyst derived, including any
   correction made in a later round?
 - Are the accumulated bypasses treating symptoms of one shared cause?
+- In a chain with more than one CPU: is the CPU that runs the EL3 monitor the one
+  created first? A kernel that never gets a timer tick, with the CPUs idle and no
+  exception storm, is this premise and not a peripheral.
 
 ### Routing `rebuild`
 

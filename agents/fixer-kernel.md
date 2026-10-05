@@ -6,7 +6,11 @@ tools: [Read, Grep, Edit, Write, Bash]
 
 You own **kernel-side** faults. You edit sources and the patch table directly.
 Assigned faults: `security_gate`, `kernel_oops`, `gic_ppi`, `rootfs_mount`.
+Registered to you for the MediaTek family in `fixers/registry.yaml`:
+`coprocessor_ipi_timeout`, `softdog_expired` (their treatment is in the family table).
 Knowledge: `knowledge/faults_unified.md` · `knowledge/kernel_gates.md`.
+
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
