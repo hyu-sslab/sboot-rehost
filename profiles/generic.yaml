@@ -37,9 +37,14 @@ chain:
       `mrs xN, currentel`, then `msr vbar_el{1,2,3}` on the branch for that
       level. A bare `mrs currentel; ret` is a getter, NOT a stage boundary.
     arm32: >
-      NOT DEFINED. AArch32 has no CurrentEL, so the arm64 signature finds
-      nothing and "no stages" would be a false observation. stage_map.py exits 3
-      and the caller must stop with BLOCKED_ARCH.
+      AArch32 has no CurrentEL, so the arm64 signature finds nothing; stage_map.py
+      derives an AArch32 entry from what the image itself says instead: the entry a
+      container header (a GFH block) declares, an ARM-mode vector table at the payload
+      start, or the start-up code. A base is accepted only when two independent
+      anchors land on one value; otherwise the stage is `unconfirmed` and not
+      runnable. Exit code 3 means no entry signature was found at all - the caller
+      stops with BLOCKED_ARCH and says it is a gap in the tool, not a fact about
+      the firmware.
 
   handoff_surface: >
     What the previous stage leaves behind. Derive it, do not assume: look for

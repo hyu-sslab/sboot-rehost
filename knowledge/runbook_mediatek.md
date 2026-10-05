@@ -104,6 +104,20 @@ action** -> **do not**.
   result of a fake input".
 - **Do not:** jump the polling loop with a code patch. The model and the value come
   first.
+- **The machine's own lines.** A machine built from the mixed-arch template reports on
+  stderr (`host_<N>.txt`, each prefixed `qemu-system-*: info: rehost: `). They are the
+  machine speaking - **never guest evidence** - and they are where S3 reads its facts:
+  - `ACCESSED|UNMODELLED read 0x<addr> window=<name>` / `... write 0x<addr> = 0x<val> window=<name>`
+    - the first access to a 4 KiB page of a shadow window (`ACCESSED`) or to an address no
+      model owns (`UNMODELLED`); once per page
+  - `POLL 0x<addr> = 0x<val>` - the same address read many times in a row (a polling loop)
+  - `patch applied <id> group=<n> @0x<addr> ...`, `PATCH-REFUSED <id> group=<n>: <reason>`
+    and the exit report `patch ledger: <id> applied|NOT applied: <reason>` - which bypass
+    rows took effect (a refused row is a bypass that did not happen)
+  - `REHOST-RX s= e= p= q=` - receive-path counters (bytes the firmware read, empty reads,
+    status polls, queued); the harness reads them, you read them to tell "the firmware never
+    looked at its input" from "it sits waiting for it"
+  - `warm reset to AArch64 requested (...)` - the handoff between the 32-bit and 64-bit CPU
 
 ### S4. Boot medium (`medium_up`, `partitions`)
 
@@ -175,6 +189,10 @@ action** -> **do not**.
   reset call); (4) once one is established, classify by that cause. **If step 1 finds
   no access, drop the hypothesis.** Do not name a cause beforehand - the hypothesis
   itself is unverified.
+- **The kernel channel's line format.** A memory-dump line counts as a running kernel only
+  with a kernel timestamp and the task that printed it (`[pid:comm]`); that form was
+  confirmed on one kernel only. A kernel whose ring lacks it needs `KERNEL_TASK_REGEX`
+  (environment) - say why in `STATIC.md`.
 - **Do not:** stop because the kernel is quiet; set the dump interval longer than the
   ring can hold.
 

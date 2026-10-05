@@ -16,7 +16,10 @@ These appear on both tracks, but the repair is the same, so one fixer owns them.
 1. **One place per round.** `scripts/check_change.sh` counts the diff and blocks it.
 2. **No speculative stubs, no adaptive toggles** (honesty rule 1). Constants only.
 3. **Record every change as a bypass** in `06_machine/bypasses.md` with
-   `대상 / 이유 / 방법 / 부작용`.
+   `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
+   has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
+   patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
+   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate instead of fixing.**
 6. **When stalling, read the 부작용 column of earlier bypasses first.**

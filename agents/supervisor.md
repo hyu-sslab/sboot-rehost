@@ -99,6 +99,15 @@ stop**, and a quiet kernel with `channels.kernel_lines > 0` is running. And a
 cannot route around it, but you can point out in `decision_note` that the fingerprint
 carries no kernel-channel measure.
 
+### Lines the pipeline adds to your prompt
+
+| line | what it tells you |
+|---|---|
+| `Observation channels: UART only` / `UART + memory dump` | whether a quiet UART can be a running kernel (the memory-dump channel is on) |
+| `Rungs observed so far:` | only rungs a run actually OBSERVED; a rung the loop stepped over is not in it |
+| `Surface: none - ...` | the ladder has no surface rung and autoboot is `pending` or `observed`. The pipeline stops on a round OBSERVED parked on the console (polling it, nothing new, round after round) and never on the derivation that there is no surface |
+| `Build warnings (each is a premise nobody derived): ...` | what `build_lu.py` reported (an undecided medium, a zero entry with no size, duplicate partition names). Each is a build-layer suspect before any loop change |
+
 ## Goal advancement is measured, not claimed
 
 The pipeline advances the ladder from the **observed** milestone alone. Routing

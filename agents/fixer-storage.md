@@ -24,7 +24,10 @@ Knowledge: `knowledge/faults_storage.md` (UFS walls, and the "eMMC controller" s
    because the driver appears to progress. It sends the firmware down a wrong
    branch and fakes a pass (honesty rule 1). **Model constant ready values only.**
 3. **Record every change as a bypass** in `06_machine/bypasses.md` with
-   `대상 / 이유 / 방법 / 부작용`.
+   `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
+   has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
+   patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
+   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate** - `.ko` disassembly
    is static-analyzer's job.

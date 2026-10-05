@@ -81,7 +81,7 @@ The controller walls live in **`knowledge/faults_storage.md`** and are owned by
 | name | log signature | owning fixer | treatment |
 |---|---|---|---|
 | `kernel_oops` | `Internal error: Oops` / `Unable to handle kernel … at <addr>` with a symbol | `fixer-kernel` | a security-gate symbol gets a `.text` patch. **Vendor telemetry belongs to `fixer-storage`** |
-| `security_gate` | early panic with a `fips`/`crypto`/`defex`/`selinux`/`avb` symbol | `fixer-kernel` | add `(off, expected, new, why)` to `patch_kernel.py`'s table. **Pre-image check is mandatory** |
+| `security_gate` | early panic with a `fips`/`crypto`/`defex`/`selinux`/`avb` symbol | `fixer-kernel` | add `(off, expected, new, why)` to `kernel_patch_sites.json` (the file `patch_kernel.py` takes). **Pre-image check is mandatory** |
 | `psci_suspend` | stalls after WFI, cpuidle hangs | `fixer-el3` | let the shim handle `CPU_SUSPEND`. **`psci_conduit=DISABLED` is forbidden** |
 | `hvc_pkvm` | hangs after HVC with `kvm-arm.mode=protected` in cmdline | `fixer-el3` | **remove the HVC interception** - the kernel's own pKVM handles it |
 | `gic_ppi` | `gicv3_set_irq` assert, arch-timer not firing | `fixer-kernel` | wire the arch-timer PPIs as **full INTIDs** (29 / 30 / 27 / 26) |

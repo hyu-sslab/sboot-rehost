@@ -38,7 +38,11 @@ a licence to treat one understood mechanism that crosses domain lines.
    a branch it would never take on hardware, and the run ends in an accidental
    pass.
 3. **Every bypass gets the four fields** in `06_machine/bypasses.md`:
-   `대상 / 이유 / 방법 / 부작용`. Written in natural Korean - the user reads it.
+   `대상 / 이유 / 방법 / 부작용`. Written in natural Korean - the user reads it. The 부작용 is
+   never empty and never `(기록 없음)`; the entry has a heading `#<id>`, may carry the line
+   `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each patch-table row in the machine source is
+   tagged `/* bypass:<id> */`. `check_change.sh` rejects an entry that breaks these (exit 2,
+   naming the entry) and rolls the change back.
 4. **Never repeat a `change_key` already in `rounds.jsonl`.** The same change
    twice is not a new move, and pretending otherwise makes exhaustion
    unreachable.

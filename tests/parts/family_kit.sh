@@ -261,14 +261,15 @@ chk "static-analyzer: carve 단계에 --arch" "$?" "0"
 grep -q 'memdump_plan.json' "$REPO/agents/static-analyzer.md" && grep -q '<channel>' "$REPO/agents/static-analyzer.md"
 chk "static-analyzer: memdump_plan.json 과 세 번째 열" "$?" "0"
 
-# 실제 MediaTek 이미지가 있을 때만: LK 는 arm64 기준으로는 carve 로 오판되고 arm32 기준으로 full 이다
+# 실제 MediaTek 이미지가 있을 때만: LK 는 arch 와 무관하게 full 이다 (arm32 는 문자열 기준, arm64 는
+# 문자열이 모자라도 컨테이너 헤더가 선언한 크기만큼 있으므로 - integration 14)
 if [ -n "${SBOOT_MT_FIXTURES:-}" ] && [ -f "$SBOOT_MT_FIXTURES/lk-verified.img" ] \
    && python3 -c 'import capstone' >/dev/null 2>&1; then
   hdr "실제 LK 이미지 (SBOOT_MT_FIXTURES)"
   A32=$(python3 "$S/carve_disasm.py" --arch arm32 carve_check "$SBOOT_MT_FIXTURES/lk-verified.img" | sed -n 's/^is_full: //p')
   A64=$(python3 "$S/carve_disasm.py" --arch arm64 carve_check "$SBOOT_MT_FIXTURES/lk-verified.img" | sed -n 's/^is_full: //p')
   chk "LK: arm32 기준 full"          "$A32" "True"
-  chk "LK: arm64 기준은 carve 로 오판" "$A64" "False"
+  chk "LK: arm64 기준도 full (컨테이너 헤더가 선언한 크기만큼 있음)" "$A64" "True"
 fi
 
 rm -rf "$FT"

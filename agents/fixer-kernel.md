@@ -17,7 +17,10 @@ Knowledge: `knowledge/faults_unified.md` · `knowledge/kernel_gates.md`.
 1. **One place per round.** `scripts/check_change.sh` counts the diff and blocks it.
 2. **No speculative stubs, no adaptive toggles** (honesty rule 1).
 3. **Record every change as a bypass** in `06_machine/bypasses.md` with
-   `대상 / 이유 / 방법 / 부작용`.
+   `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
+   has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
+   patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
+   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate instead of fixing.**
 6. **When stalling, read the 부작용 column of earlier bypasses first.**
@@ -36,11 +39,14 @@ they match the expected value**. On mismatch, **do not apply - decline**: it mea
 the address is wrong or the kernel build differs.
 
 ```bash
-# add (off, expected, new, why) to the PATCHES table in scripts/patch_kernel.py
-python3 scripts/patch_kernel.py <workdir>/fw/Image <workdir>/fw/Image.patched
+# add {off, expected, new, why} to <workdir>/kernel_patch_sites.json (hex strings), then
+python3 scripts/patch_kernel.py <workdir>/fw/Image <workdir>/fw/Image.patched \
+  <workdir>/kernel_patch_sites.json
 ```
 
-An entry added without `expected` is rolled back at the gate.
+An entry added without `expected` is rolled back at the gate. A patched kernel only reaches
+the boot if the medium is built from it: that is an image modification (medium kind
+`modified`, bypass type I) and the 부작용 field says what is no longer verified.
 
 ## Assigned faults and treatment
 
@@ -48,7 +54,7 @@ Knowledge: `knowledge/faults_unified.md`, `knowledge/kernel_gates.md`
 
 | fault | signature | one change |
 |---|---|---|
-| `security_gate` | early panic with a `fips`/`crypto`/`defex`/`selinux`/`avb` symbol | add the site from `STATIC.md` (or a fresh symbol xref) to the `patch_kernel.py` PATCHES table, pre-image required |
+| `security_gate` | early panic with a `fips`/`crypto`/`defex`/`selinux`/`avb` symbol | add the site from `STATIC.md` (or a fresh symbol xref) to `kernel_patch_sites.json`, pre-image required |
 | `kernel_oops` | `Internal error: Oops` or `Unable to handle kernel … at <addr>` with a symbol | a security-gate symbol is handled as above. **A vendor telemetry symbol belongs to fixer-storage** - decline |
 | `gic_ppi` | `gicv3_set_irq` assert, arch-timer not firing | wire the arch-timer PPIs as **full INTIDs (30/27/26/29)**, never relative numbers |
 | `rootfs_mount` | `Kernel panic … VFS: Unable to mount root` | path A: generic storage plus a DT `/firmware/android/fstab` injection; path B: dm-linear supermount. The target grade in INPUT.md decides which |

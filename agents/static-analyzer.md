@@ -105,19 +105,43 @@ without it was found present later, three times on one device.
 
 ```bash
 bash scripts/py.sh stage_map.py <container> --arch <arch> --profile <family> \
+  --origin container --out <workdir>/stage_map.json
+```
+
+The tool maps **one image per run**. A chain whose stages live in several images
+(a first-stage container, then a bootloader the first stage reads from the medium)
+gets one run per image: the first with `--origin container`, each later one with
+`--origin medium --partition <name>`, written to `<workdir>/08_docs/stage_map_<name>.json`.
+Then combine them in chain order:
+
+```bash
+bash scripts/py.sh stage_map.py --merge <first.json> <second.json> ... \
   --out <workdir>/stage_map.json
 ```
 
-Exit code 3 means this architecture has no entry-stub signature yet. That is
-**not** "no stages": report `arch_supported=false` so the caller can stop with
-`BLOCKED_ARCH`.
+The merge renumbers the stages and records the image each came from (`file_range` is an
+offset into THAT image); it re-derives nothing. A stage no image carries (an EL3 monitor, a
+TEE, the kernel) is not derived by the tool - add one only with evidence you can cite
+(a load address read from a log, a trace PC) and mark its confidence honestly.
+
+Exit code 3 means **no entry signature was found** in the image (a header-declared
+entry, a vector table at the payload start, a start-up stub). That is **not** "no
+stages", and it is a gap in the tool, not a limit of the firmware: report
+`arch_supported=false` so the caller can stop with `BLOCKED_ARCH`. Exit 0 is never
+`arch_supported=false` - not even when a stage comes back `unconfirmed`.
 
 Then read the JSON back and confirm each stage against the binary:
 
-- A stage whose `base.confidence` is not `derived` has **no literal anchor**.
-  Find one yourself or report the base as 미확정. A candidate base costs a
+- A stage's `confidence` is `derived` (one anchor, AArch64) or `cross_checked` (two
+  independent anchors on one value, AArch32): both count as confirmed. `unconfirmed`
+  does not - its `state` is then `unconfirmed`, it is **not executable and not
+  encrypted either** (no skip plan), and the candidates are in `base.candidates`
+  with the anchors that were rejected, and why, in `base.rejected_anchors`. Find a
+  literal anchor yourself or report the base as 미확정. A candidate base costs a
   rebuild when it turns out wrong, and pointer containment alone has already
   picked a wrong base on real firmware.
+- Copy `container.evidence` and `base.anchors` / `candidates` into `STATIC.md`
+  (honesty rule 6): a value that stays in your answer reaches nobody.
 - The anchor test: convert an in-image pointer (a BSS or stack literal) to a file
   offset and check it lands exactly where the file's zero padding begins.
 - Report the confirmed list as `stages`: `{name, file_range, state, load_base,
@@ -171,22 +195,29 @@ A real 2 MB MediaTek LK image came back `is_full: False` under the `arm64`
 yardstick and `True` under `arm32`: the default would have raised a carve blocker
 on a complete image.
 
+`carve_check` also reads the image's **own container header**: when a recognised header
+(a payload size field, or the length a GFH block declares) is confirmed and the file holds
+at least what the header declares, the image is not a partial extraction, whatever the
+token count. It prints the extent it compared and `is_full_basis` (`컨테이너 헤더` or
+`문자열 기준`). That is what makes a first-stage container (a preloader, which carries
+almost none of the bootloader tokens) judgeable; a header larger than the file is exactly a
+carve and stays `False`.
+
 Anything less than `full` is a **carve suspicion, which is a hard blocker**: report
 `carve_is_full=false` and stop rather than analysing a partial image. **The token
-lists are bootloader strings.** A first-stage container (a preloader) carries
-almost none of them - the preloader image of the one device checked (4 MB, taken
-from its package) showed one token and failed the `arm32` check. For an image that
-is not the bootloader, do not report `carve_is_full=false` on a token miss alone:
-parse the container header, compare its own size field with the file size, record
+lists are bootloader strings.** For an image that is not the bootloader and has no
+recognised header, do not report `carve_is_full=false` on a token miss alone:
+compare whatever size the image declares about itself with the file size, record
 the parse in `STATIC.md`, and report `carve_is_full=true` or `false` on that
-evidence. If the header cannot be parsed
-either, report `null` with the reason - only `false` stops the run.
+evidence. If nothing can be parsed either, report `null` with the reason - only
+`false` stops the run.
 
-`carve_disasm.py disasm` and `score_entry` decode **Thumb-2** under `--arch arm32`.
+`carve_disasm.py disasm` decodes **Thumb-2** under `--arch arm32`; `score_entry` decodes
+**ARM** when the entry starts with an ARM branch or `ldr pc` and prints which (`isa=arm|thumb`).
 AArch32 images mix modes: reset vectors and the start-up code are **ARM mode**
 (words whose last byte is `0xea`, `0xe5` and the like), and decoding them as Thumb
-gives plausible-looking garbage. For an ARM-mode range call capstone directly with
-`CS_ARCH_ARM, CS_MODE_ARM`, and say in the evidence which mode you used.
+gives plausible-looking garbage. For an ARM-mode range under `disasm` call capstone
+directly with `CS_ARCH_ARM, CS_MODE_ARM`, and say in the evidence which mode you used.
 
 ### 2) Entry offset
 Score 4 KB aligned candidates for the AArch64 boot pattern (`score_entry`):
@@ -332,6 +363,43 @@ If you cannot derive either state, write no file. The loop then treats storage
 readiness as unknown and blocks nothing, which is the safe direction: a wrongly
 blocked grade is a false "unreachable", and this project never reports one.
 
+### 12d) Boot medium - write `lu_manifest.json`
+
+The bootloader reads the next stage from a medium by **partition name**, so
+`scripts/build_lu.py` synthesises one under the names you derive from the bootloader's
+own strings (a name we invent is a partition it never finds). The kind of medium (eMMC or
+UFS) is derived too - never assumed from a device-tree node that exists whether or not the
+board uses it: run `scripts/detect_medium.py` (bootloader log first, then the DTB) and record
+its answer, with the evidence lines, in `STATIC.md`. `unknown` is an answer: write 미확정 and
+say what would decide it (the first bootloader log), and leave `medium` out of the manifest.
+
+```json
+{ "medium": "emmc | ufs",
+  "block_size": 512,
+  "partitions": [
+    { "name": "<derived name>", "source": "fw/<image>" },
+    { "name": "<derived name>", "kind": "zero", "size": <bytes> },
+    { "name": "<derived name>", "kind": "synthesized", "source": "fw/<built file>",
+      "lba": <block>, "vendor": "<label>" },
+    { "name": "<derived name>", "kind": "forged", "source": "fw/<forged file>" }
+  ] }
+```
+
+| field | meaning |
+|---|---|
+| `kind` | `firmware` (default) · `zero` · `synthesized` · `forged` · `modified` - recorded in `fw/lu_provenance.json` so the verifier can tell firmware bytes from ours |
+| `size` | bytes; a `zero` entry needs it. A smaller source is padded up to it; a larger one is an error (firmware bytes are never truncated) |
+| `lba` | a FIXED start, in blocks of **this** medium; derive it from the bootloader, never invent it |
+| `vendor` | a label for a vendor structure; only recorded |
+| top-level `medium` | `emmc` (512-byte blocks) or `ufs`; left out while undecided |
+
+`build_lu.py` never builds vendor structures (a partition table of the firmware's own, boot
+parameters, a forged AVB chain). A structure the firmware expects that no image carries is
+written **by you, per firmware**, into `fw/` and passed in as `synthesized` or `forged`; a
+reference example from another device shows the shape and is not a source of values. A
+firmware partition whose bytes we edit is `modified`, and `bypasses.md` records it (type I,
+the 부작용 field filled).
+
 ### 12b) Entry PC for a multi-stage container
 
 `LOAD_BASE` is where the image is placed; it is **not** where the CPU starts.
@@ -359,11 +427,12 @@ Establish, as fact, whether an input path exists:
 
 Report `bl_surface` as `shell`, `fastboot`, or **`none`** when nothing has an
 input path, and never invent a route. Forcing the listing command through a
-trampoline is not a reachable surface. Whether `none` stops the run is the caller's
-decision: a profile that lists `none` among its `surface.candidates` (MediaTek)
-expects a bootloader that logs and boots on without input, and there the surface
-rung is meant to be dropped from the ladder instead of blocking. Report the fact
-and its evidence either way.
+trampoline is not a reachable surface. `none` is **not a blocker by itself**: the
+pipeline drops the surface rung from the ladder (autoboot becomes the pending fact,
+observed once the kernel handoff is seen) and stops with `BLOCKED_NO_INPUT_PATH`
+only when a run is observed parked on its console input. A profile that lists `none`
+among its `surface.candidates` (MediaTek) expects exactly that: a bootloader that logs
+and boots on without input. Report the fact and its evidence either way.
 
 ### 14) Milestone tokens (required for every rung above the first)
 
@@ -386,6 +455,13 @@ strings you found in the bootloader image**, not strings you expect - the run
 script checks each one against the machine source, and anything the machine also
 contains is treated as self-injection.
 
+A stage after the first that prints nothing of its own (an EL3 monitor, say) gets **no
+token line**: the run script credits that stage's entry rung when the trace shows its entry
+PC executed (`stage_rungs.json`, written by the pipeline from the stage map). Do not invent a
+string for it. **The first stage is different:** its entry is where the machine itself puts
+the CPU, so seeing it execute proves nothing about the firmware - derive a token for it (its
+own first log line), or its rung stays unobserved.
+
 Without this file only the surface rung can be observed, so a run targeting
 grade B or C would never advance past A.
 
@@ -403,6 +479,26 @@ kernel_alive  <TAB>  <the kernel banner>  <TAB>  memdump      # when the UART is
 ```
 
 Write the results and the disassembly evidence into `STATIC.md`.
+
+### 14c) The firmware's own security-status lines - write `status_tokens.txt`
+
+The verification report looks for the firmware's **own** statements about its secure
+boot and lock state in the guest console (the machine chose the values behind them, so
+they matter for what `verify_ok` means). Which strings those are is a fact about this
+firmware, and no script knows it: derive them from the bootloader image - the status
+lines printed around signature and hash verification, secure-boot enablement, device lock
+state and verified-boot state - and write `<workdir>/status_tokens.txt`, one token per
+line (`#` comments allowed):
+
+```
+<a string the firmware prints about secure-boot enablement>
+<a string it prints about the device lock state>
+<the message it prints on a hash or signature mismatch>
+```
+
+Only strings you located at a file offset. No file means nothing is looked for, and the
+report says so in its label - that is the honest direction; a token you did not find is
+a line the report will claim to have searched for.
 
 ### 14a) Kernel command line — write `cmdline_plan.json`
 
@@ -489,6 +585,18 @@ derived (the shape below - values come from the target):
 ```
 
 - The machine must never write into this region; a static check reads its source.
+- **Never type the region.** Take it from the target with
+  `scripts/memdump_observe.py derive --bootloader-log <console> [--cmdline <text>] --out
+  <workdir>/memdump_plan.json`; it refuses conflicting sources instead of choosing one and
+  prints the evidence line to copy into `STATIC.md`.
+- Two optional keys serve the guest-reset hypothesis: `reset_patterns` (a list of regular
+  expressions over the machine's own host lines that mean "the guest touched its
+  reset or watchdog block", derived from what the machine prints, never built in) and
+  `reset_window_s` (how soon after the jump counts). Without them no reset signal is raised.
+- The kernel channel accepts a line as running-kernel evidence only with a kernel timestamp
+  and the task that printed it (`[pid:comm]`). That form was confirmed on one kernel only; a
+  kernel whose log lacks it needs the `KERNEL_TASK_REGEX` environment variable, and the
+  reason goes into `STATIC.md`.
 
 ---
 
@@ -539,6 +647,13 @@ Search the `Image` (gunzip first if needed) by symbol and string xref:
 Report each site as `(file_off, expected_word, new_word, why)`. **Confirm
 `expected_word` with capstone** and attach it. A gate you cannot locate is
 "undetermined - derive later from the panic symbol".
+
+Write the sites you confirmed to `<workdir>/kernel_patch_sites.json`
+(`[{"off": "0x...", "expected": "0x........", "new": "0x........", "why": "..."}]`, hex
+strings): that file is what Build hands to `patch_kernel.py` as its third argument. **No
+file means nothing to patch** - do not write an empty table. A patched kernel only reaches
+the boot if the boot medium is built from it, and that is an image modification (medium
+kind `modified`, bypass type I) the bypass record must say.
 
 ### K4) Storage driver provenance
 
@@ -630,6 +745,6 @@ stop condition, so inflating it means the loop never terminates.
 
 - `new_facts_count` counts only what **this call** newly determined. Report 0 when
   that is the truth.
-- `carve_is_full=false`, `bl_surface="none"` and `arch_supported=false` are hard
-  blockers; the pipeline records them as fact and stops. `assets_ok=false` blocks
-  only F2 and above.
+- `carve_is_full=false` and `arch_supported=false` are hard blockers; the pipeline
+  records them as fact and stops. `bl_surface="none"` is not (see step 13). `assets_ok=false`
+  blocks only F2 and above.

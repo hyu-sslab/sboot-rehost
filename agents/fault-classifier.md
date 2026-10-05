@@ -25,7 +25,16 @@ are not sure, answer `unknown` - it costs you nothing.
 | knowledge | `knowledge/faults_unified.md` (분류표), `faults_storage.md` · `kernel_gates.md` (심화), and **the family tables on the prompt's `Family knowledge:` line** (the profile's `knowledge:` key - for MediaTek `faults_mediatek.md`). Match against all of them |
 | family runbook | the prompt's `Runbook:` line - which step of the family's guide the run is in. It orders the work; the tables name the stop point |
 | registry | `fixers/registry.yaml` - fault name to owning fixer |
+| host lines | `07_logs/host_N.txt` (QEMU's own diagnostics, each with a wall-clock epoch) when a channel is on. **The machine speaking, never guest evidence.** The formats a machine of the mixed-arch template prints (`ACCESSED`/`UNMODELLED`, `POLL`, `patch applied`/`PATCH-REFUSED`, `REHOST-RX`, the warm-reset line) are in the family runbook, step S3 |
 | observation | `<workdir>/observation.json`, when it has them: `channels` (`uart_bytes`, `kernel_lines`, `host_lines`), `kernel_alive_evidence`, `guest_reset_signal` |
+
+The pipeline also puts these lines on your prompt: `Observation channels:` (UART only, or
+UART + memory dump), `Rungs observed so far:`, `Surface: none - ...` (the ladder has no
+surface rung; a stop at a console prompt is not a missing rung), and, when it applies, the
+paragraph that begins `guest_reset_signal is true and kernel_alive was NOT reached`. For that
+last one the pipeline derives rather than fixes: it runs a derive-only escalation
+(`escalate-<N>-reset`) instead of asking a fixer, so a `guest_reset_after_jump` classification
+needs no ranking.
 
 ## Before naming anything: did our input reach the gate?
 

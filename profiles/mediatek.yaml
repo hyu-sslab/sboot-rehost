@@ -32,9 +32,9 @@ chain:
       partition images, not inside it
     - the MTK header precedes the payload; entering at file offset 0 executes
       header bytes
-    - a second header (GFH) can sit INSIDE the payload at a fixed distance from
-      its start. Missing it once shifted a derived load base. Parse the header and
-      record the parse evidence; do not assume the distance
+    - a second header (GFH) can sit INSIDE the payload, at a distance from its start
+      that is found by scanning for its FILE_INFO block, not assumed. Missing it once
+      shifted a derived load base. Parse the header and record the parse evidence
     - the header form is not settled across firmware. Names seen are the MTK magic
       above, an EMMC_BOOT marker and BRLYT. Decide by parsing and write the verdict
       with its evidence to STATIC.md - "unconfirmed" is an acceptable answer

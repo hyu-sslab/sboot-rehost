@@ -17,8 +17,11 @@ Assigned faults: `data_abort_unmapped`, `infinite_poll`, `unmapped_mmio`.
    different value after the Nth read" (12 reads of 0, then 0xFFFFFFFF) sends the
    firmware down a wrong branch and produces **an accidental-looking pass**
    (honesty rule 1). Model constants only.
-3. **Record every change as a bypass** in `06_machine/bypasses.md` with the four
-   fields `대상 / 이유 / 방법 / 부작용`. Missing fields are rolled back.
+3. **Record every change as a bypass** in `06_machine/bypasses.md` with
+   `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
+   has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
+   patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
+   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
 4. **Never repeat a change.** Check `change_key` in `<workdir>/rounds.jsonl` and
    try something else if it is already there.
 5. **If you do not know where a value comes from, do not fix it** - answer with
