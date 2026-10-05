@@ -9,11 +9,25 @@
 #   run_qemu.sh <workdir> <machine_name> <bootloader_path> <cmd> <run_n> [surface]
 #
 # Output files:
-#   <workdir>/07_logs/console_<run_n>.txt      UART output      (local)
+#   <workdir>/07_logs/console_<run_n>.txt      UART output, guest lines only (local)
 #   <workdir>/07_logs/run_<run_n>.summary.txt  key stop points  (local)
 #   <workdir>/07_logs/origin_<run_n>.txt       originating exception block
 #   <workdir>/fingerprint.json                 this round's fingerprint
 #   ~/rehost/_traces/run_<run_n>.log           full trace       (WSL ext4)
+#
+# Only when <workdir>/memdump_plan.json exists (the kernel log lives in RAM, the UART
+# is silent) or reset patterns are configured; without them none of these appear:
+#   <workdir>/07_logs/kernel_<run_n>.log       merged memory-dump kernel log, "<kernel_s> <text>"
+#   <workdir>/07_logs/host_<run_n>.txt         QEMU host diagnostic lines (never guest evidence)
+#   <workdir>/07_logs/memdump_<run_n>.json     snapshot count, gaps, kernel depth
+#   ~/rehost/_traces/memdump_<run_n>/          the raw snapshots
+#
+# Environment (all optional; unset = the behaviour before they existed):
+#   MAX_EXCEPTIONS          end the round once the trace holds this many exceptions (0 = never)
+#   MEMDUMP_FLOOR/CEILING   shortest/longest seconds between memory dumps (default 2 / 12)
+#   REHOST_RESET_PATTERNS   host-line patterns (JSON list or one per line) that mean the guest
+#                           touched its reset/watchdog block; REHOST_RESET_WINDOW_S bounds
+#                           "right after kernel_entry" (default 10 s). The plan may carry both.
 #
 # stdout: console= summary= trace= exceptions= console_size= far= elr= milestone=
 #         injected= origin_far= origin_elr= console_uniq= run_failed= run_fault=
@@ -122,11 +136,59 @@ fi
 # 회차가 백 단위로 늘면 그것도 쌓인다.
 TRACE_KEEP="${TRACE_KEEP:-10}"
 ls -1t "$TRACE_DIR"/run_*.log 2>/dev/null | tail -n +$((TRACE_KEEP + 1)) | xargs -r rm -f 2>/dev/null || true
+# The raw memory-dump snapshots are ~1 MB each and a round takes dozens; the merged
+# kernel_<n>.log stays in the workspace. Read line by line, not through xargs: a path
+# with a space must never turn into two removals.
+ls -1dt "$TRACE_DIR"/memdump_* 2>/dev/null | tail -n +$((TRACE_KEEP + 1)) | while IFS= read -r _old; do
+    case "$_old" in "$TRACE_DIR"/memdump_*) [ -d "$_old" ] && rm -rf -- "$_old" ;; esac
+done
 # What the harness did, machine-readable. Without it a round cannot say whether
 # the interrupt pattern ever got in front of the gate, and a harness failure is
 # recorded as a verdict about the firmware.
 INSUM="$WORKDIR/input_summary.json"
 rm -f "$OUT" "$SUM" "$LOG" "$ORIGIN" "$ERRF" "$INLOG" "$INSUM"
+
+# --- Observation channels ------------------------------------------------------
+# The guest's console is the UART. Firmware that sends the kernel's log to a RAM ring
+# and keeps the UART silent is invisible to it, so memdump_plan.json (static-analyzer
+# derives where, C4) switches on a second channel: the HOST reads that ring through
+# the QEMU monitor while the guest runs. QEMU's own diagnostics are then kept out of
+# the console file, so the console is the guest's voice and nothing else (C1).
+# Without the plan none of this runs and a round is exactly what it was before.
+MEMDUMP_PLAN="$WORKDIR/memdump_plan.json"
+KLOG="$WORKDIR/07_logs/kernel_${RUN_N}.log"
+HOSTF="$WORKDIR/07_logs/host_${RUN_N}.txt"
+KSTAT="$WORKDIR/07_logs/memdump_${RUN_N}.json"
+SNAP_DIR="$TRACE_DIR/memdump_${RUN_N}"
+STOPF="$WORKDIR/07_logs/stop_${RUN_N}.flag"
+rm -f "$KLOG" "$HOSTF" "$KSTAT" "$STOPF" "$WORKDIR/07_logs/memdump_scan_${RUN_N}.json"
+rm -rf "$SNAP_DIR"
+MEMDUMP=0
+if [ -s "$MEMDUMP_PLAN" ]; then
+    if python3 "$HERE/memdump_observe.py" check-plan "$MEMDUMP_PLAN" 2>/dev/null; then
+        MEMDUMP=1
+    else
+        echo "run_full: memdump_plan.json 을 쓸 수 없어 메모리 덤프 채널을 켜지 않습니다 — UART 만 관측합니다" >&2
+    fi
+fi
+# Host lines get their own file and a clock when the channel is on, or when reset
+# patterns were configured (the guest-reset signal is a statement about timing).
+HOST_CHANNEL=0
+{ [ "$MEMDUMP" = "1" ] || [ -n "${REHOST_RESET_PATTERNS:-}" ]; } && HOST_CHANNEL=1
+# Leave an exception storm early. Off by default: the old behaviour is a round that
+# runs to its timeout. The filter counts, and raises the flag the harness watches.
+MAX_EXC="${MAX_EXCEPTIONS:-0}"
+EXC_ARGS=(); STOP_ARGS=()
+if [ "$MAX_EXC" -gt 0 ] 2>/dev/null; then
+    EXC_ARGS=(--max-exceptions "$MAX_EXC" --stop-file "$STOPF")
+    STOP_ARGS=(--stop-file "$STOPF")
+fi
+MON_SOCK=""; MON_ARGS=()
+if [ "$MEMDUMP" = "1" ]; then
+    # Short path: a unix socket path is limited to ~100 bytes.
+    MON_SOCK="$(mktemp -u "${TMPDIR:-/tmp}/sboot_mon.XXXXXX")"
+    MON_ARGS=(-monitor "unix:$MON_SOCK,server,nowait")
+fi
 
 # The console token that means the surface is up. static-analyzer derives it into
 # milestone_tokens.txt; the harness stops trying to interrupt autoboot once it
@@ -140,6 +202,40 @@ fi
 # unquoted form word-splits it, so the harness would look for the wrong string.
 PROMPT_ARGS=()
 [ -n "$PROMPT_TOKEN" ] && PROMPT_ARGS=(--prompt-token "$PROMPT_TOKEN")
+
+# What the harness is asked to watch on the side. `kernel_entry` is the bootloader's
+# own jump announcement (static-analyzer derives it): its wall-clock starts both the
+# memory dump and the window for the guest-reset signal. A token on another channel
+# (memdump) is not a console line and is not looked for here.
+KENTRY_TOKEN=""
+if [ -s "$WORKDIR/milestone_tokens.txt" ]; then
+    KENTRY_TOKEN=$(awk -F'\t' '{ gsub(/\r/, "") } NF>1 && $1=="kernel_entry" && ($3=="" || $3=="uart") {print $2; exit}' \
+                   "$WORKDIR/milestone_tokens.txt")
+fi
+CHAN_ARGS=()
+if [ "$HOST_CHANNEL" = "1" ]; then
+    CHAN_ARGS=(--host-log "$HOSTF")
+    [ -n "$KENTRY_TOKEN" ] && CHAN_ARGS+=(--mark "kernel_entry=$KENTRY_TOKEN")
+fi
+# Dump start and pacing for the memory-dump observer. Floor and ceiling bound the
+# interval the observer derives from the ring size and the log rate.
+KENTRY_ARGS=()
+[ -n "$KENTRY_TOKEN" ] && KENTRY_ARGS=(--start-token "$KENTRY_TOKEN")
+OBS_PID=""
+start_observer() {   # $1 socket  $2 snapshot dir  $3 merged log  $4 stats  $5 console  $6 seconds
+    OBS_PID=""
+    python3 "$HERE/memdump_observe.py" watch --plan "$MEMDUMP_PLAN" --socket "$1" \
+        --snap-dir "$2" --out "$3" --stats "$4" --console "$5" --deadline "$6" \
+        --floor "${MEMDUMP_FLOOR:-2}" --ceiling "${MEMDUMP_CEILING:-12}" \
+        ${KENTRY_ARGS[@]+"${KENTRY_ARGS[@]}"} &
+    OBS_PID=$!
+}
+stop_observer() {    # the run is over; the observer merges what it has and exits
+    [ -n "$OBS_PID" ] || return 0
+    kill -TERM "$OBS_PID" 2>/dev/null || true
+    wait "$OBS_PID" 2>/dev/null || true
+    OBS_PID=""
+}
 
 # Keep the previous round's fingerprint: the timeout probe below needs to know
 # whether the console has stopped growing across rounds.
@@ -161,26 +257,18 @@ python3 "$HERE/record.py" "$WORKDIR" start "run_${RUN_N}" >/dev/null 2>&1 || tru
 # read: the pipeline consumes the exception count, the FIRST exception block, the
 # last FAR/ELR, and whether each stage entry PC appeared. trace_filter.py keeps
 # exactly that in bounded space, so the log stays a few MB however long the run.
-WATCH=$(python3 - "$WORKDIR/stage_map.json" <<'PYW' 2>/dev/null || true
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-pcs = []
-for st in d.get("stages", []):
-    base = st.get("base")
-    if st.get("state") == "exec" and isinstance(base, int):
-        pcs.append(hex(base))
-print(",".join(pcs))
-PYW
-)
+# The watch list is each runnable stage's ENTRY PC, read from stage_map.json by the
+# filter itself (--stage-map): v2 `entry_pc`, or for a v1 map load_base plus the entry
+# offset - the very value verify.py item 4 searches for. This used to be a list built
+# here from `base`, which is a dict, so it was empty on every SoC and the chain-PC
+# measurement could not pass anywhere.
 
 FIFO="$(mktemp -u "${TMPDIR:-/tmp}/sboot_trace.XXXXXX")"
 FILTER_PID=""
 if mkfifo "$FIFO" 2>/dev/null; then
     python3 "$HERE/trace_filter.py" --out "$LOG" --stats "$TRACE_STATS" \
-        --watch "$WATCH" < "$FIFO" &
+        --stage-map "$WORKDIR/stage_map.json" \
+        ${EXC_ARGS[@]+"${EXC_ARGS[@]}"} < "$FIFO" &
     FILTER_PID=$!
     # 쓰기 쪽 FD 를 셸이 잡고 있어야 한다. QEMU 가 -D 를 아예 열지 않는 경우
     # (실행 실패, 인자 오류) 필터가 EOF 를 못 받아 wait 가 영원히 멈춘다.
@@ -193,14 +281,20 @@ else
 fi
 
 RUN_RC=0
+# The observer starts first: it waits for the monitor socket QEMU creates, then for the
+# bootloader's jump announcement on the console, and takes its last dump just before
+# the harness ends the run.
+[ "$MEMDUMP" = "1" ] && start_observer "$MON_SOCK" "$SNAP_DIR" "$KLOG" "$KSTAT" "$OUT" "$TIMEOUT"
 python3 "$HERE/uart_harness.py" \
     --console "$OUT" --input-log "$INLOG" --summary "$INSUM" \
     --plan "$WORKDIR/input_plan.json" \
     --timeout "$TIMEOUT" --cmd "$CMD" --surface "$SURFACE" \
     ${PROMPT_ARGS[@]+"${PROMPT_ARGS[@]}"} \
+    ${CHAN_ARGS[@]+"${CHAN_ARGS[@]}"} ${STOP_ARGS[@]+"${STOP_ARGS[@]}"} \
     -- "$QEMU" \
     -M "$MACHINE" -m "$MEM" -display none -serial stdio \
     -kernel "$CONTAINER" ${MEDIUM_ARGS[@]+"${MEDIUM_ARGS[@]}"} \
+    ${MON_ARGS[@]+"${MON_ARGS[@]}"} \
     -d int,in_asm,nochain -D "$TRACE_TARGET" \
     2> "$ERRF" || RUN_RC=$?
 
@@ -210,6 +304,23 @@ if [ -n "$FILTER_PID" ]; then
     rm -f "$FIFO" 2>/dev/null || true
 fi
 tail -3 "$ERRF" 2>/dev/null || true
+
+# --- Channels after the run -----------------------------------------------------
+# QEMU is gone, so the observer has nothing left to read: let it merge its snapshots
+# into kernel_<n>.log. Then the console is made guest-only: a host diagnostic line
+# that reached it (a printf past the harness, a merged stream) moves to host_<n>.txt.
+# This runs BEFORE any measurement below, so size, uniq lines and tokens are all
+# computed on what the guest said.
+stop_observer
+rm -f "$MON_SOCK" "$STOPF" 2>/dev/null || true    # the flag's fact lives in the fingerprint
+HOST_LINES=0; HOST_MOVED=0
+if [ "$HOST_CHANNEL" = "1" ]; then
+    HOST_MOVED=$(python3 "$HERE/memdump_observe.py" split-host --console "$OUT" --host "$HOSTF" 2>/dev/null) || HOST_MOVED=0
+    [ -f "$HOSTF" ] || : > "$HOSTF"
+    HOST_LINES=$(wc -l < "$HOSTF" | tr -d ' ')
+fi
+FP_KLINES=null; FP_KUNIQ=null; FP_KLAST=null
+[ "$MEMDUMP" = "1" ] && fp_kernel_metrics "$KLOG"
 
 # --- What the input path actually did ------------------------------------
 # `milestone=none` has two very different causes and they used to be the same
@@ -303,9 +414,15 @@ fp_run_verdict "$RUN_RC" "$LOG" "$CSZ" "$ERRF"
 MILESTONE="none"; INJECTED="false"; INJECTED_TOKEN=""
 SRC_DIR="$WORKDIR/06_machine"
 
-# milestone_tokens.txt lines are "<milestone>\t<token>"; a line with no tab is a
-# token for the surface rung. static-analyzer writes the strings it derived, so
-# grades B/C (commands, autoboot) can be observed on any bootloader.
+# milestone_tokens.txt lines are "<milestone>\t<token>[\t<channel>]"; a line with no
+# tab is a token for the surface rung. static-analyzer writes the strings it derived,
+# so grades B/C (commands, autoboot) can be observed on any bootloader.
+#
+# The channel says where the string is looked for (C2): `uart` (the default - a
+# two-column file means exactly what it always meant) is the guest console above;
+# `memdump` is the kernel log the host read out of RAM (kernel_<n>.log). A token is
+# only ever looked for on its own channel: a kernel line quoted on the UART by the
+# bootloader is not the kernel running, and a UART string is not in a RAM dump.
 REACHED=""
 TAB="$(printf '\t')"
 
@@ -320,12 +437,23 @@ scan_token() {   # $1 = milestone, $2 = console token
 }
 
 TOKEN_FILE="$WORKDIR/milestone_tokens.txt"
+MEM_TOKENS=0
 if [ -s "$TOKEN_FILE" ]; then
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         case "$line" in
-            *"$TAB"*) scan_token "${line%%$TAB*}" "${line#*$TAB}" ;;
-            *)        scan_token "$SURFACE" "$line" ;;
+            *"$TAB"*)
+                t_ms="${line%%$TAB*}"; t_tok="${line#*$TAB}"; t_ch=""
+                case "$t_tok" in
+                    *"$TAB"*) t_ch="${t_tok#*$TAB}"; t_tok="${t_tok%%$TAB*}" ;;
+                esac
+                t_ch="${t_ch%$'\r'}"
+                case "$t_ch" in
+                    ""|uart) scan_token "$t_ms" "$t_tok" ;;
+                    memdump) MEM_TOKENS=$((MEM_TOKENS + 1)) ;;
+                    *) echo "run_full: 알 수 없는 채널 '$t_ch' — 토큰을 건너뜁니다 ($t_ms)" >&2 ;;
+                esac ;;
+            *) scan_token "$SURFACE" "$line" ;;
         esac
     done < "$TOKEN_FILE"
 elif [ "$SURFACE" = "fastboot" ]; then
@@ -336,6 +464,43 @@ else
     for t in "S-BOOT" "Following commands"; do
         scan_token "$SURFACE" "$t"
     done
+fi
+
+# memdump-channel tokens, judged against the merged kernel log in one pass. The
+# provenance gate is the same one: text the machine source contains is text WE wrote.
+# kernel_alive is held to more than a string hit - memdump_observe.py wants a
+# kernel-timestamped line with the task that printed it, and says why when it refuses.
+MEMSCAN=""
+if [ "$MEM_TOKENS" -gt 0 ]; then
+    if [ "$MEMDUMP" = "1" ] && [ -f "$KLOG" ]; then
+        MEMSCAN="$WORKDIR/07_logs/memdump_scan_${RUN_N}.json"
+        python3 "$HERE/memdump_observe.py" scan --tokens "$TOKEN_FILE" --log "$KLOG" \
+            --src-dir "$SRC_DIR" > "$MEMSCAN" 2>/dev/null || { rm -f "$MEMSCAN"; MEMSCAN=""; }
+    elif [ "$MEMDUMP" = "1" ]; then
+        echo "run_full: memdump 관측기가 kernel_${RUN_N}.log 를 만들지 못했습니다 — memdump 토큰 ${MEM_TOKENS} 개는 이 회차에서 관측되지 않았습니다" >&2
+    else
+        echo "run_full: memdump 채널 토큰 ${MEM_TOKENS} 개가 있으나 memdump_plan.json 이 없어 이 칸들은 관측할 수 없습니다 — 도달 불가가 아니라 관측 채널이 없는 것입니다" >&2
+    fi
+fi
+if [ -n "$MEMSCAN" ] && [ -s "$MEMSCAN" ]; then
+    eval "$(python3 - "$MEMSCAN" <<'PYM' 2>/dev/null || true
+import json, shlex, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+print("MEM_REACHED=" + shlex.quote(" ".join(d.get("reached") or [])))
+print("MEM_INJECTED=" + ("true" if d.get("injected") else "false"))
+print("MEM_INJECTED_TOKEN=" + shlex.quote(d.get("injected_token") or ""))
+PYM
+)"
+    for m in ${MEM_REACHED:-}; do
+        case " $REACHED " in *" $m "*) ;; *) REACHED="$REACHED $m";; esac
+    done
+    if [ "${MEM_INJECTED:-false}" = "true" ]; then
+        INJECTED="true"
+        INJECTED_TOKEN="${INJECTED_TOKEN:+$INJECTED_TOKEN, }${MEM_INJECTED_TOKEN:-}"
+    fi
 fi
 
 # Injection is dominant: a contaminated console credits nothing at all.
@@ -398,13 +563,27 @@ STORAGE_TOKEN_JSON="$(fp_json_escape "$STORAGE_TOKEN")"
 # exceptions, so the probe was skipped every time - and `false` was written as
 # though it had been measured. An unmeasured value that reads as a measurement
 # is worse than no value, so a skipped probe now reports null.
-TIMEOUT_BOUND="null"; PROBE_BYTES=-1
+#
+# The kernel channel counts as console too: "a longer run printed more" is as true of
+# the kernel log as of the UART, and a boot whose UART is silent would otherwise never
+# be probed (or always look like a firmware wall).
+TIMEOUT_BOUND="null"; PROBE_BYTES=-1; PROBE_KUNIQ=null
 if [ "$TIMEOUT_PROBE" != "0" ] && [ "$MILESTONE" = "none" ] \
    && [ "$FP_RUN_FAILED" -eq 0 ] && [ -f "$PREV" ]; then
-    if [ "$(fp_prev_stuck "$PREV" "$CSZ")" = "yes" ]; then
+    if [ "$(fp_prev_stuck "$PREV" "$CSZ" "$FP_KUNIQ")" = "yes" ]; then
         PROBE_OUT="$WORKDIR/07_logs/probe_${RUN_N}.txt"
         PROBE_LOG="$TRACE_DIR/probe_${RUN_N}.log"
         rm -f "$PROBE_OUT" "$PROBE_LOG"
+        PROBE_MON=(); PROBE_SOCK=""
+        PROBE_KLOG="$WORKDIR/07_logs/kernel_probe_${RUN_N}.log"
+        PROBE_SNAPS="$TRACE_DIR/memdump_probe_${RUN_N}"
+        if [ "$MEMDUMP" = "1" ]; then
+            rm -rf "$PROBE_SNAPS"; rm -f "$PROBE_KLOG"
+            PROBE_SOCK="$(mktemp -u "${TMPDIR:-/tmp}/sboot_mon.XXXXXX")"
+            PROBE_MON=(-monitor "unix:$PROBE_SOCK,server,nowait")
+            start_observer "$PROBE_SOCK" "$PROBE_SNAPS" "$PROBE_KLOG" \
+                "${KSTAT}.probe" "$PROBE_OUT" $((TIMEOUT * PROBE_MULT))
+        fi
         python3 "$HERE/uart_harness.py" \
             --console "$PROBE_OUT" --input-log "${INLOG}.probe" \
             --summary "${INSUM}.probe" \
@@ -414,12 +593,36 @@ if [ "$TIMEOUT_PROBE" != "0" ] && [ "$MILESTONE" = "none" ] \
             -- "$QEMU" \
             -M "$MACHINE" -m "$MEM" -display none -serial stdio \
             -kernel "$CONTAINER" ${MEDIUM_ARGS[@]+"${MEDIUM_ARGS[@]}"} \
+            ${PROBE_MON[@]+"${PROBE_MON[@]}"} \
             -d int,nochain -D "$PROBE_LOG" \
             >/dev/null 2>&1 || true
+        if [ "$MEMDUMP" = "1" ]; then
+            stop_observer
+            rm -f "$PROBE_SOCK"; rm -rf "$PROBE_SNAPS"
+            _SAVE_K="$FP_KLINES $FP_KUNIQ $FP_KLAST"
+            fp_kernel_metrics "$PROBE_KLOG"; PROBE_KUNIQ="$FP_KUNIQ"
+            read -r FP_KLINES FP_KUNIQ FP_KLAST <<< "$_SAVE_K"
+        fi
         if [ -f "$PROBE_OUT" ]; then PROBE_BYTES=$(wc -c < "$PROBE_OUT" | tr -d ' '); else PROBE_BYTES=0; fi
         if [ "$PROBE_BYTES" -gt "$CSZ" ]; then TIMEOUT_BOUND="true"; else TIMEOUT_BOUND="false"; fi
+        if [ "$PROBE_KUNIQ" != "null" ] && [ "$PROBE_KUNIQ" -gt "${FP_KUNIQ/null/0}" ]; then
+            TIMEOUT_BOUND="true"
+        fi
         rm -f "$PROBE_LOG"
     fi
+fi
+
+# --- Guest reset ---------------------------------------------------------------
+# A guest that resets right after the jump leaves no kernel log (the ring is not
+# registered yet) and no UART line: it looks like silence. The machine's own host
+# lines can say otherwise - an access to a reset or watchdog block - and "within N s
+# of kernel_entry" is a claim about timing, so only host lines with a clock count.
+# Which lines mean a reset is data (the plan or REHOST_RESET_PATTERNS), never code.
+RESET_JSON_F=""
+if [ "$HOST_CHANNEL" = "1" ]; then
+    RESET_JSON_F="$WORKDIR/07_logs/reset_${RUN_N}.json"
+    python3 "$HERE/memdump_observe.py" reset-signal --host-log "$HOSTF" --summary "$INSUM" \
+        --plan "$MEMDUMP_PLAN" > "$RESET_JSON_F" 2>/dev/null || { rm -f "$RESET_JSON_F"; RESET_JSON_F=""; }
 fi
 
 INJECTED_TOKEN_JSON="$(fp_json_escape "$INJECTED_TOKEN")"
@@ -475,12 +678,21 @@ cat > "$WORKDIR/fingerprint.json" <<JSON
 }
 JSON
 
+# The channel facts go in afterwards and only when a channel is on, so a round without
+# one writes the fingerprint exactly as before.
+if [ "$HOST_CHANNEL" = "1" ] || [ "$MAX_EXC" -gt 0 ] 2>/dev/null; then
+    fp_add_channels "$WORKDIR/fingerprint.json" "$KSTAT" "${MEMSCAN:-}" "$HOST_LINES" \
+        "${RESET_JSON_F:-}" "$TRACE_STATS" "$INSUM" "$PROBE_KUNIQ" "$MEMDUMP" "${HOST_MOVED:-0}"
+fi
+
 python3 "$HERE/record.py" "$WORKDIR" metric \
     phase=Run round="${RUN_N}" event=run_end timer="run_${RUN_N}" \
     exceptions="${EXC}" console_bytes="${CSZ}" console_uniq="${CUNIQ}" \
     origin_far="${FP_ORIGIN_FAR}" origin_elr="${FP_ORIGIN_ELR}" \
     milestone="${MILESTONE}" injected="${INJECTED}" \
-    run_failed="$([ "$FP_RUN_FAILED" -eq 1 ] && echo true || echo false)" >/dev/null 2>&1 || true
+    run_failed="$([ "$FP_RUN_FAILED" -eq 1 ] && echo true || echo false)" \
+    $([ "$MEMDUMP" = "1" ] && echo "kernel_lines=${FP_KLINES} kernel_uniq=${FP_KUNIQ} kernel_last=${FP_KLAST}") \
+    >/dev/null 2>&1 || true
 
 if [ "$INJECTED" = "true" ]; then
     echo "★ 출처 게이트: '${INJECTED_TOKEN}' 문자열이 머신 소스에 있습니다 — 우리가 찍은 것이므로 도달로 인정하지 않습니다." >&2
@@ -489,7 +701,9 @@ if [ "$FP_RUN_FAILED" -eq 1 ]; then
     echo "★ 실행 실패: ${FP_RUN_ERROR}" >&2
 fi
 if [ "$TIMEOUT_BOUND" = "true" ]; then
-    echo "★ 타임아웃 한계: ${TIMEOUT}s 로는 끊겼지만 $((TIMEOUT * PROBE_MULT))s 에서는 콘솔이 더 나왔습니다 (${CSZ}B → ${PROBE_BYTES}B). 펌웨어 정지점이 아니라 실행 시간이 벽입니다." >&2
+    PROBE_DETAIL="${CSZ}B → ${PROBE_BYTES}B"
+    [ "$PROBE_KUNIQ" != "null" ] && PROBE_DETAIL="$PROBE_DETAIL, 커널 로그 고유 줄 ${FP_KUNIQ} → ${PROBE_KUNIQ}"
+    echo "★ 타임아웃 한계: ${TIMEOUT}s 로는 끊겼지만 $((TIMEOUT * PROBE_MULT))s 에서는 콘솔이 더 나왔습니다 (${PROBE_DETAIL}). 펌웨어 정지점이 아니라 실행 시간이 벽입니다." >&2
 fi
 if [ "$FP_INPUT_STARVED" = "true" ]; then
     echo "★ 입력 굶음: 펌웨어가 콘솔을 ${FP_RX_POLLS} 회 폴링했는데 우리 바이트를 한 번도 읽지 않았습니다 (${INSUM}). 하니스 문제이며 펌웨어 정지점이 아닙니다." >&2
@@ -523,3 +737,10 @@ echo "input_starved=$FP_INPUT_STARVED"
 echo "rx_reported=$FP_RX_REPORTED"
 echo "rx_served=$FP_RX_SERVED"
 echo "rx_polls=$FP_RX_POLLS"
+if [ "$HOST_CHANNEL" = "1" ]; then
+    echo "kernel_log=$KLOG"
+    echo "kernel_lines=$FP_KLINES"
+    echo "kernel_uniq=$FP_KUNIQ"
+    echo "kernel_last_time=$FP_KLAST"
+    echo "host_lines=$HOST_LINES"
+fi

@@ -61,6 +61,16 @@ stop = load(stop_path, {})
 gate = fp.get("source_gate") or {}
 origin = fp.get("origin") or {}
 inp = fp.get("input") or {}
+chan = fp.get("channels") or {}
+kern = fp.get("kernel") or {}
+
+# What kernel_alive rests on. A memory-dump hit carries its own evidence (kernel time,
+# the task that printed it, whether the banner was seen). A UART-only rung is the
+# older string match and says so: nothing about it was held to a kernel timestamp.
+alive_evidence = kern.get("alive_evidence")
+if alive_evidence is None and "kernel_alive" in (fp.get("milestones_reached") or []):
+    alive_evidence = {"channel": "uart",
+                      "note": "UART 콘솔 토큰 일치 — 커널 시각·태스크 접두는 검증하지 않음"}
 observation = {
     "round": int(run_n),
     "goal": goal,
@@ -124,6 +134,27 @@ observation = {
     "summary": fp.get("summary", ""),
     "trace": fp.get("trace", ""),
 
+    # Observation channels. The UART is not the only voice a guest has: with a memory
+    # dump the kernel log arrives on its own channel, and QEMU's own diagnostics are
+    # kept apart from both. A channel that is off reads 0, not "unknown".
+    "channels": {
+        "uart_bytes": chan.get("uart_bytes", fp.get("console_bytes", 0)),
+        "kernel_lines": chan.get("kernel_lines", 0),
+        "host_lines": chan.get("host_lines", 0),
+    },
+    # null: no evidence. An object: which line, from which channel, at which kernel time.
+    "kernel_alive_evidence": alive_evidence,
+    # The guest touched its reset/watchdog block right after the jump (host-line
+    # patterns, see memdump_observe.py reset-signal). False also when nothing was configured.
+    "guest_reset_signal": bool(fp.get("guest_reset_signal", False)),
+    "guest_reset": fp.get("guest_reset"),
+    # Depth of the kernel channel; null when the channel is off or the log is empty.
+    "kernel_last_time": kern.get("last_time"),
+    "kernel_uniq": kern.get("uniq"),
+    "kernel": kern or None,
+    # The run was cut short by the exception threshold (MAX_EXCEPTIONS), not by its timeout.
+    "early_exit": fp.get("early_exit"),
+
     # deterministic stop conditions - copied verbatim, never re-derived
     "stop": bool(stop.get("stop", False)),
     "stop_reason": stop.get("stop_reason"),
@@ -134,6 +165,9 @@ observation = {
     "suspect_prior_bypass": bool(stop.get("suspect_prior_bypass", False)),
     "best_milestone": stop.get("best_milestone"),
     "best_progress": stop.get("best_progress", {}),
+    # The kernel log went deeper than it ever had: the boot is moving even when the
+    # UART fingerprint is constant, so this is not a stall.
+    "kernel_moving": bool(stop.get("kernel_moving", False)),
     "tried_changes": stop.get("tried_changes", []),
     # changes applied that moved nothing - the signal that the diagnosis is at
     # the wrong layer, which is the supervisor's judgement to make

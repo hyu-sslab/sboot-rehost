@@ -19,6 +19,9 @@
 # The originating exception - the FIRST `Taking exception` block - is stable and
 # is the actual stop point. Everything here exists to extract it.
 
+# Where the helper scripts live, whoever sourced this file.
+FP_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # fp_origin <trace_log> <block_out>
 #   Writes the first exception block to <block_out> and sets:
 #     FP_ORIGIN_TYPE  exception name, e.g. "Data Abort"
@@ -115,7 +118,30 @@ fp_run_verdict() {
     return 0
 }
 
-# fp_prev_stuck <prev_fingerprint_json> <console_bytes>  -> echoes yes|no
+# fp_kernel_metrics <kernel_log>
+#   Sets FP_KLINES / FP_KUNIQ / FP_KLAST: how deep the kernel channel got.
+#   Lines, DISTINCT texts (a poll that repeats one message for every timestamp is not
+#   depth - the same reason the UART counts distinct lines, not bytes) and the last
+#   kernel time. All "null" when there is no log to measure.
+fp_kernel_metrics() {
+    local klog="$1"
+    FP_KLINES=null; FP_KUNIQ=null; FP_KLAST=null
+    [ -f "$klog" ] || return 0
+    eval "$(python3 "$FP_LIB_DIR/memdump_observe.py" metrics --log "$klog" 2>/dev/null \
+        | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+def n(v):
+    return "null" if v is None else str(v)
+print("FP_KLINES=%s FP_KUNIQ=%s FP_KLAST=%s" % (n(d.get("lines")), n(d.get("uniq")), n(d.get("last_time"))))
+' 2>/dev/null || true)"
+    return 0
+}
+
+# fp_prev_stuck <prev_fingerprint_json> <console_bytes> [kernel_uniq]  -> echoes yes|no
 #
 # "The previous round ended at exactly this console size." That is the signature
 # of a boot that has not moved, and the only case where spending one longer run
@@ -125,16 +151,99 @@ fp_run_verdict() {
 # size for rounds while its trace still carries a handful of exceptions - the
 # S921N run did exactly that for five rounds at 82,639 bytes with 8/8/8/5/2 - and
 # that extra condition skipped the probe on precisely the rounds it was for.
+#
+# With a kernel channel the UART can stand still while the kernel moves, so the
+# console size alone says nothing: when the kernel's distinct-line count grew by
+# more than a tenth since the previous round the boot is not stuck.
 fp_prev_stuck() {
-    local prev="$1" csz="$2"
+    local prev="$1" csz="$2" kuniq="${3:-}"
     [ -f "$prev" ] || { echo no; return 0; }
-    python3 - "$prev" "$csz" <<'PY' 2>/dev/null || echo no
+    python3 - "$prev" "$csz" "$kuniq" <<'PY' 2>/dev/null || echo no
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
     print("no"); raise SystemExit
-print("yes" if int(d.get("console_bytes", -1)) == int(sys.argv[2]) else "no")
+same = int(d.get("console_bytes", -1)) == int(sys.argv[2])
+try:
+    before = (d.get("kernel") or {}).get("uniq")
+    now = int(sys.argv[3]) if sys.argv[3] not in ("", "null") else None
+    if same and before is not None and now is not None and now > int(before) * 1.1:
+        same = False
+except (TypeError, ValueError):
+    pass
+print("yes" if same else "no")
+PY
+}
+
+# fp_add_channels <fingerprint.json> <memdump_stats.json> <memdump_scan.json> <host_lines> \
+#                 <reset.json> <trace_stats.json> <input_summary.json> \
+#                 [probe_kernel_uniq] [plan_on 0|1] [host_lines_moved_out_of_console]
+#   Adds the channel facts to a fingerprint that was already written. Runs only when a
+#   channel is on, so a round without one leaves the fingerprint byte-for-byte as it was.
+#
+#     channels            {uart_bytes, kernel_lines, host_lines}
+#     kernel              depth of the kernel channel + the evidence kernel_alive rests on
+#     guest_reset_signal  the guest reset right after the jump (host-line patterns)
+#     early_exit          the run was ended by the exception threshold
+fp_add_channels() {
+    python3 - "$@" <<'PY' 2>/dev/null || true
+import json, sys
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+fp_path, kstat_p, scan_p, host_lines, reset_p, trace_p, insum_p = sys.argv[1:8]
+probe_uniq = sys.argv[8] if len(sys.argv) > 8 else ""
+plan_on = (sys.argv[9] if len(sys.argv) > 9 else "0") == "1"
+host_moved = int(sys.argv[10]) if len(sys.argv) > 10 and sys.argv[10].isdigit() else 0
+fp = load(fp_path)
+if not fp:
+    sys.exit(0)
+kstat, scan, reset = load(kstat_p), load(scan_p), load(reset_p)
+trace, insum = load(trace_p), load(insum_p)
+fp["channels"] = {
+    "uart_bytes": fp.get("console_bytes", 0),
+    "kernel_lines": kstat.get("lines", 0) if kstat else 0,
+    "host_lines": int(host_lines or 0),
+    # host lines that had reached the console file and were moved out of it
+    "host_lines_moved": host_moved,
+}
+fp["kernel"] = {
+    "plan": plan_on,                      # a plan existed; enabled=false then means the observer produced nothing
+    "enabled": bool(kstat),
+    "lines": kstat.get("lines") if kstat else None,
+    "uniq": kstat.get("uniq") if kstat else None,
+    "first_time": kstat.get("first_time") if kstat else None,
+    "last_time": kstat.get("last_time") if kstat else None,
+    "snapshots": kstat.get("snapshots") if kstat else None,
+    "overruns": kstat.get("overruns") if kstat else None,
+    "gaps": kstat.get("gaps") if kstat else None,
+    "started": kstat.get("started") if kstat else None,
+    "ended": kstat.get("ended") if kstat else None,
+    "region": kstat.get("region") if kstat else None,
+    "banner_seen": scan.get("banner_seen") if scan else None,
+    # Evidence is reported only for a rung that was actually credited: a round the
+    # provenance gate voided (injected) keeps nothing, even if the log held the line.
+    "alive_evidence": (scan.get("alive_evidence") if scan
+                       and "kernel_alive" in (fp.get("milestones_reached") or []) else None),
+    "alive_withheld": bool(scan and scan.get("alive_evidence")
+                           and "kernel_alive" not in (fp.get("milestones_reached") or [])),
+    "alive_rejected": (scan.get("hits") or {}).get("kernel_alive_rejected") if scan else None,
+    "probe_uniq": int(probe_uniq) if probe_uniq not in ("", "null") else None,
+    "stats": kstat_p if kstat else "",
+    "scan": scan_p if scan else "",
+}
+fp["guest_reset_signal"] = bool(reset.get("signal"))
+fp["guest_reset"] = reset or None
+fp["early_exit"] = trace.get("early_exit") or (
+    {"reason": insum.get("early_exit")} if insum.get("early_exit") else None)
+with open(fp_path, "w", encoding="utf-8") as fh:
+    json.dump(fp, fh, ensure_ascii=False, indent=2)
 PY
 }
 

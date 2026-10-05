@@ -41,10 +41,21 @@ the later command under a hundred empty command lines. When they are absent -
 an older machine, or one built before the counters existed - it falls back to
 "the console went quiet, so the firmware is probably blocked on a poll".
 
+Observation side channels (all optional; without them nothing here changes):
+  --host-log FILE    copy QEMU's own diagnostic lines ("qemu-system-*: ...") from stderr
+                     into FILE with a wall-clock epoch in front. They are the host
+                     speaking, never guest evidence - kept apart so they can be timed.
+  --mark NAME=TOKEN  record the wall-clock at which TOKEN first appears on the console
+                     (repeatable); lands in the summary as marks.NAME.epoch. This is how
+                     "N seconds after kernel_entry" gets a clock without a second reader.
+  --stop-file FILE   end the run as soon as FILE exists (trace_filter.py creates it when
+                     the exception count passes its limit). A normal end, rc 124.
+
 Usage:
   uart_harness.py --console <file> --input-log <file> [--plan <json>]
                   [--summary <json>] [--timeout N] [--cmd help]
                   [--prompt-token STR] [--surface shell|fastboot]
+                  [--host-log FILE] [--mark NAME=TOKEN ...] [--stop-file FILE]
                   -- <qemu> <args...>
 
 The QEMU command must NOT carry -serial: this attaches the guest console to the
@@ -74,6 +85,10 @@ MAX_REFILLS = 40            # bound on how much we may pour in; reported when hi
 # collide with them in verify.py item 3.
 RX_REPORT = re.compile(
     r"REHOST-RX\s+s=(\d+)\s+e=(\d+)\s+p=(\d+)\s+q=(\d+)")
+# QEMU's own diagnostics ("qemu-system-aarch64: info: ..."). Anything the machine
+# explains about itself arrives like this, on stderr, and none of it is guest output.
+HOST_LINE = re.compile(r"^qemu-system-[\w-]+: ")
+MARK_WINDOW = 4096          # console tail searched for a mark token on each newline
 
 
 def load_plan(path):
@@ -145,6 +160,20 @@ class Guest:
         self.rx_polls = None
         self.rx_pending = None
         self.rx_reports = 0
+        # Optional observation side channels, set by main() before the readers start.
+        self.t0 = time.time()
+        self.host_log = None             # open file or None
+        self.host_lines = 0
+        self.marks = {}                  # name -> {"token": bytes, "epoch": float|None}
+
+    def check_marks(self):
+        """Stamp the first time each mark token shows on the console (lock held)."""
+        for spec in self.marks.values():
+            if spec["epoch"] is None:
+                at = self.seen.find(spec["token"],
+                                    max(0, len(self.seen) - MARK_WINDOW - len(spec["token"])))
+                if at >= 0:
+                    spec["epoch"] = time.time()
 
     def start_readers(self, console_file):
         threading.Thread(target=self._pump_stdout, args=(console_file,),
@@ -162,6 +191,8 @@ class Guest:
                 self.console_len += 1
                 if len(self.seen) > 65536:      # only the tail is ever matched
                     del self.seen[:32768]
+                if chunk == b"\n" and self.marks:
+                    self.check_marks()
 
     def _pump_stderr(self):
         """Parse the RX report, then pass every line through untouched.
@@ -172,7 +203,12 @@ class Guest:
         how a run that never began gets diagnosed.
         """
         for raw in self.proc.stderr:
-            match = RX_REPORT.search(raw.decode("utf-8", errors="replace"))
+            text = raw.decode("utf-8", errors="replace")
+            if self.host_log is not None and HOST_LINE.match(text):
+                self.host_log.write(f"{time.time():.6f} {text.rstrip(chr(10))}\n")
+                self.host_log.flush()
+                self.host_lines += 1
+            match = RX_REPORT.search(text)
             if match:
                 with self.lock:
                     (self.rx_served, self.rx_empty,
@@ -216,6 +252,12 @@ def main():
                         help="console text meaning the surface is up; when seen, "
                              "the harness stops interrupting and sends the command")
     parser.add_argument("--surface", default="shell")
+    parser.add_argument("--host-log", default=None,
+                        help="copy QEMU's diagnostic lines here, each with a wall-clock epoch")
+    parser.add_argument("--mark", action="append", default=[], metavar="NAME=TOKEN",
+                        help="record when TOKEN first appears on the console")
+    parser.add_argument("--stop-file", default=None,
+                        help="end the run as soon as this file exists")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
@@ -238,6 +280,12 @@ def main():
     inlog.flush()
 
     guest = Guest(qemu)
+    if args.host_log:
+        guest.host_log = open(args.host_log, "w", encoding="utf-8")
+    for spec in args.mark:
+        name, _, token = spec.partition("=")
+        if name and token:
+            guest.marks.setdefault(name, {"token": token.encode(), "epoch": None})
     guest.start_readers(console)
 
     sent_bytes = 0
@@ -274,6 +322,7 @@ def main():
     last_console_change = started
     last_reports_seen = 0
     rc = None
+    early_exit = None
 
     # Prime immediately: a gate that opens early is the case a first shot at t=0
     # is for, and the buffer holds the bytes until something reads them.
@@ -285,8 +334,14 @@ def main():
         rc = guest.proc.poll()
         if rc is not None:
             break
+        if args.stop_file and os.path.exists(args.stop_file):
+            early_exit = "stop_file"
+            break
 
         now = time.time()
+        if guest.marks:
+            with guest.lock:
+                guest.check_marks()
         snap = guest.snapshot()
         if snap["console_len"] != last_console_len:
             last_console_len = snap["console_len"]
@@ -341,7 +396,12 @@ def main():
         rc = 124                      # the normal end of a round
 
     time.sleep(0.2)                   # let the reader threads drain the pipes
+    with guest.lock:
+        if guest.marks:
+            guest.check_marks()
     console.close()
+    if guest.host_log is not None:
+        guest.host_log.close()
 
     snap = guest.snapshot()
     summary = {
@@ -377,6 +437,19 @@ def main():
     summary["input_starved"] = bool(
         snap["have_reports"] and (snap["polls"] or 0) > 0 and (snap["served"] or 0) == 0)
     summary["input_offered"] = sent_bytes > 0
+    # Side-channel fields appear only when asked for, so a run without them writes
+    # the same summary it always did.
+    if guest.marks:
+        summary["marks"] = {
+            name: {"token": spec["token"].decode("utf-8", "replace"),
+                   "epoch": spec["epoch"],
+                   "elapsed_s": (round(spec["epoch"] - started, 3)
+                                 if spec["epoch"] is not None else None)}
+            for name, spec in guest.marks.items()}
+    if args.host_log:
+        summary["host_lines"] = guest.host_lines
+    if args.stop_file:
+        summary["early_exit"] = early_exit
 
     with open(summary_path, "w", encoding="utf-8") as fh:
         json.dump(summary, fh, ensure_ascii=False, indent=2)
@@ -386,6 +459,8 @@ def main():
     if snap["have_reports"]:
         inlog.write(f", 펌웨어가 읽은 바이트={snap['served']} "
                     f"(폴링 {snap['polls']}, 남은 {snap['pending']})")
+    if early_exit:
+        inlog.write(f", 조기 종료: {early_exit}")
     inlog.write("\n")
     inlog.close()
 
