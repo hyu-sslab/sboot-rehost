@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 . "$(dirname "$0")/wsl_bridge.sh"
 # setup_env.sh — sboot-rehost 의 의존성 자동 설치
-# /sboot-rehost:init 이 호출. 사용자 동의 후만 실행.
+# /sboot-rehost:init 이 호출. 사용자가 init 을 직접 부른 것이 동의이며, 실행 중 질문은 없다.
 # 소요: 약 18 분 (대부분 QEMU 빌드)
 #
 # Usage: setup_env.sh [--dry-run] [--replace-unmarked]
-#   --dry-run           설치하지 않고 무엇을 할지(JSON)만 출력한다. 막히면 종료코드 4.
+#   --dry-run           설치하지 않고 무엇을 할지(JSON)만 출력한다. 막히면 종료코드 4 또는 7.
 #   --replace-unmarked  표지 없는 QEMU 트리를 지우지 않고 옆으로 옮긴 뒤 새로 만든다.
 #
 # 환경 매니페스트 (env_manifest.json = 요구, ~/.sboot/env.json = 현재)
@@ -26,8 +26,19 @@
 # Build 에서 적용하고 그때 건드린 파일은 .sboot_touched 에 기록된다 (qemu_tree.sh).
 # 그 되돌림의 원본이 되도록 소스 tarball 은 트리 옆에 둔다.
 #
+# sudo 사전 점검 (apt 가 실제로 필요할 때만)
+# -----------------------------------------------------------------
+# init 은 백그라운드로 돈다. sudo 가 비밀번호를 요구하면 apt-get 은 대답할 사람 없이 영원히
+# 기다리고, 사용자는 18 분 동안 "설치 중"이라고 믿게 된다. 그래서 무엇이든 설치하거나 지우기
+# 전에, root 가 아니면 `sudo -n true` (비밀번호를 묻지 않는 시험)를 먼저 해 본다. 실패하면
+# 아무것도 설치·삭제하지 않고 종료코드 7 로 멈추며, 사용자가 터미널에서 한 번 실행할
+# 명령을 그대로 출력한다. 그 뒤 init 을 다시 부르면 이어서 진행한다 (이미 설치된 apt
+# 패키지는 dpkg-query 로 가려 sudo 없이 건너뛴다). --dry-run 도 같은 점검을 하므로
+# 백그라운드를 띄우기 전에 알 수 있다.
+#
 # 종료코드: 0 완료 · 2 사용법/매니페스트 · 4 표지 없는 트리 때문에 중단 · 5 pip 최소 버전 미달
 #           · 6 빌드 산출물이 요구 버전이 아님
+#           · 7 apt 설치가 필요한데 sudo 가 비밀번호 없이 동작하지 않음 (BLOCKED_ENV)
 
 set -e
 
@@ -84,6 +95,39 @@ case "$ENV_STATUS" in
     *)          ACTION=fresh ;;
 esac
 
+# ---- 0a) apt 가 실제로 필요한가, 필요하다면 sudo 를 비밀번호 없이 쓸 수 있는가 ----
+# 이 목록이 설치 단계와 사전 점검의 단일 출처다 (커널/DTB: dtc=fdtdump, flex/bison=QEMU dtc).
+APT_PKGS=(build-essential ninja-build pkg-config
+    libglib2.0-dev libpixman-1-dev libslirp-dev
+    python3 python3-pip python3-venv
+    socat unzip wget curl tar lz4 file
+    android-sdk-libsparse-utils
+    flex bison device-tree-compiler)
+APT_MISSING=(); APT_KNOWN=0
+if command -v dpkg-query >/dev/null 2>&1; then
+    APT_KNOWN=1
+    for pkg in "${APT_PKGS[@]}"; do
+        case "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" in
+            "install ok installed") ;;
+            *) APT_MISSING+=("$pkg") ;;
+        esac
+    done
+else
+    APT_MISSING=("${APT_PKGS[@]}")      # 가려낼 수 없으면 필요하다고 본다
+fi
+SUDO=""; SUDO_STATE=not_needed; SUDO_WHY=""
+if [ "${#APT_MISSING[@]}" -gt 0 ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        SUDO_STATE=root
+    elif ! command -v sudo >/dev/null 2>&1; then
+        SUDO_STATE=unavailable; SUDO_WHY="sudo 명령이 없습니다"
+    elif sudo -n true </dev/null >/dev/null 2>&1; then
+        SUDO=sudo; SUDO_STATE=passwordless
+    else
+        SUDO_STATE=unavailable; SUDO_WHY="sudo 가 비밀번호를 요구합니다 (sudo -n true 실패)"
+    fi
+fi
+
 # 이전 env.json 이 우리 것이면 그때 init 이 설치한 pip 목록을 먼저 읽어 둔다. 재구축은 낡은
 # env.json 을 지우므로, 나중에 읽으면 "무엇을 우리가 설치했는지"가 사라져 --clean 이 모른다.
 PREV_PIP="$(python3 - "$STATE" <<'PY'
@@ -98,12 +142,16 @@ PY
 )"
 
 report_plan() {
-    python3 - "$ACTION" "$ENV_STATUS" "$ENV_REASON" "$QEMU_DIR" "$ENV_REVISION" "$QEMU_VERSION" <<'PY'
+    python3 - "$ACTION" "$ENV_STATUS" "$ENV_REASON" "$QEMU_DIR" "$ENV_REVISION" "$QEMU_VERSION" \
+        "$SUDO_STATE" "$APT_KNOWN" ${APT_MISSING[@]+"${APT_MISSING[@]}"} <<'PY'
 import json, sys
-action, status, reason, qdir, rev, ver = sys.argv[1:7]
+action, status, reason, qdir, rev, ver, sudo_state, known = sys.argv[1:9]
+missing = sys.argv[9:]
 print(json.dumps({"action": action, "env_status": status, "reason": reason, "qemu_dir": qdir,
                   "required": {"env_revision": int(rev), "qemu_version": ver},
-                  "rebuild_minutes": 0 if action == "reuse" else 18}, ensure_ascii=False))
+                  "rebuild_minutes": 0 if action == "reuse" else 18,
+                  "apt": {"needed": bool(missing), "checked": known == "1",
+                          "missing": missing, "sudo": sudo_state}}, ensure_ascii=False))
 PY
 }
 
@@ -118,6 +166,22 @@ if [ "$ACTION" = "blocked_unmarked" ]; then
         echo "  - 옮긴 트리는 $QEMU_DIR.unmarked.<시각> 에 그대로 남습니다."
     } >&2
     exit 4
+fi
+if [ "$SUDO_STATE" = "unavailable" ]; then
+    # 설치도 삭제도 시작하기 전에 멈춘다. 백그라운드에서는 비밀번호에 답할 사람이 없다.
+    report_plan
+    {
+        echo
+        echo "BLOCKED_ENV: apt 패키지를 설치해야 하는데 ${SUDO_WHY}."
+        echo "  init 은 백그라운드로 돌아 비밀번호를 물을 수 없습니다. 그래서 아무것도 설치하거나"
+        echo "  지우지 않고 여기서 멈춥니다 (종료코드 7). 터미널에서 한 번만 실행한 뒤 init 을 다시 부르세요:"
+        echo "    1) 필요한 apt 패키지를 직접 설치 (이미 설치된 것은 다음 실행에서 건너뜁니다):"
+        echo "         sudo apt-get update && sudo apt-get install -y ${APT_MISSING[*]}"
+        echo "    2) 또는 sudo 가 비밀번호 없이 동작하게 한 뒤 다시 init (sudo 설정에 따라 다른"
+        echo "       터미널에는 적용되지 않을 수 있으니 1) 이 확실합니다):  sudo -v"
+        echo "  다시 /sboot-rehost:init 을 부르면 이어서 진행합니다."
+    } >&2
+    exit 7
 fi
 if [ "$DRY" -eq 1 ]; then
     report_plan
@@ -134,15 +198,13 @@ echo "============================================================"
 if [ -n "$ENV_REASON" ]; then echo "환경 판정: $ENV_STATUS — $ENV_REASON"; fi
 
 # ---- 1) apt ----
-echo "=== [1/3] apt 패키지 설치 (sudo 필요) ==="
-sudo apt-get update
-sudo apt-get install -y \
-    build-essential ninja-build pkg-config \
-    libglib2.0-dev libpixman-1-dev libslirp-dev \
-    python3 python3-pip python3-venv \
-    socat unzip wget curl tar lz4 file \
-    android-sdk-libsparse-utils \
-    flex bison device-tree-compiler   # 커널/DTB (dtc=fdtdump, flex/bison=QEMU dtc)
+if [ "${#APT_MISSING[@]}" -eq 0 ]; then
+    echo "=== [1/3] apt 패키지: 모두 설치되어 있음 (sudo 불필요) ==="
+else
+    echo "=== [1/3] apt 패키지 설치 (${SUDO_STATE}) ==="
+    $SUDO apt-get update
+    $SUDO apt-get install -y "${APT_MISSING[@]}"
+fi
 # rootfs 단계(dm-linear/모듈 로드)는 aarch64 크로스툴체인이 추가로 필요 —
 # 무루트 확보는 worked example 의 get_xtool.sh (공식 Ubuntu .deb apt-get download) 참고.
 

@@ -2,7 +2,7 @@
 # tests/parts/init_clean.sh - init 정리: 층별 삭제, 환경 매니페스트, QEMU 트리 복원.
 #
 # 진짜 빌드도 네트워크도 쓰지 않는다. 임시 HOME 과 가짜 캐시·레지스트리·QEMU 트리,
-# 가짜 sudo/apt-get/pip3/ninja/curl 로 전부 격리한다. 플러그인은 임시 폴더로 복사해 쓴다
+# 가짜 sudo/apt-get/dpkg-query/pip3/ninja/curl 로 전부 격리한다. 플러그인은 임시 폴더로 복사해 쓴다
 # (purge_cache.sh 가 플러그인 트리의 __pycache__ 를 지우므로 실제 저장소를 건드리지 않게).
 #
 # 단독 실행: bash tests/parts/init_clean.sh
@@ -81,8 +81,31 @@ case "\$1" in
 esac
 exit 0
 EOF
-printf '#!/usr/bin/env bash\nexec "$@"\n' > "$IC/bin/sudo"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$IC/bin/apt-get"
+# 가짜 sudo: 기본은 비밀번호 없이 통과(예전과 같음). FAKE_SUDO_PASSWORD=1 이면 비밀번호가 필요한
+# 상태를 흉내 낸다 - `sudo -n` 은 진짜처럼 즉시 실패하고, -n 없이 불리면(= 백그라운드에서 비밀번호를
+# 기다리게 될 호출) PROMPTED 를 남기고 실패시켜 시험이 멈추지 않게 한다. 모든 호출은 sudo.log 에 남긴다.
+cat > "$IC/bin/sudo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$IC/sudo.log"
+if [ -n "\${FAKE_SUDO_PASSWORD:-}" ]; then
+  [ "\$1" = "-n" ] && { echo "sudo: a password is required" >&2; exit 1; }
+  echo "PROMPTED" >> "$IC/sudo.log"; exit 1
+fi
+[ "\$1" = "-n" ] && shift
+exec "\$@"
+EOF
+# 가짜 apt-get 은 부르는 대로 기록한다 (설치가 시작됐는지 보려고)
+cat > "$IC/bin/apt-get" <<EOF
+#!/usr/bin/env bash
+echo "\$@" >> "$IC/apt.log"
+exit 0
+EOF
+# 가짜 dpkg-query: 기본은 "설치 안 됨"(예전과 같은 흐름). FAKE_APT_INSTALLED=1 이면 전부 설치됨.
+cat > "$IC/bin/dpkg-query" <<EOF
+#!/usr/bin/env bash
+[ -n "\${FAKE_APT_INSTALLED:-}" ] && { printf 'install ok installed'; exit 0; }
+echo "dpkg-query: no packages found matching the given name" >&2; exit 1
+EOF
 cat > "$IC/bin/ninja" <<'EOF'
 #!/usr/bin/env bash
 printf '#!/bin/sh\necho "QEMU emulator version 10.2.2"\n' > qemu-system-aarch64
@@ -525,6 +548,63 @@ chk "  그 환경은 env.json 으로 기록되지 않음"                   "$(i
 mv "$IC/bin/pip3.bak" "$IC/bin/pip3"; rm -rf "$IC/site/capstone-4.0.0.dist-info" "$IC/site/capstone.py"
 
 # =============================================================================
+printf '\n\033[1m-- M. sudo 사전 점검: 비밀번호가 필요하면 설치·삭제 전에 멈춘다 (I1) --\033[0m\n'
+# init 은 백그라운드로 돈다. 비밀번호를 기다리는 sudo 는 18 분 동안 아무에게도 안 보인 채 멈춘다.
+ic_zero() { wc -c < "$1" | tr -d ' '; }
+ic_reset_logs() { : > "$IC/pip.log"; : > "$IC/curl.log"; : > "$IC/apt.log"; : > "$IC/sudo.log"; }
+ic_fresh_pip() { rm -f "$IC/site/capstone.py"; rm -rf "$IC/site/capstone-5.0.9.dist-info"; }
+
+# M1. 비밀번호가 필요하고 apt 패키지가 필요하다 -> 아무것도 하지 않고 종료코드 7
+ic_home su_nosudo
+ic_tree "$IC_BR" "$IC_VER" "$IC_OLD" built 1; ic_envjson "$IC_ENV" "$IC_OLD" "$IC_VER" sboot-rehost '["capstone"]'
+ic_tarball "$IC_BR" "$IC_VER" 1
+ic_fresh_pip; ic_reset_logs
+ICS1="$(ic_snap "$IC_BR")$(cksum < "$IC_ENV")"
+ic env FAKE_SUDO_PASSWORD=1 CURL_FORBID=1 bash "$IC_PLUG/scripts/setup_env.sh" >"$IC/nosudo.out" 2>"$IC/nosudo.err"; ICRC=$?
+chk "비밀번호가 필요한 sudo 면 종료코드 7 로 멈춘다 (멈춰 있지 않고)"  "$ICRC" "7"
+chk "  BLOCKED_ENV 와 사용자가 실행할 apt-get 명령을 그대로 안내" \
+    "$(grep -c 'BLOCKED_ENV' "$IC/nosudo.err")$(grep -c 'sudo apt-get update && sudo apt-get install -y build-essential' "$IC/nosudo.err")$(grep -c '/sboot-rehost:init' "$IC/nosudo.err")" "111"
+chk "  sudo 는 -n true 시험만 불렸고 비밀번호를 기다리는 호출이 없음" \
+    "$(sort -u "$IC/sudo.log" | tr '\n' '|')" "-n true|"
+chk "  apt-get 도 pip 도 내려받기도 시작하지 않음" \
+    "$(ic_zero "$IC/apt.log")/$(ic_zero "$IC/pip.log")/$(ic_zero "$IC/curl.log")" "0/0/0"
+chk "  낡은 QEMU 트리·env.json·tarball 을 지우지 않음 (재구축 전에 멈춤)" "$(ic_snap "$IC_BR")$(cksum < "$IC_ENV")" "$ICS1"
+chk "  계획 JSON 은 stdout 에: 재구축 예정이고 sudo 가 막힘" \
+    "$(ic_jv '(j["action"], j["apt"]["needed"], j["apt"]["sudo"], "build-essential" in j["apt"]["missing"])' < "$IC/nosudo.out")" "('rebuild', True, 'unavailable', True)"
+chk "  멈춤은 이어 가는 길을 남김: 다시 부르면 재구축 계획이 그대로 (표지 있는 트리 보존)" \
+    "$(ic_plan | ic_jv 'j["action"]')" "rebuild"
+
+# M2. --dry-run 도 같은 점검: 백그라운드를 띄우기 전에 알 수 있다
+ic_reset_logs
+ic env FAKE_SUDO_PASSWORD=1 bash "$IC_PLUG/scripts/setup_env.sh" --dry-run >"$IC/nosudo2.out" 2>/dev/null; ICRC=$?
+chk "--dry-run 도 sudo 가 막히면 종료코드 7 과 계획 JSON" "$ICRC $(ic_jv 'j["apt"]["sudo"]' < "$IC/nosudo2.out")" "7 unavailable"
+ic env bash "$IC_PLUG/scripts/setup_env.sh" --dry-run >"$IC/okdry.out" 2>/dev/null; ICRC=$?
+chk "  sudo 가 비밀번호 없이 되면 --dry-run 은 0 이고 passwordless 로 보고" \
+    "$ICRC $(ic_jv 'j["apt"]["sudo"]' < "$IC/okdry.out")" "0 passwordless"
+chk "  그 점검은 sudo -n true 만 부르고 설치하지 않음" \
+    "$(sort -u "$IC/sudo.log" | tr '\n' '|')/$(ic_zero "$IC/apt.log")" "-n true|/0"
+
+# M3. apt 패키지가 이미 다 있으면 sudo 가 필요 없다 -> 비밀번호가 필요한 sudo 여도 끝까지 간다
+ic_home su_aptok
+mkdir -p "$IC_BR"; cp "$IC/qemu-$IC_VER.tar.xz" "$IC_BR/"
+ic_fresh_pip; ic_reset_logs
+ic env FAKE_SUDO_PASSWORD=1 FAKE_APT_INSTALLED=1 bash "$IC_PLUG/scripts/setup_env.sh" --dry-run >"$IC/aptok.out" 2>/dev/null; ICRC=$?
+chk "apt 패키지가 모두 설치돼 있으면 sudo 를 시험하지도 않는다 (dry-run 0)" \
+    "$ICRC $(ic_jv '(j["apt"]["needed"], j["apt"]["sudo"], j["apt"]["missing"])' < "$IC/aptok.out") $(ic_zero "$IC/sudo.log")" "0 (False, 'not_needed', []) 0"
+ic env FAKE_SUDO_PASSWORD=1 FAKE_APT_INSTALLED=1 CURL_FORBID=1 bash "$IC_PLUG/scripts/setup_env.sh" >"$IC/aptok.log" 2>&1; ICRC=$?
+chk "  sudo 가 막혀 있어도 pip·QEMU 단계는 끝까지 성공" "$ICRC $(ic_clean --status | ic_jv 'j["status"]')" "0 ok"
+chk "  sudo 도 apt-get 도 부르지 않음" "$(ic_zero "$IC/sudo.log")/$(ic_zero "$IC/apt.log")" "0/0"
+
+# M4. root 면 sudo 를 쓰지 않고 apt-get 을 직접 부른다 (sudo 가 없는 root 컨테이너에서도 동작)
+mkdir -p "$IC/bin_root"
+printf '#!/usr/bin/env bash\n[ "$1" = "-u" ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n' > "$IC/bin_root/id"; chmod +x "$IC/bin_root/id"
+ic_home su_root
+mkdir -p "$IC_BR"; cp "$IC/qemu-$IC_VER.tar.xz" "$IC_BR/"
+ic_fresh_pip; ic_reset_logs
+ic env PATH="$IC/bin_root:$IC/bin:$PATH" FAKE_SUDO_PASSWORD=1 CURL_FORBID=1 bash "$IC_PLUG/scripts/setup_env.sh" >"$IC/root.log" 2>&1; ICRC=$?
+chk "root 는 sudo 없이 apt-get 을 직접 부르고 성공" "$ICRC $(ic_zero "$IC/sudo.log") $(grep -c '^update$' "$IC/apt.log") $(grep -c '^install -y build-essential ' "$IC/apt.log")" "0 0 1 1"
+
+# =============================================================================
 printf '\n\033[1m-- L. 문법과 안내문 --\033[0m\n'
 for icf in purge_cache.sh setup_env.sh check_env.sh sync_machine.sh qemu_tree.sh clean_env.sh; do
     bash -n "$REPO/scripts/$icf" 2>/dev/null; chk "bash -n scripts/$icf" "$?" "0"
@@ -536,6 +616,9 @@ chk "SKILL: 매니페스트 비교와 18 분 사전 고지"          "$(grep -c 
 chk "SKILL: 표지 없는 것은 지우지 않는다고 명시"         "$(grep -c 'skipped_no_marker' "$ICSK" | awk '{print ($1>0)}')" "1"
 chk "SKILL: 지운 것의 경로와 크기 보고"                 "$(grep -c '지운 것은 경로와 크기' "$ICSK" | awk '{print ($1>0)}')" "1"
 chk "SKILL: 작업 기록은 보고가 기본, 이동은 보관 폴더"   "$(grep -c '_archive' "$ICSK" | awk '{print ($1>0)}')" "1"
+chk "SKILL: 종료코드 7(sudo 비밀번호)을 문서화하고 묻지 않는다고 명시" \
+    "$(grep -c 'sudo -n' "$ICSK" | awk '{print ($1>0)}')$(grep -c -e '\*\*`7`\*\*' "$ICSK" | awk '{print ($1>0)}')$(grep -c 'AskUserQuestion' "$ICSK" | awk '{print ($1>0)}')" "111"
+chk "setup_env.sh 머리말이 종료코드 7 을 문서화" "$(grep -c '7 apt 설치가 필요한데 sudo' "$REPO/scripts/setup_env.sh" | awk '{print ($1>0)}')" "1"
 
 rm -rf "$IC"
 [ -n "${PARTS_STANDALONE:-}" ] && rm -rf "$ROOT"
