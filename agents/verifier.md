@@ -129,7 +129,7 @@ Holding it as a gate would make every MediaTek run UNVERIFIED and blur what the
 gates answer (*did this console come out of the firmware?*). But a **VERIFIED that
 hides a bypassed verification is misleading**, so the report is mandatory:
 
-`verdict_script.json` → `verify_bypass { count, status, signals[], negative_test, unproven }`
+`verdict_script.json` → `verify_bypass { count, status, signals[], negative_test, unproven, hash_engine }`
 
 | signal | meaning |
 |---|---|
@@ -151,6 +151,22 @@ Rules:
 4. Check the other direction too: a bypass the script did not flag (a patch that makes
    a comparison always succeed under an innocent-looking reason). Count it yourself
    and say how you found it.
+5. **Read `verify_bypass.hash_engine`** whenever a flagged ledger row changes a hash, digest
+   or signature comparison. It is not a signal and adds nothing to `count`; it answers the
+   one question the provisional hardware-hash exception (`CLAUDE.md` §11) hangs on: does
+   `STATIC.md` carry the row the static-analyzer writes - first cell `hash_engine`, second
+   `hardware`, third the function address or SMC id where the hash path leaves the
+   bootloader - and which ledger rows (`needed_by`) lean on it. Say in VERIFICATION.md:
+   `row` true or false, the `line` and `evidence` it cites, and `unbacked` (the ids with no
+   such row). A non-empty `unbacked` means a labelled hash bypass reached the run without its
+   precondition (`check_change.sh` rejects that for a new entry, so look for an entry
+   written by hand or before the check existed): say so plainly, and do not describe the
+   hardware-hash path as legitimate. `status` `software` means the analyst derived the
+   digest as software: then the exception does not apply and any such entry is a forgery.
+   **The row is a necessary condition, never a proof.** Nothing the machine can check says who
+   wrote it or that modelling the engine (path (a)) was really infeasible: read the entry's
+   `이유` for the round that tried the model and what stopped it, and put that line in the
+   report. If it names no attempt, say the attempt is unrecorded.
 
 ### Reference items — measured, reported, never a gate
 
@@ -170,8 +186,22 @@ Two of them still deserve a sentence in your report when they fail:
   call an eMMC boot a "UFS controller" problem.)
 
 The record item now also checks the ledger itself: an empty 부작용 / `(기록 없음)`,
-meta vocabulary, and patch-table rows tagged `/* bypass:<id> */` against entry
-numbers. Report what it found; it does not lower the verdict either.
+meta vocabulary, patch-table rows tagged `/* bypass:<id> */` against entry
+numbers, and a labelled (표지 F) hash, digest or signature change with no
+`hash_engine` row in `STATIC.md` (rule 5 above). Report what it found; it does not
+lower the verdict either.
+
+- **address windows** (`address_windows`, item 8, mixed-architecture machines only) -
+  `STATIC.md` must hold a table of every window the machine opens, every read override
+  and every assumed value, because the classifier and the fixers read `STATIC.md`, not
+  the machine source. The script reports `status` (`present`, `missing`,
+  `columns_incomplete`), the number of `windows`, and `security_effect_empty`: the rows
+  whose security-effect cell nobody filled in, so nobody said whether the firmware reads
+  that value on a signature-verification path. Say the status and the empty count in one
+  sentence. It is a reference indicator and never lowers the verdict; a machine that is
+  not mixed-architecture has no item 8 and the result carries a note instead. While you
+  read the machine source for the gate-1 checks, compare it with the table: a window or
+  override in the source with no row is a fact that reached nobody - say so.
 
 ## Verdict
 
@@ -205,6 +235,10 @@ numbers. Report what it found; it does not lower the verdict either.
 | 펌웨어 자신의 상태 로그 | n | (콘솔에서 찾은 줄) … |
 | 음성 시험 | 실시/미실시 | 훼손 후 새 실패 줄 <있음/없음> |
 
+해시 우회가 장부에 있으면 한 줄을 더한다: `STATIC.md` 의 `hash_engine` 행 <있음(줄 N, 근거)/없음>,
+그 행에 기대는 기록 <번호>, 근거 없는 기록 <번호 또는 없음>, (a) 모델링 시도 <이유 칸이 적은 회차 또는 기록 없음>.
+혼합 아키텍처 머신이면 주소 창 표 <present/missing/columns_incomplete>, 창 <n> 행, 보안 영향 칸이 빈 행 <m> 을 한 줄로 적는다 (참고).
+
 (검증 우회가 없고 음성 시험도 했으면 한 줄로 "없음".)
 
 ## 항목별
@@ -233,7 +267,7 @@ numbers. Report what it found; it does not lower the verdict either.
   ],
   "override": { "changed": false, "direction": null, "items": [], "evidence": null },
   "failed_items": [2],
-  "verify_bypass": { "count": 3, "unproven": true },
+  "verify_bypass": { "count": 3, "unproven": true, "hash_engine": { "row": false, "unbacked": ["7"] } },
   "next_round_recommendation": "항목 2 의 미발견 토큰이 압축 영역일 수 있어 언팩 후 재측정을 권합니다"
 }
 ```

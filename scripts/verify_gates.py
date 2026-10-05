@@ -27,7 +27,10 @@ Lines the QEMU process itself wrote (`qemu-system-aarch64: info: ...`) are host
 diagnostics and are never guest evidence.
 
 Also here: the bypass-ledger parser (shared with check_change.sh) and the
-verification-bypass report (reported, not a gate).
+verification-bypass report (reported, not a gate). Two ledger-side facts are read
+from STATIC.md and never from the machine: the hardware-hash precondition row
+(hash_engine_state, a ledger check, not a fourth gate) and the "address windows"
+table (address_windows_report, a reference indicator, never a gate).
 
 CLI (used by check_change.sh):
   verify_gates.py ledger <workdir> [--ledger FILE] [--baseline FILE]
@@ -1743,16 +1746,47 @@ VERIFY_WORDS = re.compile(
     r"|검증|서명|해시|다이제스트|무결성|인증|잠금\s*해제|언락|보안\s*부팅|롤백")
 
 
-def verify_touch(entry):
-    """The first verification word in what an entry says it changes, or None.
+# The subset of VERIFY_WORDS that names a hash, digest or signature comparison - the one
+# thing the hardware-hash exception (CLAUDE.md section 11) can ever apply to. memcmp, avb,
+# unlock and the rest are verification words but not this claim: a status word or a lock
+# value flipped under label F does not need a hash engine to explain it. Every match here is
+# a match of VERIFY_WORDS too (tests/parts/verify_gates.sh holds the two together).
+HASH_WORDS = re.compile(
+    r"(?i)hash|digest|signature|\brsa\b|sha-?\d|해시|다이제스트|서명")
 
-    Heading, 대상, 이유 and 방법 are read. 부작용 is not: it says what is no longer
-    verified, so it names verification in every honest entry."""
+
+def _entry_text(entry):
+    """Heading, 대상, 이유 and 방법: what an entry says it changes. 부작용 is not read: it
+    says what is no longer verified, so it names verification in every honest entry."""
     parts = [entry.get("heading") or ""]
     for name in ("대상", "이유", "방법"):
         parts.extend(entry["fields"].get(name, []))
-    m = VERIFY_WORDS.search(" ".join(parts))
+    return " ".join(parts)
+
+
+def verify_touch(entry):
+    """The first verification word in what an entry says it changes, or None."""
+    m = VERIFY_WORDS.search(_entry_text(entry))
     return m.group(0) if m else None
+
+
+def hash_touch(entry):
+    """The first hash/digest/signature word in what an entry says it changes, or None."""
+    m = HASH_WORDS.search(_entry_text(entry))
+    return m.group(0) if m else None
+
+
+def hash_engine_needed(entry):
+    """The hash word when this entry needs the hardware-hash precondition, else None.
+
+    It needs it when it is labelled 표지 F (verification forged or neutralised), speaks of a
+    hash, digest or signature, and is not 종류=M. Kind M means the engine is modelled and the
+    digest is really computed: that is path (a) of the ladder, honest by construction, and
+    it must not be asked to prove a premise it does not use."""
+    meta = entry.get("meta") or {}
+    if "F" not in (meta.get("표지") or []) or meta.get("종류") == "M":
+        return None
+    return hash_touch(entry)
 
 
 def find_ledger(workdir):
@@ -1883,7 +1917,7 @@ def entry_signature(e):
             tuple(sorted((k, tuple(v)) for k, v in e["fields"].items())), e.get("meta_raw"))
 
 
-def ledger_issues(entries, tags=(), baseline=None):
+def ledger_issues(entries, tags=(), baseline=None, hash_engine=None):
     """What is wrong with the ledger as a record (not whether the bypass is wise).
 
     side_effect_empty   부작용 is empty or "(기록 없음)": the field the run reads
@@ -1898,6 +1932,16 @@ def ledger_issues(entries, tags=(), baseline=None):
                         exemption hides nothing. The script cannot tell whether the
                         hash really is hardware-computed: that premise is the
                         static-analyzer's to derive, and this check does not read it
+    hash_engine_row_missing
+                        the entry is a labelled (표지 F) change to a hash, digest or signature
+                        comparison (hash_engine_needed) and STATIC.md carries no row saying the
+                        digest is computed by a hardware engine (hash_engine_state). That row is
+                        the precondition of the hardware-hash exception (CLAUDE.md section 11) and
+                        only the static-analyzer writes it. A ledger check, not a fourth gate.
+                        Skipped when `hash_engine` (the state dict) is not passed. The script
+                        still cannot tell who wrote the row, or whether (a) was really infeasible:
+                        the row is a necessary condition, never a proof, and the verifier reads
+                        the entry's 이유
     bundled_ids         one heading covering several numbers (`#42~#44`)
     dup_id              two entries with the same number
     tag_no_entry / dup_tag / entry_no_tag
@@ -1932,7 +1976,19 @@ def ledger_issues(entries, tags=(), baseline=None):
                            "message": "%s: 대상·이유·방법이 검증 경로('%s')를 건드리는데 표지 F 가 없습니다 — "
                                       "검증 결과를 바꾸거나 무력화했다면 '- 메타: 종류=P; 표지=F; ...' 를 "
                                       "달고, 엔진을 모델링해 값이 실제로 계산되는 것이면 종류=M 으로 적습니다 "
-                                      "(라벨 없는 검증 우회는 허용하지 않습니다)" % (label(e), word)})
+                                      "(라벨 없는 검증 우회는 허용하지 않습니다)%s"
+                                      % (label(e), word, HASH_ROW_HINT if hash_touch(e) else "")})
+        hword = hash_engine_needed(e)
+        if hword and hash_engine is not None and hash_engine.get("status") != "hardware":
+            issues.append({"kind": "hash_engine_row_missing", "id": e.get("id"),
+                           "line": e["line"], "static_status": hash_engine.get("status"),
+                           "message": "%s: 대상·이유·방법이 해시·서명 비교('%s')를 바꾸는 검증 우회(표지 F)인데 "
+                                      "%s. 하드웨어 해시 예외(CLAUDE.md 11절)는 STATIC.md 에 static-analyzer 가 쓴 "
+                                      "행 '%s' 가 있을 때만 열립니다 (fixer 는 이 행을 쓰지 못합니다). 행이 없으면 "
+                                      "소프트웨어 해시로 보고 무패치로 통과시켜야 합니다 — 엔진을 모델링해 digest 가 "
+                                      "실제로 계산되는 변경이면 종류=M 으로 적습니다"
+                                      % (label(e), hword, hash_engine_reason(hash_engine),
+                                         HASH_ROW_SHAPE)})
         if e.get("heading") and _BUNDLE_RE.search(e["heading"]):
             issues.append({"kind": "bundled_ids", "id": e.get("id"), "line": e["line"],
                            "message": "%s: 한 제목이 여러 번호를 묶었습니다 — 표 1행 = 우회 1건입니다"
@@ -1959,6 +2015,270 @@ def ledger_issues(entries, tags=(), baseline=None):
                                "message": "#%s 는 종류=P(패치)인데 대응하는 표 행(/* bypass:%s */)이 "
                                           "없습니다" % (e["id"], e["id"])})
     return issues
+
+
+# =============================================================================
+# STATIC.md facts the ledger and the report depend on
+# =============================================================================
+STATIC_NAME = "STATIC.md"
+
+# The row the static-analyzer writes when it has derived where the firmware's digest is
+# computed. Canon (CLAUDE.md section 11): a table row whose first cell is `hash_engine` and
+# second cell `hardware` (or `software`), the third cell naming the point where the hash path
+# leaves the bootloader - a function address or an SMC id. A one-line form is read too, because
+# the record is prose-adjacent and a row that is there but in another shape must not read as
+# absent:  hash_engine: hardware (evidence: ...)
+HASH_ROW_SHAPE = "| hash_engine | hardware | <근거: 함수 주소·SMC id (0x…)> |"
+HASH_ROW_HINT = (" (해시·서명 비교면 표지 F 와 함께 STATIC.md 의 hash_engine 행도 필요합니다: %s)"
+                 % HASH_ROW_SHAPE)
+HASH_ENGINE_VALUES = ("hardware", "software")
+_HASH_ENGINE_LINE = re.compile(
+    r"^[\s>\-*+]*[`*_]*hash[_ -]engine[`*_]*\s*[:：=]\s*[`*_]*(\w+)[`*_]*(.*)$", re.I)
+_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+_NO_EVIDENCE = re.compile(r"^[\W_]*$|^[\W_]*(?:미확정|unconfirmed|unknown|n/?a|tbd|todo)", re.I)
+_HEX_LITERAL = re.compile(r"0[xX][0-9A-Fa-f]+")
+
+
+def _clean_cell(cell):
+    return re.sub(r"^[\s`*_]+|[\s`*_]+$", "", cell)
+
+
+def _table_cells(line):
+    """The cells of a markdown table row, or None when the line is not one."""
+    line = line.strip()
+    if not line.startswith("|"):
+        return None
+    return [_clean_cell(c) for c in line.strip("|").split("|")]
+
+
+def _is_separator(cells):
+    return bool(cells) and all(re.fullmatch(r":?-{1,}:?", c.replace(" ", "")) for c in cells if c) \
+        and any(cells)
+
+
+def parse_hash_engine_rows(text):
+    """Every `hash_engine` row in STATIC.md text (table row or one-line form), in file order.
+
+    A row is `ok` when its value is hardware or software and its evidence is not a
+    placeholder and carries a hex literal (a function address or an SMC id). Rows inside a code
+    fence are skipped: a quoted example is not a derived fact."""
+    rows, fence = [], False
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if _FENCE_RE.match(raw):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        value = evidence = None
+        cells = _table_cells(raw)
+        if cells is not None:
+            if len(cells) < 2 or re.sub(r"[\s-]+", "_", cells[0].lower()) != "hash_engine":
+                continue
+            value = cells[1].lower()
+            evidence = " | ".join(c for c in cells[2:] if c)
+            form = "table"
+        else:
+            m = _HASH_ENGINE_LINE.match(raw.strip())
+            if not m:
+                continue
+            value = m.group(1).lower()
+            evidence = re.sub(r"^[\s(（\[,;:—–\-]*", "", m.group(2).strip())
+            evidence = re.sub(r"^(?:evidence|근거)\s*[:：=]?\s*", "", evidence, flags=re.I)
+            evidence = evidence.rstrip(") ）]").strip()
+            form = "line"
+        has_value = value in HASH_ENGINE_VALUES
+        has_evidence = bool(evidence) and not _NO_EVIDENCE.search(evidence) \
+            and bool(_HEX_LITERAL.search(evidence))
+        rows.append({"line": lineno, "form": form, "value": value, "evidence": evidence,
+                     "ok": has_value and has_evidence,
+                     "has_value": has_value, "has_evidence": has_evidence})
+    return rows
+
+
+def hash_engine_state(workdir):
+    """What STATIC.md says about where the firmware's digest is computed.
+
+    status  hardware     a usable row says so: the precondition of the hardware-hash exception
+            software     a usable row says the digest is computed in software (no exception)
+            unevidenced  a hash_engine row exists but names no function address or SMC id
+                         (or says neither hardware nor software): it is not a derived fact
+            absent       STATIC.md has no hash_engine row
+            no_static    there is no STATIC.md at all
+    The last usable row wins: STATIC.md is append-only, so a later derivation corrects an
+    earlier one (`conflict` says both answers were written). Nothing here knows who wrote the
+    row; the canon says the static-analyzer does and a fixer does not."""
+    path = os.path.join(workdir, STATIC_NAME)
+    st = {"path": path, "exists": False, "status": "no_static", "value": None,
+          "evidence": None, "line": None, "rows": 0, "conflict": False, "ignored": []}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return st
+    st["exists"] = True
+    rows = parse_hash_engine_rows(text)
+    st["rows"] = len(rows)
+    usable = [r for r in rows if r["ok"]]
+    if usable:
+        last = usable[-1]
+        st.update(status=last["value"], value=last["value"], evidence=last["evidence"],
+                  line=last["line"], conflict=len({r["value"] for r in usable}) > 1)
+    elif rows:
+        st["status"] = "unevidenced"
+    else:
+        st["status"] = "absent"
+    st["ignored"] = [{"line": r["line"], "value": r["value"], "has_evidence": r["has_evidence"]}
+                     for r in rows if not r["ok"]]
+    return st
+
+
+def hash_engine_reason(state):
+    """Why the precondition does not hold, in one clause of Korean."""
+    status = (state or {}).get("status")
+    if status == "no_static":
+        return "STATIC.md 가 없습니다"
+    if status == "software":
+        return ("STATIC.md 의 hash_engine 행(줄 %s)은 software 입니다 — 해시를 소프트웨어가 계산하면 "
+                "예외는 열리지 않습니다" % state.get("line"))
+    if status == "unevidenced":
+        bad = state.get("ignored") or [{}]
+        return ("STATIC.md 의 hash_engine 행(줄 %s)은 근거 칸에 함수 주소·SMC id(0x…)가 없거나 값이 "
+                "hardware·software 가 아니라서 도출된 사실로 세지 않습니다" % bad[-1].get("line"))
+    return "STATIC.md 에 해시가 하드웨어 엔진에서 계산된다는 행이 없습니다"
+
+
+_HEADING_ANY = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
+_WINDOW_LABEL = re.compile(r"(?i)address[\s_-]*windows?|주소[\s_]*창")
+ADDRESS_WINDOW_COLUMNS = ("base", "size", "name", "source", "model", "phase", "kind",
+                          "evidence", "bypass", "security_effect")
+_MIXED_MARKER = "handoff_tick"
+
+
+def _col_name(cell):
+    return re.sub(r"[\s-]+", "_", _clean_cell(cell).lower())
+
+
+def is_mixed_arch(paths):
+    """True when a machine source carries the mixed-architecture template's handoff tick.
+
+    The same marker run_full.sh and make_export.sh use to pick single-threaded TCG."""
+    for p in paths or ():
+        try:
+            if _MIXED_MARKER in read_source(p):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def address_window_tables(text):
+    """(tables, in_section_count): the tables of STATIC.md that are address-window tables.
+
+    A table counts when it sits under a heading or a short label that names the table
+    ("address windows" or 주소 창), or when its header has base, size and one more of the
+    template's columns (a table written without the heading must not read as missing).
+    Rows inside a code fence are not read."""
+    tables, fence, open_section = [], False, False
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        if _FENCE_RE.match(raw):
+            fence = not fence
+            i += 1
+            continue
+        if fence:
+            i += 1
+            continue
+        cells = _table_cells(raw)
+        if cells is None:
+            if _HEADING_ANY.match(raw):
+                open_section = bool(_WINDOW_LABEL.search(raw))
+            elif raw.strip() and len(raw.strip()) <= 80 and _WINDOW_LABEL.search(raw):
+                open_section = True
+            i += 1
+            continue
+        # a table starts here: header, separator, rows
+        nxt = _table_cells(lines[i + 1]) if i + 1 < len(lines) else None
+        if nxt is None or not _is_separator(nxt):
+            i += 1
+            continue
+        header = [_col_name(c) for c in cells]
+        rows = []
+        j = i + 2
+        while j < len(lines):
+            rc = _table_cells(lines[j])
+            if rc is None:
+                break
+            if any(rc):
+                rows.append(rc)
+            j += 1
+        by_columns = "base" in header and "size" in header and \
+            any(c in header for c in ("source", "model", "security_effect", "phase", "kind"))
+        if open_section or by_columns:
+            tables.append({"line": i + 1, "header": header, "rows": rows,
+                           "by_heading": bool(open_section)})
+        i = j
+    return tables
+
+
+def address_windows_report(workdir, sources=()):
+    """The STATIC.md "address windows" table as a REFERENCE indicator (never a gate).
+
+    The machine template (templates/machine_mixed_arch.c.tmpl, Conventions) makes every window
+    it opens, every read override and every assumed value one row of this table, because the
+    classifier and the fixers read STATIC.md and not the machine source: a window recorded only
+    in the source reaches nobody. This reports whether the record is there:
+
+      status  present            every table found has all ten columns
+              columns_incomplete a table is there but lacks some of the columns
+              missing            no such table in STATIC.md
+      windows                    rows across the tables
+      security_effect_empty      rows whose security_effect cell is blank (or a dash): nobody
+                                 said whether the firmware reads that value on a signature
+                                 verification path. Rows of a table without the column count.
+      security_effect_true       rows that say true
+
+    Machines that are not mixed-architecture (no handoff tick in the built sources) are not
+    held to it: the report says so in `note` and nothing else is measured."""
+    if not is_mixed_arch(sources):
+        return {"applicable": False, "status": None, "windows": None,
+                "note": "혼합 아키텍처 머신이 아니라서 주소 창 표를 보지 않았습니다 "
+                        "(머신 소스에 %s 없음)" % _MIXED_MARKER}
+    out = {"applicable": True, "status": "missing", "tables": 0, "windows": 0,
+           "missing_columns": [], "security_effect_empty": 0, "security_effect_true": 0,
+           "note": None}
+    path = os.path.join(workdir, STATIC_NAME)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        out["note"] = "STATIC.md 가 없습니다"
+        return out
+    tables = address_window_tables(text)
+    out["tables"] = len(tables)
+    if not tables:
+        out["note"] = ("STATIC.md 에 주소 창(address windows) 표가 없습니다 — 머신이 연 창·덮어쓴 값·"
+                       "가정한 값의 기록이 분류기와 fixer 에게 닿지 않습니다")
+        return out
+    missing = []
+    for t in tables:
+        for col in ADDRESS_WINDOW_COLUMNS:
+            if col not in t["header"] and col not in missing:
+                missing.append(col)
+        idx = t["header"].index("security_effect") if "security_effect" in t["header"] else None
+        for r in t["rows"]:
+            out["windows"] += 1
+            cell = r[idx] if idx is not None and idx < len(r) else ""
+            if not cell or re.fullmatch(r"[\W_]*", cell):
+                out["security_effect_empty"] += 1
+            elif cell.lower() in ("true", "yes", "y", "예", "참"):
+                out["security_effect_true"] += 1
+    out["missing_columns"] = missing
+    out["status"] = "columns_incomplete" if missing else "present"
+    if missing:
+        out["note"] = "열이 모자랍니다: %s" % ", ".join(missing)
+    return out
 
 
 # =============================================================================
@@ -2042,12 +2362,18 @@ def negative_result(pos_lines, neg_lines):
 
 
 def bypass_report(workdir, entries, console, neg_lines=None, medium_image=None,
-                  provenance=None, manifest=None, status_tokens=()):
-    """verify_bypass {count, signals, status}. Signals (a)-(e) of verification.md §7.
+                  provenance=None, manifest=None, status_tokens=(), hash_state=None):
+    """verify_bypass {count, signals, status, hash_engine}. Signals (a)-(e) of verification.md §7.
 
     count is the number of individual findings (a ledger row, a forged or modified
     partition, a firmware status token seen, a corruption that was not rejected),
-    so the label can say "검증 우회 N건" without double counting one bypass."""
+    so the label can say "검증 우회 N건" without double counting one bypass.
+
+    `hash_engine` is not a signal and adds nothing to count. It answers the question the
+    hardware-hash exception hangs on: does STATIC.md carry the row saying the digest is computed
+    by a hardware engine (status, value, evidence, line), and which ledger rows (`needed_by`,
+    the labelled hash/digest/signature changes that are not kind M) lean on it. `unbacked` is
+    the ids among them that have no such row: the verifier says so next to the count."""
     signals = []
 
     flagged = []
@@ -2119,9 +2445,19 @@ def bypass_report(workdir, entries, console, neg_lines=None, medium_image=None,
                         "count": 0 if neg["rejected"] else 1,
                         "items": [] if neg["rejected"] else [{"detail": "새 실패 줄 없음"}]})
     count = sum(s["count"] for s in signals)
+    hstate = hash_state if hash_state is not None else hash_engine_state(workdir)
+    needed = [{"id": e.get("id"), "heading": (e.get("heading") or "")[:80], "word": w}
+              for e in entries for w in [hash_engine_needed(e)] if w]
+    hash_engine = {"row": hstate["status"] == "hardware", "status": hstate["status"],
+                   "value": hstate["value"], "evidence": hstate["evidence"],
+                   "line": hstate["line"], "conflict": hstate["conflict"],
+                   "static": hstate["path"] if hstate["exists"] else None,
+                   "needed_by": needed,
+                   "unbacked": [n["id"] or n["heading"] for n in needed
+                                if hstate["status"] != "hardware"]}
     return {"count": count, "status": "present" if count else "none",
             "signals": signals, "negative_test": neg,
-            "unproven": neg_lines is None}
+            "unproven": neg_lines is None, "hash_engine": hash_engine}
 
 
 def verdict_label(gate_ok, bypass_count):
@@ -2151,9 +2487,12 @@ def _cmd_ledger(args):
         with open(args.baseline, encoding="utf-8", errors="replace") as fh:
             baseline = parse_ledger(fh.read())
     built, _skipped = resolve_sources(args.workdir)
-    issues = ledger_issues(entries, scan_tags(built), baseline)
+    hstate = hash_engine_state(args.workdir)
+    issues = ledger_issues(entries, scan_tags(built), baseline, hash_engine=hstate)
     print(json.dumps({"ledger": path, "entries": len(entries), "issues": issues,
-                      "ok": not issues}, ensure_ascii=False))
+                      "ok": not issues,
+                      "hash_engine": {"status": hstate["status"], "line": hstate["line"]}},
+                     ensure_ascii=False))
     return 0 if not issues else 1
 
 

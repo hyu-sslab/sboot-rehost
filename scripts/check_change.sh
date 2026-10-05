@@ -21,7 +21,18 @@
 #      An entry whose 대상/이유/방법 touch verification (Korean or English words)
 #      must carry 표지=F, or 종류=M when the engine is modelled and the digest
 #      really computed. The words are a heuristic: whether the firmware's hash
-#      is computed by hardware is not checked here.
+#      is computed by hardware is not checked by these words (see 5).
+#   5. A new entry that is labelled 표지=F and changes a hash, digest or signature
+#      comparison (and is not 종류=M, where the engine is modelled) is accepted only if
+#      STATIC.md carries a row saying the digest is computed by a hardware engine:
+#      a table row  | hash_engine | hardware | <function address or SMC id, 0x...> |
+#      or the line  hash_engine: hardware (evidence: ...). Only the static-analyzer
+#      writes it (CLAUDE.md section 11, the provisional hardware-hash exception).
+#      Without it the change is rejected (exit 2) with a message naming the entry and
+#      the missing row. A ledger check, not a fourth gate. The script cannot tell who
+#      wrote the row or whether modelling the engine was really infeasible: the row is
+#      a necessary condition, never proof (verify.py reports it as
+#      verify_bypass.hash_engine, the verifier reads the entry's 이유).
 #
 # The reason field is surfaced to the user, so it is written in Korean.
 #

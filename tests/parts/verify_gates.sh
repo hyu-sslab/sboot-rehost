@@ -679,9 +679,16 @@ $E7_HASH" 'int a;\nint b7;\n')" "2"
 chk "  사유가 번호와 '표지 F' 를 짚는다"                                  "$(vgp_ccj '"#7" in d["reason"] and "표지 F" in d["reason"]')" "True"
 chk "  verify_gates.py ledger 도 같은 기록을 verify_unlabelled 로 지적한다 (ok=false)" \
     "$(printf '%s\n' "$E7_HASH" > "$VT/e7.md"; python3 "$VGPY" ledger "$CW" --ledger "$VT/e7.md" | vgp_j '(d["ok"], [i["kind"] for i in d["issues"]])')" "(False, ['verify_unlabelled'])"
-chk "  표지 F 를 달면 통과"                                              "$(vgp_cc "$E1" "$E1
-$E7_HASH
-- 메타: 종류=P; 표지=F; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "0"
+# 표지 F 를 단 해시·서명 비교 우회는 STATIC.md 의 hash_engine 행이 있을 때만 통과한다 (아래 V1 시험).
+# 여기서는 그 행이 있는 작업 폴더에서 라벨이 있으면 통과한다는 기존 사실만 본다.
+vgp_static() { if [ "$1" = "-" ]; then rm -f "$CW/STATIC.md"; else printf '%s\n' "$1" > "$CW/STATIC.md"; fi; }
+ROW_T='| hash_engine | hardware | SMC fid 0xc2000100, 함수 0x2375e8 |'
+E7_F="$E7_HASH
+- 메타: 종류=P; 표지=F; 출처=A; 도출=semi"
+vgp_static "$ROW_T"
+chk "  표지 F 를 달고 hash_engine 행이 있으면 통과"                       "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "0"
+vgp_static -
 chk "  메타는 있어도 표지가 F 가 아니면 반려 (종류=P · 표지=K)"              "$(vgp_cc "$E1" "$E1
 $E7_HASH
 - 메타: 종류=P; 표지=K; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "2"
@@ -708,6 +715,173 @@ chk "  restore 는 소스만 되돌리고 장부는 건드리지 않는다"  "$(
 # verify_gates.py ledger 직접
 printf '%s\n%s\n' "$E1" "$(printf '%s' "$E2_OK" | sed 's/#2/#1/')" > "$VT/dup.md"
 chk "ledger: 같은 번호가 두 기록에 겹치면 지적 (#43 사례)"  "$(python3 "$VGPY" ledger "$CW" --ledger "$VT/dup.md" | vgp_j '[i["kind"] for i in d["issues"]]')" "['dup_id']"
+
+# =============================================================================
+# 7-b. V1: 하드웨어 해시 예외의 선행 조건 — STATIC.md 의 hash_engine 행 (장부 검사, 네 번째 게이트 아님)
+# =============================================================================
+# 표지 F 를 단 해시·디제스트·서명 비교 우회는, 해시가 하드웨어 엔진에서 계산된다는 행이 STATIC.md 에
+# 있을 때만 받는다. 종류=M(엔진 모델링)은 면제. 행이 없으면 check_change.sh 가 종료코드 2 로 반려하고
+# 사유가 기록 번호와 빠진 행을 짚는다. 행은 static-analyzer 가 쓴다 (누가 썼는지는 기계가 모른다).
+hdr "V1: STATIC.md 의 hash_engine 행 없이 쓰인 표지 F 해시 우회는 반려"
+vgp_static -
+chk "행 없음 (STATIC.md 도 없음): 표지 F 해시 비교 우회는 반려 (종료 2)" "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+chk "  사유가 기록 번호와 빠진 행을 짚는다 (#7, hash_engine, hardware)" "$(vgp_ccj '"#7" in d["reason"] and "hash_engine" in d["reason"] and "hardware" in d["reason"]')" "True"
+chk "  STATIC.md 가 없다고 말한다"                                       "$(vgp_ccj '"STATIC.md 가 없습니다" in d["reason"]')" "True"
+chk "  verify_gates.py ledger 는 hash_engine_row_missing 으로 지적한다 (ok=false)" \
+    "$(printf '%s\n' "$E7_F" > "$VT/e7f.md"; python3 "$VGPY" ledger "$CW" --ledger "$VT/e7f.md" | vgp_j '(d["ok"], [i["kind"] for i in d["issues"]], d["hash_engine"]["status"])')" "(False, ['hash_engine_row_missing'], 'no_static')"
+vgp_static '# STATIC
+
+## 도출된 정지점
+
+| 시그니처 | 관측 | 메커니즘 (근거) | 담당 fixer | 시도할 변경 |
+|---|---|---|---|---|
+| `avb_verify_fail` | digest 불일치 | 0x2375e8 | `fixer-secureboot` | 매체 |'
+chk "행 없음 (STATIC.md 에 다른 행만): 반려, 사유는 행이 없다고 말한다" "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+chk "  사유: 하드웨어 엔진 행이 없습니다"                                "$(vgp_ccj '"행이 없습니다" in d["reason"]')" "True"
+vgp_static "$ROW_T"
+chk "표 행 (첫 칸 hash_engine, 둘째 칸 hardware, 근거에 0x… 주소) 이 있으면 통과"  "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "0"
+vgp_static '- hash_engine: hardware (evidence: SMC fid 0xc2000100 로 나가는 지점 0x2375e8)'
+chk "한 줄 형태 hash_engine: hardware (evidence: …) 도 같은 행으로 읽는다"         "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "0"
+vgp_static '| `hash_engine` | **hardware** | 함수 0x2375e8 에서 SMC |'
+chk "  백틱·굵게로 감싼 칸도 읽는다"                                          "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "0"
+vgp_static '| hash_engine | software | 압축 라운드가 0x4010 의 함수 안에 있다 |'
+chk "행이 software 이면 반려 (소프트웨어 해시는 무패치로 통과해야 한다)"            "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+chk "  사유가 software 를 짚는다"                                             "$(vgp_ccj '"software" in d["reason"]')" "True"
+vgp_static '| hash_engine | hardware | |'
+chk "행은 있으나 근거 칸이 비어 있으면 반려 (근거 없는 행은 추측이다)"             "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+chk "  사유가 근거(함수 주소·SMC id)를 짚는다"                                 "$(vgp_ccj '"근거" in d["reason"] and "SMC" in d["reason"]')" "True"
+vgp_static '| hash_engine | hardware | 미확정 — 3 단계에서 확정 |'
+chk "  근거가 '미확정' 이면 반려 (0x 주소가 뒤에 붙어도 앞이 미확정이면 도출이 아니다)" "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+vgp_static '| hash_engine | hardware | 하드웨어 엔진으로 보인다 |'
+chk "  근거에 함수 주소나 SMC id (0x…) 가 없으면 반려"                          "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+vgp_static '```
+| hash_engine | hardware | SMC fid 0xc2000100 |
+```'
+chk "코드 블록 안에 인용한 행은 도출된 사실이 아니다"                              "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+vgp_static '| hash_engine | hardware | SMC fid 0xc2000100 |
+| hash_engine | software | 재도출: 압축 라운드가 0x4010 에 있다 |'
+chk "STATIC.md 는 추가 전용이다: 나중에 쓴 software 행이 앞의 hardware 행을 바로잡는다" "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+vgp_static '| hash_engine | software | 처음 도출 0x4010 |
+| hash_engine | hardware | 재도출: SMC fid 0xc2000100 |'
+chk "  반대로 나중에 쓴 hardware 행이 앞의 software 를 바로잡으면 통과"             "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "0"
+vgp_static -
+chk "종류=M (엔진을 모델링) 은 면제: 표지 F 를 같이 달아도 행 없이 통과"           "$(vgp_cc "$E1" "$E1
+$E7_HASH
+- 메타: 종류=M; 표지=F; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "0"
+E8_LOCK='### #8 잠금 상태 값
+- 대상: 기기 상태 워드
+- 이유: r
+- 방법: 값 3 을 돌려준다
+- 부작용: 잠금 상태가 실제와 다르다
+- 메타: 종류=V; 표지=F; 출처=B; 도출=manual'
+chk "해시·서명 문구가 없는 표지 F 우회(상태 워드)는 이 검사를 부르지 않는다"      "$(vgp_cc "$E1" "$E1
+$E8_LOCK" 'int a;\nint b8;\n')" "0"
+chk "  avb · memcmp · 잠금 해제 같은 검증 단어만으로는 부르지 않는다 (해시 비교 한정)" "$(vgp_cc "$E1" "$E1
+$(printf '%s' "$E8_LOCK" | sed 's/기기 상태 워드/avb memcmp 잠금 해제/')" 'int a;\nint b8;\n')" "0"
+chk "표지 F 가 아니면 이 검사는 하지 않는다 (라벨 누락은 verify_unlabelled 가 따로 잡는다)" "$(vgp_cc "$E1" "$E1
+$E7_HASH
+- 메타: 종류=P; 표지=K; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "2"
+chk "  그 사유는 라벨이다 (hash_engine 행이 아니라 표지 F)"                      "$(vgp_ccj '"표지 F" in d["reason"] and "빠진" not in d["reason"]')" "True"
+chk "  라벨 누락 사유가 hash_engine 행도 미리 알려 준다 (한 회차를 아끼려고)"       "$(vgp_ccj '"hash_engine" in d["reason"]')" "True"
+chk "기준선에 이미 있던 표지 F 해시 기록은 행이 없어도 이번 회차를 막지 않는다"      "$(vgp_cc "$E1
+$E7_F" "$E1
+$E7_F
+$E2_OK")" "0"
+chk "  그 기록을 이번 회차에 고쳐 쓰면 다시 행을 요구한다"                       "$(vgp_cc "$E1
+$E7_F" "$E1
+$(printf '%s' "$E7_F" | sed 's/항상 틀림/항상 틀림 (재도출)/')")" "2"
+# 단어 집합의 포함 관계: 해시 단어는 검증 단어의 부분집합이다 (보고가 세는 것 ⊇ 이 검사가 부르는 것)
+chk "HASH_WORDS 의 모든 단어는 VERIFY_WORDS 에도 걸린다 (보고가 세는 행 ⊇ 검사가 부르는 행)" \
+    "$(vgp_u "all(vg.VERIFY_WORDS.search(w) for w in ('hash', 'Digest', 'SIGNATURE', 'rsa', 'sha256', 'sha-1', '해시', '다이제스트', '서명') if vg.HASH_WORDS.search(w))")" "True"
+chk "  memcmp · avb · unlock 은 HASH_WORDS 에 없다 (좁게 건다)"                  "$(vgp_u "[bool(vg.HASH_WORDS.search(w)) for w in ('memcmp', 'avb', 'unlock', 'verifiedboot', '검증', '인증')]")" "[False, False, False, False, False, False]"
+# 보고: verify_bypass.hash_engine (건수에 더하지 않는다)
+W=$(vgp_ws hashrow)
+printf '%s\n' "$E7_F" > "$W/06_machine/bypasses.md"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "verify_bypass.hash_engine: 행이 없으면 row=false, 기대고 있는 기록과 근거 없는 기록을 적는다" \
+    "$(echo "$J" | vgp_j '(lambda h: (h["row"], h["status"], [n["id"] for n in h["needed_by"]], h["unbacked"]))(d["verify_bypass"]["hash_engine"])')" "(False, 'no_static', ['7'], ['7'])"
+COUNT_NO=$(echo "$J" | vgp_j 'd["verify_bypass"]["count"]')
+chk "  참고 항목 7 (우회 기록) 도 같은 규칙으로 읽어 불통과 (판정은 그대로)"            "$(echo "$J" | vgp_j '(d["items"][6]["pass"], d["verdict"], d["gates_total"])')" "(False, 'VERIFIED', 3)"
+printf '# STATIC\n%s\n' "$ROW_T" > "$W/STATIC.md"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "  행이 있으면 row=true, 근거와 줄 번호를 싣고 unbacked 는 비어 있다" \
+    "$(echo "$J" | vgp_j '(lambda h: (h["row"], h["value"], h["line"], h["unbacked"], "0x2375e8" in h["evidence"]))(d["verify_bypass"]["hash_engine"])')" "(True, 'hardware', 2, [], True)"
+chk "  행이 있어도 없어도 검증 우회 건수는 같다 (행은 신호가 아니라 선행 조건의 상태)"      "$(echo "$J" | vgp_j 'd["verify_bypass"]["count"]')" "$COUNT_NO"
+chk "  항목 7 도 통과로 바뀐다"                                                "$(echo "$J" | vgp_j 'd["items"][6]["pass"]')" "True"
+W=$(vgp_ws hashrow_none)
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "  해시 우회가 없는 장부는 needed_by 가 비어 있다 (행이 없어도 unbacked 없음)" \
+    "$(echo "$J" | vgp_j '(lambda h: (h["row"], h["needed_by"], h["unbacked"]))(d["verify_bypass"]["hash_engine"])')" "(False, [], [])"
+vgp_static -
+# 정본 시험(canon.sh)이 "기계 검사가 구현되었다" 를 알아보는 표지: 이 이름이 코드에서 사라지면 검사도 없는 것이다
+chk "표지: verify_gates.py 에 hash_engine_row_missing 검사 종류가 있다 (정본 시험이 읽는다)" \
+    "$(grep -q "\"kind\": \"hash_engine_row_missing\"" "$S/verify_gates.py" && echo yes || echo no)" "yes"
+
+# =============================================================================
+# 7-c. V2: STATIC.md 의 "주소 창" 표 (참고 지표, 게이트 아님)
+# =============================================================================
+# templates/machine_mixed_arch.c.tmpl 의 Conventions 가 정의한 10 열 표. verify.py 는 있는지(present),
+# 없는지(missing), 열이 모자라는지(columns_incomplete), 보안 영향 칸이 빈 창이 몇 개인지만 보고한다.
+# 혼합 아키텍처가 아닌 머신은 조용히 건너뛴다 (노트만). 판정은 어떤 경우에도 바뀌지 않는다.
+hdr "V2: 주소 창 표 (참고 지표)"
+H10='| base | size | name | source | model | phase | kind | evidence | bypass | security_effect |
+|---|---|---|---|---|---|---|---|---|---|'
+W=$(vgp_ws awin_plain)
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "혼합 아키텍처가 아닌 머신: 건너뛰고 노트만 (항목 없음, 항목 수 7)" \
+    "$(echo "$J" | vgp_j '(d["address_windows"]["applicable"], d["address_windows"]["status"], "혼합" in d["address_windows"]["note"], len(d["items"]))')" "(False, None, True, 7)"
+BASE_V=$(echo "$J" | vgp_j '(d["verdict"], d["gates_passed"], d["gates_total"])')
+W=$(vgp_ws awin_mixed)
+printf 'static void handoff_tick(void *o){ }\nstatic void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\n' > "$W/06_machine/machine_full.c"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "혼합 머신 + STATIC.md 없음: missing, 참고 항목 8 불통과, 판정은 그대로" \
+    "$(echo "$J" | vgp_j '(d["address_windows"]["status"], d["items"][7]["n"], d["items"][7]["gate"], d["items"][7]["pass"], d["verdict"], d["gates_total"])')" "('missing', 8, False, False, 'VERIFIED', 3)"
+printf '# STATIC\n\n## 도출된 정지점\n\n| 시그니처 | 관측 |\n|---|---|\n| x | y |\n' > "$W/STATIC.md"
+chk "  STATIC.md 에 표가 없으면 missing, 노트가 기록이 닿지 않는다고 말한다" \
+    "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["address_windows"]["status"], "닿지 않습니다" in d["address_windows"]["note"])')" "('missing', True)"
+printf '# STATIC\n\n## 주소 창 (address windows)\n\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | 함수 0x10 | | false |\n| 0x2000 | 0x1000 | b | observed | dedicated | both | V | 로그 줄 | #3 | |\n| 0x3000 | 0x1000 | c | assumed | override | post_handoff | V | 가정 | #4 | true |\n' "$H10" > "$W/STATIC.md"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "  10 열 표: present, 창 3 행, 보안 영향 칸이 빈 행 1, true 1" \
+    "$(echo "$J" | vgp_j '(lambda a: (a["status"], a["windows"], a["security_effect_empty"], a["security_effect_true"], a["missing_columns"]))(d["address_windows"])')" "('present', 3, 1, 1, [])"
+chk "  보안 영향이 빈 행이 있으면 참고 항목 8 은 불통과 (본문에 빈 행 수)" \
+    "$(echo "$J" | vgp_j '(d["items"][7]["pass"], "빈 행 1" in d["items"][7]["evidence"], d["verdict"], d["gates_total"], d["gates_passed"])')" "(False, True, 'VERIFIED', 3, 3)"
+printf '# STATIC\n\n## 주소 창\n\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | 함수 0x10 | | false |\n' "$H10" > "$W/STATIC.md"
+chk "  전부 채우면 참고 항목 8 통과"                                       "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["items"][7]["pass"], d["address_windows"]["security_effect_empty"])')" "(True, 0)"
+printf '# STATIC\n\n## 주소 창\n\n| base | size | name | source | model | phase | kind | evidence | bypass |\n|---|---|---|---|---|---|---|---|---|\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | x | |\n' > "$W/STATIC.md"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "  열이 모자라면 columns_incomplete 와 빠진 열 이름 (security_effect), 항목 8 불통과" \
+    "$(echo "$J" | vgp_j '(d["address_windows"]["status"], d["address_windows"]["missing_columns"], d["items"][7]["pass"])')" "('columns_incomplete', ['security_effect'], False)"
+chk "  열이 모자란 표는 모든 창이 보안 영향 미기재로 센다"                       "$(echo "$J" | vgp_j 'd["address_windows"]["security_effect_empty"] == d["address_windows"]["windows"] == 1')" "True"
+printf '# STATIC\n\n## 기타\n\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | x | | false |\n' "$(printf '%s' "$H10" | sed 's/security_effect/security effect/')" > "$W/STATIC.md"
+chk "  제목이 없어도 base · size · 템플릿 열을 가진 표는 주소 창 표로 읽고, 'security effect' 철자도 받는다" \
+    "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["address_windows"]["status"], d["address_windows"]["windows"])')" "('present', 1)"
+printf '# STATIC\n\n```\n## 주소 창\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | x | | false |\n```\n' "$H10" > "$W/STATIC.md"
+chk "  코드 블록 안의 표는 읽지 않는다"                                       "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j 'd["address_windows"]["status"]')" "missing"
+printf '# STATIC\n\n## 주소 창\n\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | x | | false |\n\n## 이어서 추가한 주소 창\n\n%s\n| 0x2000 | 0x1000 | b | dtb | shadow | both | V | y | | true |\n| 0x3000 | 0x1000 | c | dtb | shadow | both | V | z | | |\n' "$H10" "$H10" > "$W/STATIC.md"
+chk "  추가 전용 기록: 여러 번에 나눠 쓴 표를 합친다 (창 3, 빈 행 1)"             "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(lambda a: (a["tables"], a["windows"], a["security_effect_empty"]))(d["address_windows"])')" "(2, 3, 1)"
+chk "표가 있든 없든 판정과 게이트 수는 같다 (참고 지표일 뿐)"                    "$(echo "$J" | vgp_j '(d["verdict"], d["gates_passed"], d["gates_total"])')" "$BASE_V"
+chk "  VERIFIED 판정과 게이트 3 항 (표 없음·열 모자람 모두 같은 판정)"             "$(rm -f "$W/STATIC.md"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["verdict"], d["gates_passed"], d["gates_total"])')" "$BASE_V"
+
+# verifier 가 읽는 안내에 새 보고 항목이 이름으로 있다 (verify.py 가 내는 키와 같은 이름)
+VERMD="$REPO/agents/verifier.md"
+vgp_has() { grep -qF -- "$2" "$1" && echo yes || echo no; }
+chk "verifier.md: verify_bypass.hash_engine 을 읽으라고 한다"                 "$(vgp_has "$VERMD" 'verify_bypass.hash_engine')" "yes"
+chk "  row · unbacked · needed_by 의 뜻을 적는다"                              "$(vgp_has "$VERMD" '`unbacked`') $(vgp_has "$VERMD" '(`needed_by`)')" "yes yes"
+chk "  해시 행은 필요 조건이지 증명이 아니라고 적는다"                         "$(vgp_has "$VERMD" 'necessary condition, never a proof')" "yes"
+chk "verifier.md: 주소 창 표(address_windows, 항목 8)는 참고 지표이고 판정을 낮추지 않는다" \
+    "$(vgp_has "$VERMD" '(`address_windows`, item 8') $(vgp_has "$VERMD" 'never lowers the verdict')" "yes yes"
 
 # =============================================================================
 # 8. 증거 준비 (verify_prep.py)

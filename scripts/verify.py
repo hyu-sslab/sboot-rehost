@@ -24,6 +24,12 @@ a gate would make every MediaTek run UNVERIFIED and blur what the gates answer
 (did this console come out of the firmware?) - but the label carries it:
   VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed
 
+Two more things are read from STATIC.md and reported, never gated: whether the row saying the
+firmware's digest is computed by a hardware engine exists (verify_bypass.hash_engine; the ledger
+check in check_change.sh turns its absence into a rejection of a labelled hash bypass), and, for
+a mixed-architecture machine only, whether the "address windows" table is there and complete
+(address_windows, reference item 8).
+
 This is stage 1 of a two-stage check. The verifier agent re-examines the
 verdict_script.json produced here and may lower the verdict freely; raising it
 requires byte-level evidence.
@@ -229,7 +235,8 @@ def check_bypass(workdir, strict=False, ledger=None):
         return False, f"{os.path.basename(path)}: 항목 수가 어긋납니다 {counts}"
     if strict:
         built, _skipped = machine_sources(workdir)
-        issues = vg.ledger_issues(vg.parse_ledger(text), vg.scan_tags(built))
+        issues = vg.ledger_issues(vg.parse_ledger(text), vg.scan_tags(built),
+                                  hash_engine=vg.hash_engine_state(workdir))
         if issues:
             return False, (f"{os.path.basename(path)}: 우회 {entries} 건, 4 항목은 갖췄으나 기록에 "
                            f"문제가 {len(issues)} 건 있습니다: "
@@ -743,10 +750,26 @@ def verify_full(workdir, args):
     items.append({"n": 7, "gate": False, "name": "우회 기록 4 항목 (참고)",
                   "pass": ok, "evidence": detail})
 
+    # The STATIC.md "address windows" table: a reference indicator for the mixed-architecture
+    # machine only. Another machine gets no item (a note in the result says why).
+    windows = vg.address_windows_report(workdir, sources)
+    if windows["applicable"]:
+        ok = (windows["status"] == "present" and windows["windows"] > 0
+              and windows["security_effect_empty"] == 0)
+        if windows["status"] == "present":
+            ev = ("STATIC.md 주소 창 표: 창 %d 행, 보안 영향(security_effect) 칸이 빈 행 %d, "
+                  "true 로 적힌 행 %d" % (windows["windows"], windows["security_effect_empty"],
+                                       windows["security_effect_true"]))
+        else:
+            ev = "STATIC.md 주소 창 표: %s — %s" % (windows["status"], windows["note"])
+        items.append({"n": 8, "gate": False, "name": "주소 창 표 (참고)",
+                      "pass": ok, "evidence": ev, "detail": windows})
+
     banner = re.search(re.escape(kernel_tok.encode("utf-8")), guest["bytes"]) is not None
     extra = {
         "hay": hay,
         "verify_bypass": report,
+        "address_windows": windows,
         "guest_console": {
             "uart_lines": guest["uart_lines"], "memdump_lines": guest["memdump_lines"],
             "host_lines_dropped": guest["host_dropped"],
@@ -886,6 +909,7 @@ def main():
     }
     if unified:
         result["verify_bypass"] = bypass
+        result["address_windows"] = extra["address_windows"]
         result["guest_console"] = extra["guest_console"]
         result["storage_controller"] = dict(storage, kind=kind)
         if kind == "ufs":
