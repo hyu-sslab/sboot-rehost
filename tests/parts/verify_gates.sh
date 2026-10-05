@@ -558,13 +558,22 @@ python3 "$VT/mkgpt.py" "$W"
 printf '{"prism":"forged","param":"synthesized","vbmeta":"modified","boot":"firmware"}\n' > "$W/fw/lu_provenance.json"
 printf 'S-BOOT # \nFollowing commands are supported\nverify ok\nsbc_en = 0\n' > "$W/07_logs/console_1.txt"
 printf 'sbc_en = 0\0' >> "$W/03_bootloader/fw.bin"
+# 펌웨어 상태 토큰은 스크립트가 아니라 static-analyzer 가 도출한 status_tokens.txt 에서 온다
+printf '# 도출한 상태 토큰\nsbc_en\n' > "$W/status_tokens.txt"
 J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
 chk "우회 장부 신호: 표지 F 와 'digest' 문구 행 (3 건)"      "$(echo "$J" | vgp_j '[s["count"] for s in d["verify_bypass"]["signals"] if s["id"]=="ledger"][0]')" "2"
 chk "  (#1 은 F + digest 이므로 한 번만 센다)"               "$(echo "$J" | vgp_j '[x["id"] for s in d["verify_bypass"]["signals"] if s["id"]=="ledger" for x in s["items"]]')" "['1', '3']"
 chk "매체의 위조(forged)·수정(modified) 파티션"              "$(echo "$J" | vgp_j '[(s["id"], s["count"]) for s in d["verify_bypass"]["signals"] if s["id"] in ("forged_media","modified_images")]')" "[('forged_media', 1), ('modified_images', 1)]"
 chk "  위조 파티션의 AVB 푸터 매직(AVBf)을 매체에서 확인"          "$(echo "$J" | vgp_j '[x for s in d["verify_bypass"]["signals"] if s["id"]=="forged_media" for x in s["items"]]')" "[{'partition': 'prism', 'avb_footer': True}]"
 chk "  합성한 매체(lu0.img)는 게이트 2 의 참조 집합에 들어가지 않는다"  "$(echo "$J" | vgp_j '[x["file"] for x in d["items"][1]["detail"]["reference"]["excluded"]]')" "['lu0.img']"
-chk "펌웨어 자신의 상태 토큰 (sbc_en)"                       "$(echo "$J" | vgp_j '[x["token"] for s in d["verify_bypass"]["signals"] if s["id"]=="firmware_status" for x in s["items"]]')" "['sbc_en']"
+chk "펌웨어 자신의 상태 토큰 (status_tokens.txt 에서 도출)"       "$(echo "$J" | vgp_j '[x["token"] for s in d["verify_bypass"]["signals"] if s["id"]=="firmware_status" for x in s["items"]]')" "['sbc_en']"
+# 도출된 토큰이 없으면 아무 벤더 문자열도 스스로 찾지 않는다 (스크립트에 벤더 문자열 없음)
+mv "$W/status_tokens.txt" "$W/status_tokens.off"
+chk "도출된 토큰이 없으면 상태 로그를 찾지 않고 그 사실을 밝힘" \
+    "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '[(s["count"], "status_tokens.txt" in s["label"]) for s in d["verify_bypass"]["signals"] if s["id"]=="firmware_status"]')" "[(0, True)]"
+mv "$W/status_tokens.off" "$W/status_tokens.txt"
+chk "verify_gates.py 에 벤더 상태 문자열이 없다" \
+    "$(grep -c -e 'sbc_en' -e 'NS-CHIP' -e 'Hash does not match' "$REPO/scripts/verify_gates.py" | head -1)" "0"
 chk "음성 시험 미실시는 건수가 아니라 '증명 안 됨'으로 표기"   "$(echo "$J" | vgp_j '(d["verify_bypass"]["unproven"], [s["count"] for s in d["verify_bypass"]["signals"] if s["id"]=="negative_test"])')" "(True, [0])"
 chk "판정 문구에 건수와 reached_bypassed 를 병기"             "$(echo "$J" | vgp_j '(d["verdict"], d["verify_bypass"]["count"], d["verdict_label"])')" "('VERIFIED', 5, 'VERIFIED (출처 검증 통과) · 검증 우회 5건 · verify_ok: reached_bypassed')"
 # 음성 시험: 훼손해도 새 실패 줄이 없으면 우회의 증거
@@ -581,6 +590,9 @@ chk "우회 신호가 없으면 문구는 '출처 검증 통과' 그대로"  "$(
 chk "게이트가 실패하면 UNVERIFIED (우회 건수는 따로)"      "$(printf 'static const char *p = \"Following commands are supported\";\n' > "$W/06_machine/machine_full.c"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["verdict"], d["verdict_label"])')" "('UNVERIFIED', '출처 검증 실패')"
 chk "--bypass-ledger · --status-token 으로 다른 장부·토큰을 줄 수 있다" \
     "$(printf 'x\n' > "$W/07_logs/note.txt"; printf '### #9 a\n- 대상: x\n- 이유: unlock 상태를 바꿈\n- 방법: m\n- 부작용: s\n' > "$VT/other_ledger.md"; printf 'static void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\n' > "$W/06_machine/machine_full.c"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --bypass-ledger "$VT/other_ledger.md" --status-token verify | vgp_j '(d["verify_bypass"]["count"], [x["token"] for s in d["verify_bypass"]["signals"] if s["id"]=="firmware_status" for x in s["items"]])')" "(2, ['verify'])"
+
+chk "우회 장부 신호: 한글로만 쓴 행(메타 없음)도 검증 우회로 센다 — 해시·서명·검증" \
+    "$(printf '### #7 해시 비교 결과 변경\n- 대상: 서명 비교 함수\n- 이유: 해시 엔진이 없음\n- 방법: 결과를 0 으로 고정\n- 부작용: s\n\n### #8 타이머\n- 대상: 타이머\n- 이유: 멈춤\n- 방법: 값 고정\n- 부작용: 검증 안 됨\n' > "$VT/ko_ledger.md"; vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" --bypass-ledger "$VT/ko_ledger.md" | vgp_j '[(x["id"], x["why"]) for s in d["verify_bypass"]["signals"] if s["id"]=="ledger" for x in s["items"]]')" "[('7', \"제목·대상·이유·방법에 '해시'\")]"
 
 # =============================================================================
 # 7. 우회 장부 — check_change.sh (부작용 · 메타 · 표 행 대응)
@@ -655,6 +667,39 @@ chk "태그가 하나도 없으면 대응 검사는 하지 않는다 (기존 장
 $E2_OK" 'int a;\nint b2;\n')" "0"
 chk "한 번호로 묶은 제목(#2~#4)은 반려"                            "$(vgp_cc "$E1" "$E1
 $(printf '%s' "$E2_OK" | sed 's/### #2 둘째/### #2~#4 묶음/')")" "2"
+# 표지 F 필수 — 검증 경로를 건드리는 새 기록은 라벨 없이 통과하지 못한다 (찾아낸 우회 사례:
+# 한글로 쓴 해시 비교 우회가 메타 줄도 표지도 없이 장부 검사를 통과하고 0 건으로 세어졌다)
+E7_HASH='### #7 해시 비교 결과 변경
+- 대상: 부트로더의 서명 비교 함수 (RSA 결과 비교)
+- 이유: 해시 엔진이 없어 비교가 항상 틀림
+- 방법: 비교 결과를 0 으로 고정
+- 부작용: 서명이 틀린 이미지도 통과한다'
+chk "표지 F 필수: 메타 줄 없이 한글로 쓴 해시·서명 비교 우회는 반려"        "$(vgp_cc "$E1" "$E1
+$E7_HASH" 'int a;\nint b7;\n')" "2"
+chk "  사유가 번호와 '표지 F' 를 짚는다"                                  "$(vgp_ccj '"#7" in d["reason"] and "표지 F" in d["reason"]')" "True"
+chk "  verify_gates.py ledger 도 같은 기록을 verify_unlabelled 로 지적한다 (ok=false)" \
+    "$(printf '%s\n' "$E7_HASH" > "$VT/e7.md"; python3 "$VGPY" ledger "$CW" --ledger "$VT/e7.md" | vgp_j '(d["ok"], [i["kind"] for i in d["issues"]])')" "(False, ['verify_unlabelled'])"
+chk "  표지 F 를 달면 통과"                                              "$(vgp_cc "$E1" "$E1
+$E7_HASH
+- 메타: 종류=P; 표지=F; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "0"
+chk "  메타는 있어도 표지가 F 가 아니면 반려 (종류=P · 표지=K)"              "$(vgp_cc "$E1" "$E1
+$E7_HASH
+- 메타: 종류=P; 표지=K; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "2"
+chk "  영어로만 쓴 기록(digest·signature)도 반려"                         "$(vgp_cc "$E1" "$E1
+$(printf '%s' "$E2_OK" | sed 's/^- 대상: t2/- 대상: digest compare in the signature check/')")" "2"
+chk "  종류=M (엔진을 모델링해 값이 실제로 계산됨)은 F 를 강요하지 않는다"    "$(vgp_cc "$E1" "$E1
+$E7_HASH
+- 메타: 종류=M; 출처=A; 도출=semi" 'int a;\nint b7;\n')" "0"
+chk "  이 회차에 새로 쓴 기록만 막는다: 기준선의 옛 기록은 라벨이 없어도 통과" "$(vgp_cc "$E1
+$E7_HASH" "$E1
+$E7_HASH
+$E2_OK")" "0"
+chk "  그 옛 기록을 이번 회차에 고쳐 쓰면 다시 라벨을 요구한다"             "$(vgp_cc "$E1
+$E7_HASH" "$E1
+$(printf '%s' "$E7_HASH" | sed 's/항상 틀림/항상 틀림 (재도출)/')")" "2"
+chk "  부작용 칸의 '검증'·'서명' 은 세지 않는다 (무엇이 검증 안 되는지 적는 칸)" "$(vgp_cc "$E1" "$E1
+$E2_OK
+$(printf '%s' "$E2_OK" | sed 's/#2/#3/; s/둘째/셋째/; s/타이머가 멈춘다/서명 검증이 이 경로에서 안 된다/')")" "0"
 # 한 변경 검문의 기존 동작은 그대로
 chk "기존: 소스 2 개를 동시에 고치면 반려"  "$(printf 'int x;\n' > "$CW/06_machine/other.c"; printf 'int a;\nint b;\n' > "$CW/06_machine/machine.c"; printf '%s\n' "$E1" > "$CW/06_machine/bypasses.md"; bash "$S/check_change.sh" "$CW" snapshot >/dev/null; printf 'int a;\nint bX;\n' > "$CW/06_machine/machine.c"; printf 'int x2;\n' > "$CW/06_machine/other.c"; bash "$S/check_change.sh" "$CW" verify >/dev/null 2>&1; echo $?)" "2"
 bash "$S/check_change.sh" "$CW" restore >/dev/null 2>&1

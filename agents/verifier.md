@@ -113,7 +113,9 @@ result lists `skipped_stale`) for:
 - strings living in a file outside `06_machine/` that the machine includes from the
   QEMU tree
 - a computed address into the pstore range (`base + offset`) - the scan sees only
-  constants
+  constants. With a memory-dump plan the gate-1 evidence lists every call that writes guest
+  memory (`address_space_write`, `cpu_physical_memory_write`, ...) and the functions they sit
+  in: read those functions and say which addresses they can reach
 - input made inside the registered receive callback itself (it is allowed to write
   the rx buffer, so it is allowed to invent the bytes it writes)
 - a second way to reach the UART or QEMU's stdout (`printf`, `puts`, `write(1,…)`)
@@ -134,7 +136,7 @@ hides a bypassed verification is misleading**, so the report is mandatory:
 | `ledger` | rows of `06_machine/bypasses.md` flagged `표지=F`, or whose reason/target mentions avb, digest, memcmp, unlock, verifiedboot, sbc |
 | `forged_media` | partitions the medium was built with `kind: forged` (and whether they carry an AVB footer) |
 | `modified_images` | signed images whose bytes were changed (`kind: modified`) |
-| `firmware_status` | the firmware's **own** status lines in the guest console (`sbc_en`, `NS-CHIP`, `lock_state`, `verifiedbootstate`, `Hash does not match`). They are the firmware's strings, but the machine chose the values behind them |
+| `firmware_status` | the firmware's **own** status lines in the guest console, looked up by the tokens the static-analyzer derived into `status_tokens.txt` (secure-boot enable, device lock state, verified-boot state, a hash-mismatch message - whatever this firmware calls them) plus any `--status-token`. They are the firmware's strings, but the machine chose the values behind them. **No file = nothing was looked for**: the signal then says so in its label, and you read the console for such lines yourself |
 | `negative_test` | a round on a medium with **one byte flipped** (`make_negative_image.py`): did the firmware print a failure the intact run did not? A stubbed verifier answers "equal" to everything, so **no new failure line is evidence of a bypass** |
 
 Rules:
@@ -200,7 +202,7 @@ numbers. Report what it found; it does not lower the verdict either.
 |---|---|---|
 | 우회 장부 (표지 F · avb/digest/…) | n | #90 …, #121 … |
 | 위조·수정한 매체 | n | … |
-| 펌웨어 자신의 상태 로그 | n | sbc_en = 0 … |
+| 펌웨어 자신의 상태 로그 | n | (콘솔에서 찾은 줄) … |
 | 음성 시험 | 실시/미실시 | 훼손 후 새 실패 줄 <있음/없음> |
 
 (검증 우회가 없고 음성 시험도 했으면 한 줄로 "없음".)

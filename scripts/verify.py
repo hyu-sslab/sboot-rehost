@@ -811,8 +811,10 @@ def main():
                              "watch must look for - the same values item 4 verifies - and exit")
     parser.add_argument("--pc", action="append",
                         help="expected stage entry PC; derived from STATIC.md / stage_map.json when omitted")
-    parser.add_argument("--surface", default="shell", choices=("shell", "fastboot"),
-                        help="the bootloader's interactive surface")
+    parser.add_argument("--surface", default="shell", choices=("shell", "fastboot", "none"),
+                        help="the bootloader's interactive surface; none = the bootloader has "
+                             "no input surface (the input-origin checks then look for a machine "
+                             "that seeds its own receive buffer, with no command token)")
     parser.add_argument("--input-token", default=None,
                         help="the command the host injects; must not appear in the "
                              "machine sources (fastboot default: getvar:)")

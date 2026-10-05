@@ -1014,6 +1014,15 @@ def plan_ranges(workdir):
         return []
 
 
+# Calls through which a machine writes guest memory. The protected-range check above sees
+# only integer CONSTANTS inside the range; an address computed at run time (base + offset)
+# is invisible to it, so where the machine writes at all is listed for the reader. Reported,
+# never a gate: a machine legitimately places its stages and initialises its vector page.
+_GUEST_WRITE = re.compile(
+    r"^(?:address_space_(?:write\w*|rw|st\w*)|cpu_physical_memory_(?:write|rw)|dma_memory_(?:write|rw)|"
+    r"(?:stb|stw|stl|stq)_phys|memory_region_get_ram_ptr)$")
+
+
 def source_negative(facts_list, console, protected=None, skipped=(), deadline=None):
     """Gate 1 over already-analysed files. Returns the full result dict."""
     view = ConsoleView.of(console)
@@ -1027,11 +1036,18 @@ def source_negative(facts_list, console, protected=None, skipped=(), deadline=No
                 if base <= v < base + size:
                     hits.append({"file": f.name, "line": ln, "value": hex(v),
                                  "range": "%s+%s" % (hex(base), hex(size))})
+    guest_writes = []
+    if protected:
+        for f in facts_list:
+            for (name, ln, func) in f.calls:
+                if _GUEST_WRITE.match(name):
+                    guest_writes.append({"file": f.name, "line": ln, "call": name, "func": func})
     exempt = collections.Counter()
     for f in facts_list:
         exempt.update(f.exempt)
     return {
         "leaks": leaks,
+        "guest_writes": guest_writes,
         "tx_paths": [{"file": a, "line": b, "call": c} for (a, b, c) in tx],
         "stdout_writers": [{"file": a, "line": b, "call": c} for (a, b, c) in stdout],
         "protected_hits": hits,
@@ -1084,6 +1100,11 @@ def source_negative_verdict(res, n_sources, timed_out=False):
                                                          ex.get("qemu_naming", 0))
     if res["skipped_stale"]:
         note += " · 빌드되지 않아 제외한 파일: %s" % res["skipped_stale"]
+    if res.get("guest_writes"):
+        funcs = sorted({w["func"] or "(전역)" for w in res["guest_writes"]})
+        note += (" · 게스트 메모리에 쓰는 호출 %d 곳 (함수 %s) — 계산된 주소는 정적으로 보지 "
+                 "못하므로 이 함수들이 보호 영역(pstore)에 쓰지 않는지 소스를 읽어 확인하십시오"
+                 % (len(res["guest_writes"]), ", ".join(funcs[:8])))
     if res["unbalanced"]:
         note += " · 괄호가 맞지 않는 곳 %d (건너뛴 것이 아니라 보수적으로 검사)" % res["unbalanced"]
     return True, note
@@ -1101,7 +1122,7 @@ def check_source_negative(sources, console_bytes, protected=None, skipped=(), fu
     except ScanTimeout:
         return source_negative_verdict({}, len(sources), timed_out=True)
     if not full:
-        res = dict(res, tx_paths=[], stdout_writers=[], protected_hits=[])
+        res = dict(res, tx_paths=[], stdout_writers=[], protected_hits=[], guest_writes=[])
     return source_negative_verdict(res, len(sources))
 
 
@@ -1710,6 +1731,29 @@ META_VOCAB = {
 }
 LEDGER_NAMES = ("bypasses.md", "우회_패치_목록.md")
 
+# Words in a ledger row that mean "this row changes what verified boot decides". A row's own
+# words are the only evidence a script has: whether the firmware's hash is computed by hardware
+# is a derived fact of one firmware, not something this file can know. Rows are written in
+# Korean (the fields are shown to the user), so the Korean words matter as much as the English
+# ones. ledger_issues() and bypass_report() read the same list: what the report counts as a
+# verification bypass is what the gate asks to be labelled.
+VERIFY_WORDS = re.compile(
+    r"(?i)avb|digest|memcmp|unlock|verified\s*boot|verifiedboot|sbc"
+    r"|hash|signature|\brsa\b|sha-?\d|secure\s*boot|rollback"
+    r"|검증|서명|해시|다이제스트|무결성|인증|잠금\s*해제|언락|보안\s*부팅|롤백")
+
+
+def verify_touch(entry):
+    """The first verification word in what an entry says it changes, or None.
+
+    Heading, 대상, 이유 and 방법 are read. 부작용 is not: it says what is no longer
+    verified, so it names verification in every honest entry."""
+    parts = [entry.get("heading") or ""]
+    for name in ("대상", "이유", "방법"):
+        parts.extend(entry["fields"].get(name, []))
+    m = VERIFY_WORDS.search(" ".join(parts))
+    return m.group(0) if m else None
+
 
 def find_ledger(workdir):
     src = os.path.join(workdir, "06_machine")
@@ -1845,6 +1889,15 @@ def ledger_issues(entries, tags=(), baseline=None):
     side_effect_empty   부작용 is empty or "(기록 없음)": the field the run reads
                         FIRST when it stalls, so an empty one is worse than none
     meta_vocab          the optional 메타 line uses words outside the vocabulary
+    verify_unlabelled   대상/이유/방법 touch verification (verify_touch) but the entry has
+                        no 표지=F and is not 종류=M. A verification bypass must carry the
+                        label, and an entry with no 메타 line cannot carry one. 종류=M
+                        (the engine is modelled and the digest really computed) is the
+                        honest path (a) of the hardware-hash ladder and must not be forced
+                        to claim a forgery; bypass_report() still counts such a row, so the
+                        exemption hides nothing. The script cannot tell whether the
+                        hash really is hardware-computed: that premise is the
+                        static-analyzer's to derive, and this check does not read it
     bundled_ids         one heading covering several numbers (`#42~#44`)
     dup_id              two entries with the same number
     tag_no_entry / dup_tag / entry_no_tag
@@ -1873,6 +1926,13 @@ def ledger_issues(entries, tags=(), baseline=None):
         for err in e.get("meta_errors", []):
             issues.append({"kind": "meta_vocab", "id": e.get("id"), "line": e["line"],
                            "message": "%s: %s" % (label(e), err)})
+        word = verify_touch(e)
+        if word and "F" not in (e["meta"].get("표지") or []) and e["meta"].get("종류") != "M":
+            issues.append({"kind": "verify_unlabelled", "id": e.get("id"), "line": e["line"],
+                           "message": "%s: 대상·이유·방법이 검증 경로('%s')를 건드리는데 표지 F 가 없습니다 — "
+                                      "검증 결과를 바꾸거나 무력화했다면 '- 메타: 종류=P; 표지=F; ...' 를 "
+                                      "달고, 엔진을 모델링해 값이 실제로 계산되는 것이면 종류=M 으로 적습니다 "
+                                      "(라벨 없는 검증 우회는 허용하지 않습니다)" % (label(e), word)})
         if e.get("heading") and _BUNDLE_RE.search(e["heading"]):
             issues.append({"kind": "bundled_ids", "id": e.get("id"), "line": e["line"],
                            "message": "%s: 한 제목이 여러 번호를 묶었습니다 — 표 1행 = 우회 1건입니다"
@@ -1904,12 +1964,27 @@ def ledger_issues(entries, tags=(), baseline=None):
 # =============================================================================
 # Verification-bypass report (a report, not a gate)
 # =============================================================================
-# Words in a ledger row that mean "this row changes what verified boot decides".
-VERIFY_WORDS = re.compile(r"(?i)avb|digest|memcmp|unlock|verified\s*boot|verifiedboot|sbc")
-# The firmware's own status lines. These strings are labels for a report; none of
-# them drives machine behaviour. Extend per firmware with --status-token.
-FIRMWARE_STATUS_TOKENS = ("sbc_en", "NS-CHIP", "lock_state", "verifiedbootstate",
-                          "Hash does not match")
+# The firmware's own status lines are a report, never a gate, and WHICH strings they are is
+# a fact about one firmware: static-analyzer derives them into <workdir>/status_tokens.txt
+# (one token per line, '#' comments allowed; text after a TAB is a note), and --status-token
+# adds more. No vendor string lives in this script (CLAUDE.md section 3).
+STATUS_TOKENS_FILE = "status_tokens.txt"
+FIRMWARE_STATUS_TOKENS = ()
+
+
+def read_status_tokens(workdir):
+    """The tokens the static-analyzer derived for this firmware (empty when it has not)."""
+    path = os.path.join(workdir, STATUS_TOKENS_FILE)
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                tok = raw.rstrip("\r\n").split("\t", 1)[0].strip()
+                if tok and not tok.startswith("#") and tok not in out:
+                    out.append(tok)
+    except OSError:
+        pass
+    return out
 FAIL_MARKER = re.compile(rb"(?i)fail|error|invalid|mismatch|corrupt|reject|denied|panic")
 
 
@@ -1982,15 +2057,14 @@ def bypass_report(workdir, entries, console, neg_lines=None, medium_image=None,
         if "F" in (meta.get("표지") or []):
             why = "표지 F"
         else:
-            text = " ".join(e["fields"].get("이유", []) + e["fields"].get("대상", []))
-            m = VERIFY_WORDS.search(text)
-            if m:
-                why = "이유·대상에 '%s'" % m.group(0)
+            word = verify_touch(e)
+            if word:
+                why = "제목·대상·이유·방법에 '%s'" % word
         if why:
             flagged.append({"id": e.get("id"), "heading": (e.get("heading") or "")[:80],
                             "why": why})
-    signals.append({"id": "ledger", "label": "우회 장부의 검증 우회 행 (표지 F 또는 avb·digest·"
-                    "memcmp·unlock·verifiedboot·sbc)", "count": len(flagged),
+    signals.append({"id": "ledger", "label": "우회 장부의 검증 우회 행 (표지 F, 또는 제목·대상·이유·방법에 "
+                    "avb·digest·memcmp·unlock·verifiedboot·sbc·hash·signature·해시·서명·검증 등)", "count": len(flagged),
                     "items": flagged[:50]})
 
     kinds = load_medium_kinds(workdir, provenance, manifest)
@@ -2012,7 +2086,11 @@ def bypass_report(workdir, entries, console, neg_lines=None, medium_image=None,
 
     text = console["bytes"] if isinstance(console, dict) else console
     seen = []
-    for tok in tuple(FIRMWARE_STATUS_TOKENS) + tuple(status_tokens):
+    tokens = []
+    for tok in tuple(FIRMWARE_STATUS_TOKENS) + tuple(read_status_tokens(workdir)) + tuple(status_tokens):
+        if tok and tok not in tokens:
+            tokens.append(tok)
+    for tok in tokens:
         b = tok.encode("utf-8")
         at = text.find(b)
         if at >= 0:
@@ -2020,7 +2098,9 @@ def bypass_report(workdir, entries, console, neg_lines=None, medium_image=None,
             end = text.find(b"\n", at)
             seen.append({"token": tok, "line": text[ln:end if end >= 0 else None]
                          .decode("latin-1")[:160]})
-    signals.append({"id": "firmware_status", "label": "펌웨어 자신의 상태 로그 (게스트 콘솔)",
+    signals.append({"id": "firmware_status",
+                    "label": "펌웨어 자신의 상태 로그 (게스트 콘솔)" +
+                             ("" if tokens else " — 도출된 토큰이 없어 찾지 않았습니다 (status_tokens.txt)"),
                     "count": len(seen), "items": seen})
 
     if neg_lines is None:

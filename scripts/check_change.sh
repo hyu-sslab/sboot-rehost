@@ -18,6 +18,10 @@
 #      uses the vocabulary, and patch-table rows tagged /* bypass:<id> */ map one
 #      to one onto entries (scripts/verify_gates.py ledger). Only entries new or
 #      edited since the snapshot are held to it - a fixer cannot repair history.
+#      An entry whose 대상/이유/방법 touch verification (Korean or English words)
+#      must carry 표지=F, or 종류=M when the engine is modelled and the digest
+#      really computed. The words are a heuristic: whether the firmware's hash
+#      is computed by hardware is not checked here.
 #
 # The reason field is surfaced to the user, so it is written in Korean.
 #
