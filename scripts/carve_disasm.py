@@ -131,6 +131,16 @@ def score_entry(path, off):
     data = open(path, "rb").read()
     chunk = data[off:off + 0x100]
     md = _md()
+    isa = "thumb" if ARCH == "arm32" else None
+    if ARCH == "arm32" and len(chunk) >= 4:
+        # Exception vectors and crt0 are ARM-state code. Decoding them as Thumb
+        # gives plausible-looking garbage and a score that means nothing, so an
+        # entry that starts with an ARM branch / `ldr pc` is decoded as ARM.
+        w = struct.unpack_from("<I", chunk)[0]
+        if (w & 0xFF000000) == 0xEA000000 or (w & 0xFFFFF000) == 0xE59FF000:
+            md = _md_arm()
+            md.skipdata = True
+            isa = "arm"
     insns = list(md.disasm(chunk, off))
     text = "\n".join(f"{i.mnemonic} {i.op_str}" for i in insns)
     score = 0
@@ -146,7 +156,7 @@ def score_entry(path, off):
             score += 2; reasons.append("cpsid/CPSR (+2)")
         if any(i.mnemonic in ("b", "bl", "blx") for i in insns[-5:]):
             score += 1; reasons.append("b/bl 끝 (+1)")
-        print(f"score: {score}/10  (arch=arm32)")
+        print(f"score: {score}/10  (arch=arm32, isa={isa})")
         for r in reasons: print(f"  {r}")
         print("--- 첫 0x40 디스어셈블 ---")
         for ins in insns[:16]:

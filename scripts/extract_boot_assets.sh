@@ -13,8 +13,10 @@ WORKDIR="$1"; BOOTIMG="$2"; SUPER="$3"; DTBIN="$4"
 FW="$WORKDIR/fw"; mkdir -p "$FW"
 
 echo "== boot.img 언팩 =="
-if command -v unpack_bootimg >/dev/null 2>&1; then
-    unpack_bootimg --boot_img "$BOOTIMG" --out "$FW/_boot" >/dev/null
+# UNPACK_BOOTIMG: 표준 도구 경로 (기본: PATH 의 unpack_bootimg). 없는 경로를 주면 폴백이 돈다.
+UNPACK="${UNPACK_BOOTIMG:-unpack_bootimg}"
+if command -v "$UNPACK" >/dev/null 2>&1; then
+    "$UNPACK" --boot_img "$BOOTIMG" --out "$FW/_boot" >/dev/null
     cp "$FW/_boot/kernel"  "$FW/Image.gz" 2>/dev/null || cp "$FW/_boot/kernel" "$FW/Image"
     cp "$FW/_boot/ramdisk" "$FW/initramfs.cpio.gz" 2>/dev/null || true
     ls "$FW/_boot"/dtb* >/dev/null 2>&1 && cp "$FW/_boot"/dtb* "$FW/" || true
@@ -24,14 +26,25 @@ else
 import sys,struct,os
 b=open(sys.argv[1],'rb').read(); fw=sys.argv[2]
 assert b[:8]==b'ANDROID!', "not an Android boot image"
-ps=struct.unpack_from('<I',b,0x28)[0] or 4096   # page size
-ks=struct.unpack_from('<I',b,0x08)[0]           # kernel size
-rs=struct.unpack_from('<I',b,0x10)[0]           # ramdisk size
+def u32(o): return struct.unpack_from('<I',b,o)[0]
+# header_version 은 0x28. v0 헤더는 이 자리에 다른 값(또는 0)을 쓰므로 범위를 벗어나면 v0 로 본다.
+hv=u32(0x28)
+if hv>4: hv=0
+ks=u32(0x08)                                    # kernel size
+if hv>=3:
+    ps=4096; rs=u32(0x0c)                       # v3/v4: 페이지 4096 고정, page_size 필드 없음
+else:
+    ps=u32(0x24) or 4096; rs=u32(0x10)          # v0-v2: page size 는 0x24 (0x28 이 아니다)
+assert ps&(ps-1)==0 and 0x200<=ps<=0x40000, "invalid page size %d"%ps
 def rup(n): return (n+ps-1)//ps*ps
 ko=ps; ro=ko+rup(ks)
 open(os.path.join(fw,'Image.gz' if b[ko:ko+2]==b'\x1f\x8b' else 'Image'),'wb').write(b[ko:ko+ks])
 if rs: open(os.path.join(fw,'initramfs.cpio.gz'),'wb').write(b[ro:ro+rs])
-print("  kernel",ks,"ramdisk",rs)
+if hv==2:                                       # v2: kernel, ramdisk, second, recovery dtbo, dtb 순
+    ss=u32(0x18); rdo=u32(0x660); ds=u32(0x670)
+    do=ro+rup(rs)+rup(ss)+rup(rdo)
+    if ds and do+ds<=len(b): open(os.path.join(fw,'dtb'),'wb').write(b[do:do+ds])
+print("  header v%d page %d kernel"%(hv,ps),ks,"ramdisk",rs)
 PY
 fi
 
