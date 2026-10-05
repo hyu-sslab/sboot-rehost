@@ -34,6 +34,26 @@ Usage:
                        [--origin container|medium|handoff] [--partition <name>]
                        [--out stage_map.json] [--grid 0x800] [--quiet]
 
+`--arch` is an input, not a default to trust: decide it first with
+
+  stage_map.py --detect-arch <image-or-container>
+
+which prints ONE JSON object on stdout and exits 0:
+
+  {"arch": "arm32"|"arm64"|"unknown",
+   "entry_signature": "gfh"|"vector_table"|"crt0"|"stub:<name>"|"none",
+   "basis": ["<evidence line>", ...],
+   "confidence": "derived"|"cross_checked"|"unconfirmed"}
+
+arch is that of the ISA the image's first stage is entered in. It is named only when
+the image carries a structural signature (the entry a GFH header declares, a vector
+table or crt0 at the payload start, an AArch32 self-relocation stub, an AArch64
+CurrentEL/VBAR stub); byte-pattern statistics alone never name it. `cross_checked`
+means two independent evidence classes agree and none disagrees, `derived` one.
+`unknown` (confidence `unconfirmed`) is a real answer: no signature, signatures of
+both ISAs, or a signature the statistics contradict. basis always says why. Run it
+per image: a chain can mix ISAs (the first container's answer is not the chain's).
+
 One image per run. A chain whose stages live in several images (a preloader
 container, then a bootloader the preloader reads from the medium) is mapped one
 image at a time - `--origin medium --partition <name>` for the later ones - and
@@ -51,10 +71,13 @@ Output is schema v2: every v1 field is kept, and each stage also carries
 arch, origin, entered_by, entry_pc (absolute), anchors, confidence, container.
 
 Exit codes:
-  0  a map was produced (possibly with unresolved bases - see `confidence`)
-  2  --merge: an input is not a stage map (unreadable, not JSON, no stages list)
+  0  a map was produced (possibly with unresolved bases - see `confidence`);
+     --detect-arch: the JSON object was printed (arch may be unknown)
+  2  --merge: an input is not a stage map (unreadable, not JSON, no stages list);
+     --detect-arch: the file cannot be read
   3  no entry signature was found for this architecture: caller should report
      BLOCKED_ARCH rather than pretend the image has no stages
+  64 --detect-arch was combined with an image or --merge (a usage error, not a read failure)
 """
 import argparse
 import json
@@ -325,9 +348,11 @@ BRLYT_ID = b"BRLYT"
 
 GFH_SCAN = 0x2000             # how far past the payload start a GFH is looked for
 SELF_RELOC_SCAN = 0x2000      # startup code window searched for the relocation stub
-COPY_END_TOLERANCE = 192      # |copy end - link address - header payload size|, bytes. A threshold, not a
-                              # device value: 0xC0 was the gap on the one reference image (a footer
-                              # past the copied code), so anything much larger is a different image
+COPY_END_TOLERANCE = 192      # |copy end - link address - header payload size|, bytes. Calibrated on ONE image:
+                              # 0xC0 was the gap there (a footer past the copied code), so this number is
+                              # fitted to that image and has no margin on it. Revisit with more images; a
+                              # longer footer rejects the self-relocation anchor and leaves the stage
+                              # `unconfirmed` (conservative, not wrong)
 MIN_STRONG_HITS = 8           # pointers that must land for the pool alone to carry an anchor
 CONTROL_RATIO = 3             # the base must beat every shifted control base by this factor
 CONTROL_SHIFTS = (4, 8, 0x10, 0x20, 0x100, 0x200, 0x400, 0x800, 0x1000)
@@ -522,6 +547,13 @@ def find_self_relocation_arm32(words):
                 break
         out.append(rec)
     return out
+
+
+def payload_words(data, lo):
+    """The payload's 32-bit words, without the 0x00/0xFF tail that pads a flash image."""
+    p = data[lo:]
+    used = (len(p.rstrip(b"\x00\xff")) + 3) // 4 * 4
+    return struct.unpack_from("<%dI" % (min(used, len(p) // 4 * 4) // 4), p)
 
 
 def _is_branch_arm(w):
@@ -1023,9 +1055,7 @@ def build_map_arm32(data, runs, hints, grid, origin, partition):
         notes.append("컨테이너 페이로드 시작을 확정하지 못해 파일 선두에서 도출했습니다 — "
                      "container.confidence=unconfirmed")
 
-    p = data[lo:]
-    used = (len(p.rstrip(b"\x00\xff")) + 3) // 4 * 4
-    words = struct.unpack_from("<%dI" % (min(used, len(p) // 4 * 4) // 4), p)
+    words = payload_words(data, lo)
     gfh = find_gfh(data, lo)
     container["gfh"] = None
     if gfh:
@@ -1174,6 +1204,200 @@ def build_map(data, arch, hints, grid, origin="container", partition=None):
     }
 
 
+# ---- architecture detection (--detect-arch) ---------------------------------
+# `--arch` is the INPUT of every derivation above, so something has to decide it
+# before the first map is drawn, and it must not be a default: a MediaTek first
+# stage is AArch32, and reading it as AArch64 yields a plausible-looking map of
+# nothing. Detection reads the image and says which evidence it used. Evidence
+# comes in classes, and a class counts once however many lines it produced:
+#
+#   header        the entry a GFH header declares decodes as an ARM-state instruction
+#   entry_code    code at the entry has the shape of one ISA's startup: an 8-slot ARM
+#                 vector table or a CP15/CPSR crt0 at the payload start, or the crt0 a
+#                 GFH-declared entry branches to (AArch32); `mrs currentel` with a
+#                 `msr vbar_el*` beside it (AArch64). For a GFH image `header` and
+#                 `entry_code` are two facts about two places (the declared entry word,
+#                 the code it branches to), not one fact counted twice
+#   code_anchor   an AArch32 self-relocation stub (mov rX,pc / sub / ldr / cmp / beq)
+#   pattern       one ISA's function prologue/return encodings occur far more often
+#                 than they do in random bytes
+#
+# The container header itself says nothing about the ISA (an MTK header fronts both
+# AArch32 and AArch64 images), so it only tells where the payload starts. The
+# matchers are the ones the maps use; nothing here re-implements them.
+DETECT_SCAN_MAX = 16 << 20       # bytes of the image the scans look at
+PATTERN_MIN_HITS = 16            # a pattern class needs at least this many hits ...
+PATTERN_MARGIN = 16              # ... and this many times what random bytes would give
+                                 # (both fitted: checked on two real AArch32 images, synthetic images and
+                                 # random bytes; no AArch64 bootloader was available - revisit with one)
+
+# (mask, accepted values) per instruction family. The chance of a random word matching is
+# derived from the masks (len(values) * 2**-fixed_bits), not entered as a number.
+A64_PATTERNS = ((0xFFC07FFF, (0xA9807BFD, 0xA9007BFD, 0xA8C07BFD, 0xA9407BFD)),   # stp/ldp x29,x30,[sp..]
+                (0xFFFFFC1F, (0xD65F0000, 0xD63F0000)))                           # ret xN / blr xN
+A32_PATTERNS = ((0xFFFF4000, (0xE92D4000,)),                                      # push {..,lr}
+                (0xFFFF8000, (0xE8BD8000,)),                                      # pop {..,pc}
+                (0xFFFFFFFF, (0xE12FFF1E, 0xE49DF004, 0xE1A0F00E)))               # bx lr / pop {pc} / mov pc,lr
+
+
+def _word_hits(words, patterns):
+    hits = 0
+    for w in words:
+        for mask, vals in patterns:
+            if (w & mask) in vals:
+                hits += 1
+                break
+    return hits
+
+
+def _word_chance(patterns):
+    return sum(len(vals) * 2.0 ** -bin(mask).count("1") for mask, vals in patterns)
+
+
+def pattern_stats(data, lo, words):
+    """How often each ISA's own prologue/return encodings occur, against what random
+    bytes would give. `present` needs both an absolute floor and a margin over chance, so
+    ciphertext and compressed data (which are random bytes) never read as code.
+
+    Word-sized encodings only. Thumb is not counted: a 16-bit `push {..,lr}` is 1 halfword
+    in 256, and a push..pop pair measured on a real Thumb-2 bootloader came out within a
+    factor of two of random halfwords, so it cannot tell code from noise."""
+    def entry(hits, expected):
+        return {"hits": hits, "expected": round(expected, 2),
+                "present": hits >= max(PATTERN_MIN_HITS, PATTERN_MARGIN * expected)}
+    return {"words": len(words),
+            "a64": entry(_word_hits(words, A64_PATTERNS), len(words) * _word_chance(A64_PATTERNS)),
+            "a32": entry(_word_hits(words, A32_PATTERNS), len(words) * _word_chance(A32_PATTERNS))}
+
+
+def detect_arch(data):
+    """The ISA the image's first stage is entered in: arm32, arm64 or unknown, and why.
+
+    A structural signature (a class other than `pattern`) is required to name an
+    architecture; frequency counts alone only cross-check one or lean in the basis.
+    unknown is a legitimate answer and is what an image with no signature, a
+    signature of each ISA, or a signature the byte statistics decisively contradict gets.
+    """
+    basis = []
+
+    def result(arch, sig, conf):
+        return {"arch": arch, "entry_signature": sig, "basis": basis, "confidence": conf}
+
+    if len(data) < 32:
+        basis.append("파일이 %d 바이트뿐이라 아키텍처를 판단할 근거가 없습니다" % len(data))
+        return result("unknown", "none", "unconfirmed")
+
+    container = parse_container(data)
+    lo = 0
+    if container is None:
+        basis.append("알려진 컨테이너 헤더(MTK 0x58881688, EMMC_BOOT)와 일치하지 않음 - 파일 선두를 페이로드 시작으로 봄")
+    else:
+        if container["payload_offset"] is not None:
+            lo = container["payload_offset"]
+        basis.append("컨테이너 %s (매직 %s), 페이로드 시작 %s [%s] - 컨테이너 헤더는 아키텍처를 말하지 않아 "
+                     "근거로 세지 않고 페이로드 시작을 정하는 데만 씀"
+                     % (container["format"], container["magic"],
+                        hx(container["payload_offset"]) or "미확정", container["confidence"]))
+        if container["payload_offset"] is None:
+            basis.append("페이로드 시작을 확정하지 못해 파일 선두에서 찾음")
+
+    words = payload_words(data[:lo + DETECT_SCAN_MAX], lo)
+    if len(data) > lo + DETECT_SCAN_MAX:
+        basis.append("이미지가 %d MiB 를 넘어 앞 %d MiB 만 검사함" % (DETECT_SCAN_MAX >> 20, DETECT_SCAN_MAX >> 20))
+
+    # AArch32 signatures: (class, entry_signature, evidence line)
+    sig32 = []
+    gfh = find_gfh(data, lo)
+    if gfh:
+        entry_from_gfh(data, lo, gfh)
+    stubs = find_entry_stubs_arm32(data, lo, words, gfh)
+    for s in stubs:
+        if s["kind"] == "gfh_jump":
+            if s["isa"] == "arm":
+                sig32.append(("header", "gfh",
+                              "GFH FILE_INFO @%s 가 선언한 진입 %s (파일 @%s)의 워드가 ARM 상태 분기/ldr pc/crt0 로 해독됨"
+                              % (hx(gfh["file_offset"]), s["declared_pc"], hx(s["at"]))))
+                if _crt0_at(words, (s["at"] - lo) // 4):
+                    sig32.append(("entry_code", "gfh",
+                                  "그 진입이 닿는 코드가 CP15/CPSR 를 바로 설정함 (crt0)"))
+            else:
+                basis.append("GFH @%s 가 진입 %s 을 선언하나 그 워드가 ARM 상태 명령으로 해독되지 않음 - 근거로 세지 않음"
+                             % (hx(gfh["file_offset"]), s["declared_pc"]))
+        elif s["kind"] == "vector_table" and s.get("at_payload_start"):
+            sig32.append(("entry_code", "vector_table",
+                          "페이로드 선두 @%s 에 8 슬롯 ARM 벡터 테이블 (일곱 슬롯이 b / ldr pc, 분기 대상이 이미지 안)" % hx(s["at"])))
+        elif s["kind"] == "crt0":
+            sig32.append(("entry_code", "crt0",
+                          "페이로드 선두 @%s 가 CP15/CPSR 를 바로 설정하는 crt0 형태" % hx(s["at"])))
+    elsewhere = [s["at"] for s in stubs if s["kind"] == "vector_table" and not s.get("at_payload_start")]
+    if elsewhere:
+        basis.append("벡터 테이블 형태가 페이로드 선두가 아닌 곳(@%s%s)에도 있음 - 진입 근거로 세지 않음"
+                     % (hx(elsewhere[0]), " 외 %d곳" % (len(elsewhere) - 1) if len(elsewhere) > 1 else ""))
+    reloc = find_self_relocation_arm32(words)
+    if reloc:
+        sig32.append(("code_anchor", "stub:self_relocation",
+                      "자기재배치 스텁 @%s (mov rX,pc / sub / ldr / cmp / beq, 링크 주소 리터럴 %s)"
+                      % (hx(lo + reloc[0]["at"]), hx(reloc[0]["base"]))))
+
+    # AArch64 signature
+    sig64 = []
+    stubs64 = find_entry_stubs_arm64(data[:DETECT_SCAN_MAX])
+    if stubs64:
+        s = stubs64[0]
+        sig64.append(("entry_code", "stub:currentel_vbar_" + "_".join(s["vbar_writes"]),
+                      "AArch64 진입 스텁 @%s: mrs currentel 옆에 msr vbar_%s%s%s"
+                      % (hx(s["at"]), "/".join(s["vbar_writes"]),
+                         ", 앞에 adr" if s["adr_before"] else "",
+                         " (스텁 %d곳)" % len(stubs64) if len(stubs64) > 1 else "")))
+
+    st = pattern_stats(data, lo, words)
+    a32_present, a64_present = st["a32"]["present"], st["a64"]["present"]
+    basis.append("명령 패턴 빈도 (페이로드 %d 워드, 괄호는 무작위 바이트의 기대값): AArch64 프레임 stp/ldp·ret/blr %d (%s), "
+                 "AArch32 ARM 상태 push/pop/bx lr %d (%s) - Thumb 은 세지 않음"
+                 % (st["words"], st["a64"]["hits"], st["a64"]["expected"], st["a32"]["hits"], st["a32"]["expected"]))
+
+    def unknown(why):
+        basis.append("판정: unknown - " + why)
+        return result("unknown", "none", "unconfirmed")
+
+    if sig32 and sig64:
+        basis.append("AArch32 시그니처: " + "; ".join(l for _, _, l in sig32))
+        basis.append("AArch64 시그니처: " + sig64[0][2])
+        return unknown("AArch32 와 AArch64 진입 시그니처가 함께 있음 (두 ISA 가 섞인 이미지이거나 한쪽이 오탐). "
+                       "이미지별로 --arch 를 정해 확인해야 함")
+    if not sig32 and not sig64:
+        if a32_present != a64_present:
+            basis.append("통계만으로는 아키텍처를 단정하지 않음 (%s 패턴이 우세). 진입 시그니처가 없음"
+                         % ("AArch32" if a32_present else "AArch64"))
+        elif a32_present:
+            basis.append("AArch32 와 AArch64 패턴이 모두 우세 - 통계로도 가를 수 없음")
+        sample = data[lo:lo + (1 << 20)]
+        ent = entropy(sample) if len(sample) >= 4096 else 0.0
+        if ent >= ENC_MIN:
+            basis.append("페이로드 앞 1 MiB 의 엔트로피 %.2f (기준 %.1f 이상) - 암호화 또는 압축으로 보여 명령 패턴이 의미 없음"
+                         % (ent, ENC_MIN))
+        return unknown("진입 시그니처(GFH 진입, 벡터 테이블, crt0, 자기재배치 스텁, AArch64 CurrentEL/VBAR 스텁)를 하나도 찾지 못함")
+
+    arch, sigs, own, other = (("arm32", sig32, a32_present, a64_present) if sig32
+                              else ("arm64", sig64, a64_present, a32_present))
+    for _, _, line in sigs:
+        basis.append(line)
+    if other and not own:
+        return unknown("%s 시그니처가 있으나 명령 패턴 통계는 반대 ISA 쪽이 우세함 (시그니처가 오탐이거나 이미지 대부분이 다른 ISA)"
+                       % ("AArch32" if arch == "arm32" else "AArch64"))
+    classes = {c for c, _, _ in sigs}
+    if own and not other:
+        classes.add("pattern")
+    elif own and other:
+        basis.append("양쪽 ISA 의 패턴이 모두 우세 - 통계는 근거로 세지 않음 (혼합 이미지 가능)")
+    # strongest signature names the entry: header, then entry code, then the code anchor
+    order = {"header": 0, "entry_code": 1, "code_anchor": 2}
+    sig = sorted(sigs, key=lambda x: order[x[0]])[0][1]
+    conf = "cross_checked" if len(classes) >= 2 else "derived"
+    basis.append("판정: %s - 독립 근거 %d종 (%s)" % (arch, len(classes), ", ".join(sorted(classes))))
+    return result(arch, sig, conf)
+
+
 def merge_maps(paths):
     """(merged_map, error): the stages of several per-image maps, in the order given.
 
@@ -1227,6 +1451,9 @@ def main():
     ap.add_argument("--merge", nargs="+", metavar="MAP", default=None,
                     help="combine per-image stage maps, in chain order, instead of mapping an image")
     ap.add_argument("--arch", default="arm64", choices=("arm64", "arm32"))
+    ap.add_argument("--detect-arch", metavar="PATH", default=None,
+                    help="이미지(또는 컨테이너)가 어느 ISA 로 진입하는지 판정해 JSON 한 개를 출력하고 끝낸다. "
+                         "arch 는 arm32 | arm64 | unknown, 근거는 basis")
     ap.add_argument("--profile", default=None, help="profiles/<name>.yaml 의 stage_hints 사용")
     ap.add_argument("--origin", default="container",
                     choices=("container", "medium", "handoff"),
@@ -1239,6 +1466,22 @@ def main():
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
+    if args.detect_arch:
+        if args.image or args.merge:
+            print("stage_map: --detect-arch 는 이미지나 --merge 와 함께 쓸 수 없습니다", file=sys.stderr)
+            return 64
+        try:
+            with open(args.detect_arch, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            print("stage_map: %s: 읽을 수 없습니다 (%s)" % (args.detect_arch, exc), file=sys.stderr)
+            return 2
+        out = detect_arch(raw)
+        try:
+            sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        except UnicodeEncodeError:                 # a locale that cannot print Korean: escape instead
+            sys.stdout.write(json.dumps(out) + "\n")
+        return 0
     if args.merge:
         if args.image:
             # `--merge a.json b.json` swallows the file names, but a stray positional

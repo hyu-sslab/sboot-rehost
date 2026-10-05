@@ -143,6 +143,25 @@ for k in range(16):
     struct.pack_into("<Q", body, 0x1000 + 8 * k, 0x80000000 + 0x100 * k)
 struct.pack_into("<Q", body, 0x1000 + 8 * 16, 0x80000000 + 0x4000)   # BSS 시작(제로 패딩 시작)
 put("a64_anchor.bin", bytes(body) + bytes(0x4000))
+
+# --detect-arch 용: 한 가지 근거만 있는 이미지, 근거가 어긋나는 이미지, 근거가 없는 이미지
+put("lk_vtonly.bin", lk_image(LK_BASE, stub=False, nfun=0))             # 벡터 테이블만 (함수가 없어 패턴 근거도 없다)
+mixed = bytearray(lk_image(LK_BASE, stub=False))                        # ARM 벡터 테이블 + 함수들 ...
+mixed[LK_HDR + 0x3000:LK_HDR + 0x3000 + 16] = stub64()                  # ... 그리고 한가운데에 AArch64 진입 스텁
+put("lk_with_a64stub.bin", bytes(mixed))
+a64body = bytearray(lk_image(LK_BASE, stub=False, nfun=0))              # ARM 벡터 테이블 뒤가 전부 AArch64 프레임 레코드
+for o in range(LK_HDR + 0x400, LK_HDR + 0x4000, 4):
+    struct.pack_into("<I", a64body, o, 0xA9BF7BFD)
+put("lk_a64body.bin", bytes(a64body))
+badentry = bytearray(pl_image(PL_LOAD))                                 # GFH 는 있으나 선언한 진입이 0 뿐 (ARM 으로 해독 불가)
+badentry[0x880:0x8c0] = bytes(0x40)
+put("pl_badentry.bin", bytes(badentry))
+put("a64_stubonly.bin", stub64() + bytes(0x1000))                       # AArch64 스텁뿐, 패턴 근거 없음
+put("a64_nostub.bin", struct.pack("<I", 0xA9BF7BFD) * 0x1000 + struct.pack("<I", 0xD65F03C0) * 0x100)   # 프레임 레코드만
+rnd = random.Random(5)
+put("rand64k.bin", bytes(rnd.randrange(256) for _ in range(0x10000)))
+put("empty.bin", b"")
+put("tiny.bin", b"\x01\x02\x03\x04" * 4)
 PYGEN
 chk "합성 이미지 생성" "$([ -s "$SMA/lk_ok.bin" ] && [ -s "$SMA/pl_ok.bin" ] && echo yes)" "yes"
 
@@ -303,6 +322,93 @@ chk "  앵커 이름" "$(sm32_j "$SM_B" 'd["stages"][0]["anchors"][0]')" "bss_ze
 chk "  컨테이너 헤더가 없으면 null" "$(sm32_j "$SM_B" 'd["stages"][0]["container"]')" "None"
 
 # ---------------------------------------------------------------------------
+hdr "stage_map --detect-arch: 이미지가 스스로 말하는 ISA (기본값에 기대지 않는다)"
+sm32_det() {   # <이미지> <python 식: d 는 판정 JSON>
+  python3 "$S/stage_map.py" --detect-arch "$1" 2>/dev/null | python3 -c "import json,sys;d=json.load(sys.stdin);print($2)" 2>/dev/null
+}
+sm32_dt() { sm32_det "$1" 'd["arch"]+" "+d["entry_signature"]+" "+d["confidence"]'; }
+
+# 계약 (K1): stdout 에는 JSON 객체 하나, 키는 넷, 종료코드 0
+chk "stdout 은 한 줄짜리 JSON 객체 하나" \
+    "$(python3 "$S/stage_map.py" --detect-arch "$SMA/lk_ok.bin" 2>/dev/null | wc -l | tr -d ' ')" "1"
+chk "  키는 arch · basis · confidence · entry_signature 넷뿐" \
+    "$(sm32_det "$SMA/lk_ok.bin" '",".join(sorted(d))')" "arch,basis,confidence,entry_signature"
+chk "  종료코드 0" "$(python3 "$S/stage_map.py" --detect-arch "$SMA/lk_ok.bin" >/dev/null 2>&1; echo $?)" "0"
+chk "  unknown 이어도 종료코드 0 (답이다)" \
+    "$(python3 "$S/stage_map.py" --detect-arch "$SMA/rand64k.bin" >/dev/null 2>&1; echo $?)" "0"
+chk "  같은 입력은 같은 출력" \
+    "$([ "$(python3 "$S/stage_map.py" --detect-arch "$SMA/pl_ok.bin")" = "$(python3 "$S/stage_map.py" --detect-arch "$SMA/pl_ok.bin")" ] && echo same)" "same"
+SM_BEFORE="$(ls "$SMA" | cksum)"
+python3 "$S/stage_map.py" --detect-arch "$SMA/lk_ok.bin" >/dev/null 2>&1
+chk "  파일을 만들지 않는다 (stage_map.json 도 없다)" "$([ "$(ls "$SMA" | cksum)" = "$SM_BEFORE" ] && echo same)" "same"
+chk "--help 에 --detect-arch 가 있다" "$([ "$(python3 "$S/stage_map.py" --help | grep -c -- '--detect-arch')" -ge 1 ] && echo yes)" "yes"
+chk "없는 파일: 종료코드 2, stdout 은 비어 있다" \
+    "$(python3 "$S/stage_map.py" --detect-arch "$SMA/없는파일.bin" 2>/dev/null | wc -c | tr -d ' ') $(python3 "$S/stage_map.py" --detect-arch "$SMA/없는파일.bin" >/dev/null 2>&1; echo $?)" "0 2"
+chk "폴더를 주면 읽을 수 없으므로 종료코드 2" "$(python3 "$S/stage_map.py" --detect-arch "$SMA" >/dev/null 2>&1; echo $?)" "2"
+chk "이미지와 함께 주면 사용 오류 (종료코드 64, 2 는 읽기 실패 전용)" \
+    "$(python3 "$S/stage_map.py" "$SMA/lk_ok.bin" --detect-arch "$SMA/lk_ok.bin" >/dev/null 2>&1; echo $?)" "64"
+
+# 모든 합성 이미지가 계약의 어휘 안에서 답하고 근거를 단다
+SM_ALL="lk_ok lk_vtonly lk_nostub lk_size lk_skew lk_gfh lk_noext pl_ok pl_v1 pl_badentry noentry rand64k empty tiny a64_fake a64_anchor a64_stubonly a64_nostub lk_with_a64stub lk_a64body"
+SM_BAD=""
+for f in $SM_ALL; do
+  r="$(sm32_det "$SMA/$f.bin" 'int(d["arch"] in ("arm32","arm64","unknown") and d["confidence"] in ("derived","cross_checked","unconfirmed") and __import__("re").match(r"^(gfh|vector_table|crt0|stub:[a-z0-9_]+|none)$", d["entry_signature"]) is not None and len(d["basis"]) >= 1 and all(isinstance(b,str) and b for b in d["basis"]) and ((d["arch"]=="unknown") == (d["entry_signature"]=="none") == (d["confidence"]=="unconfirmed")))')"
+  [ "$r" = "1" ] || SM_BAD="$SM_BAD $f"
+done
+chk "모든 이미지가 어휘 안에서 답하고 근거(basis)를 단다 · unknown 일 때만 none/unconfirmed" "${SM_BAD:-none}" "none"
+
+# AArch32: 구조 근거 + 그 근거들이 몇 종 일치하는가
+chk "LK 꼴 (벡터 테이블 + 자기재배치 스텁 + 패턴): 셋이 일치하면 cross_checked" "$(sm32_dt "$SMA/lk_ok.bin")" "arm32 vector_table cross_checked"
+chk "  판정 줄이 독립 근거 3종을 말한다" "$(sm32_det "$SMA/lk_ok.bin" '"독립 근거 3종 (code_anchor, entry_code, pattern)" in d["basis"][-1]')" "True"
+chk "  컨테이너 헤더는 근거로 세지 않는다고 적는다" "$(sm32_det "$SMA/lk_ok.bin" 'any("근거로 세지 않고" in b for b in d["basis"])')" "True"
+chk "벡터 테이블뿐: 근거 한 종이면 derived" "$(sm32_dt "$SMA/lk_vtonly.bin")" "arm32 vector_table derived"
+chk "벡터 테이블 + 함수 패턴 (스텁 없음): 둘이 일치하면 cross_checked" "$(sm32_dt "$SMA/lk_nostub.bin")" "arm32 vector_table cross_checked"
+chk "프리로더 꼴 (GFH 가 선언한 진입이 ARM, 그 진입이 crt0 로 이어짐)" "$(sm32_dt "$SMA/pl_ok.bin")" "arm32 gfh cross_checked"
+chk "  GFH 위치와 선언한 진입이 근거 줄에 남는다" \
+    "$(sm32_det "$SMA/pl_ok.bin" 'any("GFH FILE_INFO @0x800" in b and "0x101c90" in b for b in d["basis"])')" "True"
+chk "GFH 가 있으나 선언한 진입이 ARM 으로 해독되지 않으면 그것만으로 arm32 라 하지 않는다" "$(sm32_dt "$SMA/pl_badentry.bin")" "unknown none unconfirmed"
+chk "  그렇게 판단한 이유가 basis 에 있다" "$(sm32_det "$SMA/pl_badentry.bin" 'any("해독되지 않음" in b for b in d["basis"])')" "True"
+chk "컨테이너 헤더가 없는 원시 페이로드도 선두 벡터 테이블로 판정" "$(sm32_dt "$SMA/raw.bin")" "arm32 vector_table cross_checked"
+chk "  컨테이너를 못 알아봤다고 적는다" "$(sm32_det "$SMA/raw.bin" 'any("알려진 컨테이너 헤더" in b for b in d["basis"])')" "True"
+chk "MTK 헤더인데 페이로드 시작을 못 정함: 스텁과 패턴으로 arm32, 확정 못 했다고 적는다" "$(sm32_dt "$SMA/lk_noext.bin")" "arm32 stub:self_relocation cross_checked"
+chk "  basis 에 페이로드 시작 미확정" "$(sm32_det "$SMA/lk_noext.bin" 'any("확정하지 못해" in b for b in d["basis"])')" "True"
+# AArch64
+chk "arm64 합성 이미지 (CurrentEL + VBAR 스텁 + 프레임 패턴)" "$(sm32_dt "$SMA/a64_fake.bin")" "arm64 stub:currentel_vbar_el3 cross_checked"
+chk "arm64 앵커 이미지" "$(sm32_dt "$SMA/a64_anchor.bin")" "arm64 stub:currentel_vbar_el3 cross_checked"
+chk "arm64 스텁뿐이면 derived" "$(sm32_dt "$SMA/a64_stubonly.bin")" "arm64 stub:currentel_vbar_el3 derived"
+# unknown 이 정답인 것들
+chk "무작위 바이트 파일은 unknown" "$(sm32_dt "$SMA/rand64k.bin")" "unknown none unconfirmed"
+chk "  고엔트로피라 명령 패턴이 의미 없다고 적는다" "$(sm32_det "$SMA/rand64k.bin" 'any("엔트로피" in b for b in d["basis"])')" "True"
+chk "MTK 매직 + 무작위 몸통은 unknown" "$(sm32_dt "$SMA/noentry.bin")" "unknown none unconfirmed"
+chk "빈 파일은 unknown (읽을 수는 있으므로 종료코드 0)" \
+    "$(sm32_dt "$SMA/empty.bin") $(python3 "$S/stage_map.py" --detect-arch "$SMA/empty.bin" >/dev/null 2>&1; echo $?)" "unknown none unconfirmed 0"
+chk "16 바이트 파일은 unknown" "$(sm32_dt "$SMA/tiny.bin")" "unknown none unconfirmed"
+chk "AArch64 프레임 레코드만 있고 진입 스텁이 없으면 통계만으로 arm64 라 하지 않는다" "$(sm32_dt "$SMA/a64_nostub.bin")" "unknown none unconfirmed"
+chk "  통계가 어느 쪽으로 기우는지는 basis 에 적는다" "$(sm32_det "$SMA/a64_nostub.bin" 'any("AArch64 패턴이 우세" in b for b in d["basis"])')" "True"
+chk "AArch32 와 AArch64 진입 시그니처가 함께 있으면 unknown (어느 쪽으로도 기본값을 두지 않는다)" "$(sm32_dt "$SMA/lk_with_a64stub.bin")" "unknown none unconfirmed"
+chk "  두 시그니처가 모두 basis 에 있다" \
+    "$(sm32_det "$SMA/lk_with_a64stub.bin" 'any(b.startswith("AArch32 시그니처") for b in d["basis"]) and any(b.startswith("AArch64 시그니처") for b in d["basis"])')" "True"
+chk "벡터 테이블이 있으나 통계가 반대 ISA 로 우세하면 unknown" "$(sm32_dt "$SMA/lk_a64body.bin")" "unknown none unconfirmed"
+chk "  반증 이유가 basis 에 있다" "$(sm32_det "$SMA/lk_a64body.bin" 'any("반대 ISA" in b for b in d["basis"])')" "True"
+# 지도 도출기와의 일관성: arm32 지도가 만들어지는 이미지는 arm32, 진입 시그니처가 없어 3 인 이미지는 unknown
+SM_DISAGREE=""
+for f in lk_ok lk_size lk_skew lk_nostub lk_gfh pl_ok pl_v1; do
+  rc="$(sm32_run "$SMA/$f.bin" "$SMA/agree_$f.json" --arch arm32)"
+  [ "$rc" = "0" ] && [ "$(sm32_det "$SMA/$f.bin" 'd["arch"]')" = "arm32" ] || SM_DISAGREE="$SM_DISAGREE $f"
+done
+chk "arm32 지도가 나오는 이미지(7개)는 detect 도 arm32" "${SM_DISAGREE:-none}" "none"
+chk "arm32 로 읽으면 종료코드 3 인 무작위 이미지는 detect 도 unknown" \
+    "$(sm32_run "$SMA/noentry.bin" "$SMA/agree_ne.json" --arch arm32) $(sm32_det "$SMA/noentry.bin" 'd["arch"]')" "3 unknown"
+chk "arm64 로 읽으면 지도가 나오는 AArch32 이미지를 detect 는 arm64 라 하지 않는다 (옛 기본값 arm64 의 오판)" \
+    "$(sm32_run "$SMA/lk_ok.bin" "$SMA/agree_default.json") $(sm32_det "$SMA/lk_ok.bin" 'd["arch"]')" "0 arm32"
+
+# S2: 임계값 주석은 한 이미지로 맞춘 값이라고 솔직히 적는다 (동작은 그대로)
+chk "COPY_END_TOLERANCE 주석이 '장치 값이 아니다' 라고 하지 않는다" "$(grep -c 'not a device value' "$S/stage_map.py")" "0"
+chk "  한 이미지로 맞춘 값이라고 적는다" "$(grep -c 'Calibrated on ONE image' "$S/stage_map.py")" "1"
+chk "  동작은 그대로 (192 B)" \
+    "$(PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys;sys.path.insert(0,'$S');import stage_map;print(stage_map.COPY_END_TOLERANCE)")" "192"
+
+# ---------------------------------------------------------------------------
 hdr "extract_boot_assets.sh: 폴백 헤더 파서 (page size 0x24, header_version 0x28)"
 python3 - "$SMA" <<'PYGEN'
 import gzip, os, random, struct, sys
@@ -364,6 +470,142 @@ chk "page size 를 0x28 에서 읽지 않는다" \
     "$(! grep -qE "unpack\('<I',b,0x28\)\[0\] or 4096|struct.unpack_from\('<I',b,0x28\)\[0\] or 4096" "$SM_EB" && echo ok)" "ok"
 
 # ---------------------------------------------------------------------------
+hdr "extract_boot_assets.sh: 비대화형 · 멱등 (파이프라인이 Analyze 앞에서 그대로 부른다)"
+sm32_eb() {   # <workdir> <인자...> -> 종료코드. 출력은 <workdir>.log. stdin 은 닫는다 (질문하면 여기서 멈춘다)
+  local wd="$1"; shift
+  UNPACK_BOOTIMG="${SM_UNPACK:-/nonexistent}" PATH="${SM_PATH:-$PATH}" "$BASH" "$SM_EB" "$wd" "$@" >"$wd.log" 2>&1 </dev/null
+  echo $?
+}
+sm32_ck() { cksum "$1"/fw/Image "$1"/fw/initramfs.cpio.gz "$1"/fw/dtb 2>/dev/null | tr '\n' ' '; }
+python3 - "$SMA" <<'PYGEN'
+import os, random, sys
+out = sys.argv[1]
+rnd = random.Random(21)
+def blob(n): return bytes(rnd.randrange(256) for _ in range(n))
+open(os.path.join(out, "notandroid.img"), "wb").write(blob(9000))
+open(os.path.join(out, "super_raw.bin"), "wb").write(b"RAWSUPER" + blob(3000))
+open(os.path.join(out, "super_raw2.bin"), "wb").write(b"SECONDSUPER" + blob(3000))
+open(os.path.join(out, "super_sparse.bin"), "wb").write(bytes([0x3a, 0xff, 0x26, 0xed]) + blob(3000))
+PYGEN
+head -c 5000 "$SMA/boot_v2.img" > "$SMA/boot_trunc.img"        # 헤더는 멀쩡하나 커널이 잘렸다
+
+chk "인자가 없으면 종료코드 1" "$(bash "$SM_EB" >/dev/null 2>&1 </dev/null; echo $?)" "1"
+chk "boot.img 인자가 없으면 종료코드 1" "$(bash "$SM_EB" "$SMA/ex_noarg" >/dev/null 2>&1 </dev/null; echo $?)" "1"
+SM_W="$SMA/ex_missing"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "boot.img 가 없으면 종료코드 2" "$(sm32_eb "$SM_W" "$SMA/없는.img")" "2"
+chk "super 인자가 가리키는 파일이 없으면 종료코드 2" "$(sm32_eb "$SM_W" "$SMA/boot_v2.img" "$SMA/없는.lz4")" "2"
+chk "  (입력 검사에서 멈춰 fw/ 를 만들지 않는다)" "$([ -e "$SM_W/fw" ] && echo made || echo none)" "none"
+chk "Android boot image 가 아니면 종료코드 3" "$(sm32_eb "$SM_W" "$SMA/notandroid.img")" "3"
+chk "  Image 를 만들지 않는다" "$([ -e "$SM_W/fw/Image" ] && echo made || echo none)" "none"
+
+SM_W="$SMA/ex_idem"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "첫 실행 (super·dtb 는 빈 문자열 - 파이프라인이 부르는 형태)" "$(sm32_eb "$SM_W" "$SMA/boot_v2.img" "" "")" "0"
+SM_H1="$(sm32_ck "$SM_W")"
+chk "  마지막 줄은 고정 형식의 요약" "$(tail -1 "$SM_W.log")" "assets: image=1 dtb=1 initrd=1 super=none"
+chk "  DTB 를 꺼냈으면 '미확보' 라고 하지 않는다" "$(grep -c '미확보' "$SM_W.log")" "0"
+chk "다시 실행: 종료코드 0" "$(sm32_eb "$SM_W" "$SMA/boot_v2.img" "" "")" "0"
+chk "  fw/ 의 내용이 그대로" "$(sm32_ck "$SM_W")" "$SM_H1"
+chk "  임시 폴더가 남지 않고, fw/ 에는 이 스크립트가 만든 파일뿐" "$(LC_ALL=C ls -A "$SM_W/fw" | tr '\n' ' ')" "Image dtb initramfs.cpio.gz "
+chk "  파이프라인의 표지 파일(.assets_staged)은 건드리지 않는다" \
+    "$(: > "$SM_W/fw/.assets_staged"; sm32_eb "$SM_W" "$SMA/boot_v2.img" "" "" >/dev/null; [ -f "$SM_W/fw/.assets_staged" ] && echo kept)" "kept"
+chk "잘린 boot.img 로 다시 실행: 종료코드 3" "$(sm32_eb "$SM_W" "$SMA/boot_trunc.img")" "3"
+chk "  이미 적재된 fw/ 를 짧은 Image 로 덮지 않는다" "$(sm32_ck "$SM_W")" "$SM_H1"
+chk "비 Android 파일로 다시 실행: 종료코드 3, fw/ 그대로" "$(sm32_eb "$SM_W" "$SMA/notandroid.img") $([ "$(sm32_ck "$SM_W")" = "$SM_H1" ] && echo same)" "3 same"
+chk "지정한 DTB 는 board.dtb 로 복사" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "" "$SMA/dtb.bin") $(cmp -s "$SM_W/fw/board.dtb" "$SMA/dtb.bin" && echo same)" "0 same"
+chk "지정한 DTB 가 없으면 경고만 하고 계속한다" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "" "$SMA/없는.dtb") $(grep -c '지정한 DTB' "$SM_W.log")" "0 1"
+SM_W="$SMA/ex_nodtb"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "DTB 가 없는 boot.img: 종료코드 0, 요약 dtb=0, 미확보 안내" \
+    "$(sm32_eb "$SM_W" "$SMA/boot_v0.img") $(tail -1 "$SM_W.log") $(grep -c '미확보' "$SM_W.log")" \
+    "0 assets: image=1 dtb=0 initrd=1 super=none 1"
+
+# super: 이미 적재된 것을 다시 주어도 실패하지 않고, 원본이 바뀌면 다시 적재한다
+SM_W="$SMA/ex_super"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "raw super 적재" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_raw.bin") $(cmp -s "$SM_W/fw/super.img" "$SMA/super_raw.bin" && echo same) $(tail -1 "$SM_W.log")" \
+    "0 same assets: image=1 dtb=0 initrd=1 super=raw"
+chk "이미 적재된 fw/super.img 를 super 인자로 다시 주어도 종료코드 0 (같은 파일을 cp 하지 않는다)" \
+    "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SM_W/fw/super.img") $(cmp -s "$SM_W/fw/super.img" "$SMA/super_raw.bin" && echo same)" "0 same"
+chk "같은 원본이면 다시 풀지 않는다" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_raw.bin") $(grep -c '다시 풀지 않음' "$SM_W.log")" "0 1"
+touch -t 203012312359 "$SMA/super_raw2.bin"
+chk "원본이 더 새로우면 다시 적재한다" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_raw2.bin") $(cmp -s "$SM_W/fw/super.img" "$SMA/super_raw2.bin" && echo same)" "0 same"
+if command -v lz4 >/dev/null 2>&1; then
+  lz4 -q -f "$SMA/super_raw.bin" "$SMA/super_raw.bin.lz4" >/dev/null 2>&1
+  SM_W="$SMA/ex_lz4"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+  chk "super.img.lz4 해제" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_raw.bin.lz4") $(cmp -s "$SM_W/fw/super.img" "$SMA/super_raw.bin" && echo same)" "0 same"
+  chk "  다시 실행해도 같은 결과" "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_raw.bin.lz4") $(cmp -s "$SM_W/fw/super.img" "$SMA/super_raw.bin" && echo same)" "0 same"
+else
+  ok "lz4 없음 - super.img.lz4 해제 시험 건너뜀"
+fi
+
+# 외부 도구가 없는 환경 (xxd · lz4 · simg2img 없음): 필요한 명령만 링크한 PATH 로 돌린다
+SM_NOX="$SMA/nox"; rm -rf "$SM_NOX"; mkdir -p "$SM_NOX"
+SM_NOX_OK=1
+for c in dirname uname mkdir rm od tr head cp mv gzip python3 ls grep; do
+  t="$(command -v "$c" 2>/dev/null)"
+  if [ -n "$t" ]; then ln -s "$t" "$SM_NOX/$c"; else SM_NOX_OK=""; fi
+done
+if [ -n "$SM_NOX_OK" ] && ! PATH="$SM_NOX" command -v xxd >/dev/null 2>&1; then
+  SM_PATH="$SM_NOX"
+  SM_W="$SMA/ex_nolz4"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+  chk "lz4 가 없으면 종료코드 4 (boot.img 쪽 자산은 이미 fw/ 에 있다)" \
+      "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_raw.bin.lz4") $([ -s "$SM_W/fw/Image" ] && echo image)" "4 image"
+  chk "  요약 줄은 super=none" "$(tail -1 "$SM_W.log")" "assets: image=1 dtb=0 initrd=1 super=none"
+  SM_W="$SMA/ex_nosimg"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+  chk "sparse 인데 simg2img 가 없으면 경고하고 종료코드 0, 요약은 super=sparse (xxd 없이 sparse 를 알아본다)" \
+      "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_sparse.bin") $(tail -1 "$SM_W.log") $(grep -c 'simg2img 없음' "$SM_W.log")" \
+      "0 assets: image=1 dtb=0 initrd=1 super=sparse 1"
+  printf '#!/bin/sh\nprintf RAWCONVERTED > "$2"\n' > "$SM_NOX/simg2img"; chmod +x "$SM_NOX/simg2img"
+  chk "  다음 실행에서 simg2img 가 있으면 raw 로 바꾼다 (sparse 는 '새로움' 으로 건너뛰지 않는다)" \
+      "$(sm32_eb "$SM_W" "$SMA/boot_v0.img" "$SMA/super_sparse.bin") $(cat "$SM_W/fw/super.img") $(tail -1 "$SM_W.log")" \
+      "0 RAWCONVERTED assets: image=1 dtb=0 initrd=1 super=raw"
+  SM_PATH=""
+else
+  ok "필요한 명령을 링크하지 못하거나 PATH 에서 xxd 를 뺄 수 없음 - 외부 도구 없는 환경 시험 건너뜀"
+fi
+
+# 표준 unpack_bootimg 경로 (가짜 도구): 커널이 gzip 인지는 이름이 아니라 매직으로 가른다
+SM_FB="$SMA/fakebin"; mkdir -p "$SM_FB"
+cat > "$SM_FB/unpack_bootimg" <<'FAKE'
+#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in --boot_img) shift 2;; --out) out="$2"; shift 2;; *) shift;; esac; done
+[ -n "$FAKE_FAIL" ] && { echo "boom" >&2; exit 1; }
+mkdir -p "$out"
+cp "$FAKE_KERNEL" "$out/kernel"
+[ -n "$FAKE_RAMDISK" ] && cp "$FAKE_RAMDISK" "$out/ramdisk"
+[ -n "$FAKE_DTB" ] && cp "$FAKE_DTB" "$out/dtb"
+exit 0
+FAKE
+chmod +x "$SM_FB/unpack_bootimg"
+SM_UNPACK="$SM_FB/unpack_bootimg"; export FAKE_RAMDISK="$SMA/ram.bin" FAKE_DTB="$SMA/dtb.bin"
+gzip -c "$SMA/kern.bin" > "$SMA/kern.gz"
+{ cat "$SMA/kern.gz"; printf 'TRAILING-GARBAGE'; } > "$SMA/kern_trail.gz"
+: > "$SMA/kern_empty.bin"
+head -c 2000 "$SMA/kern.gz" > "$SMA/kern_cut.gz"                 # 도중에 끊긴 gzip
+SM_W="$SMA/ex_std_raw"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "표준 도구 + raw 커널: Image 가 원본과 같다 (raw 커널을 .gz 로 부르지 않는다)" \
+    "$(FAKE_KERNEL="$SMA/kern.bin" sm32_eb "$SM_W" "$SMA/boot_v0.img") $(cmp -s "$SM_W/fw/Image" "$SMA/kern.bin" && echo same) $([ -e "$SM_W/fw/Image.gz" ] && echo gz-left)" "0 same "
+chk "  램디스크·dtb 도 같다" "$(cmp -s "$SM_W/fw/initramfs.cpio.gz" "$SMA/ram.bin" && echo same) $(cmp -s "$SM_W/fw/dtb" "$SMA/dtb.bin" && echo same)" "same same"
+SM_W="$SMA/ex_std_gz"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "표준 도구 + gzip 커널: Image 가 원본과 같고 .gz 는 남지 않는다" \
+    "$(FAKE_KERNEL="$SMA/kern.gz" sm32_eb "$SM_W" "$SMA/boot_v0.img") $(cmp -s "$SM_W/fw/Image" "$SMA/kern.bin" && echo same) $([ -e "$SM_W/fw/Image.gz" ] && echo gz-left)" "0 same "
+SM_W="$SMA/ex_std_trail"; rm -rf "$SM_W"; mkdir -p "$SM_W"
+chk "  꼬리에 쓰레기가 붙은 gzip 도 풀린다" \
+    "$(FAKE_KERNEL="$SMA/kern_trail.gz" sm32_eb "$SM_W" "$SMA/boot_v0.img") $(cmp -s "$SM_W/fw/Image" "$SMA/kern.bin" && echo same)" "0 same"
+chk "  표준 도구로 다시 실행해도 같다" \
+    "$(FAKE_KERNEL="$SMA/kern.gz" sm32_eb "$SM_W" "$SMA/boot_v0.img") $(cmp -s "$SM_W/fw/Image" "$SMA/kern.bin" && echo same)" "0 same"
+SM_H2="$(sm32_ck "$SM_W")"
+chk "표준 도구가 비어 있는 커널을 내면 종료코드 3, 적재된 fw/ 는 그대로" \
+    "$(FAKE_KERNEL="$SMA/kern_empty.bin" sm32_eb "$SM_W" "$SMA/boot_v0.img") $([ "$(sm32_ck "$SM_W")" = "$SM_H2" ] && echo same)" "3 same"
+chk "표준 도구가 끊긴 gzip 커널을 내면 종료코드 3, 적재된 fw/ 는 그대로 (풀다 만 Image 로 덮지 않는다)" \
+    "$(FAKE_KERNEL="$SMA/kern_cut.gz" sm32_eb "$SM_W" "$SMA/boot_v0.img") $([ "$(sm32_ck "$SM_W")" = "$SM_H2" ] && echo same)" "3 same"
+# GNU gzip 은 끊긴 입력에서도 풀린 만큼을 내보내고 실패한다 (BSD gzip 은 아무것도 내지 않는다)
+mkdir -p "$SMA/fakegz"; printf '#!/bin/sh\nprintf PARTIAL-OUTPUT\nexit 1\n' > "$SMA/fakegz/gzip"; chmod +x "$SMA/fakegz/gzip"
+chk "gzip 이 풀다 만 출력을 내고 실패해도 종료코드 3, 적재된 fw/ 는 그대로" \
+    "$(SM_PATH="$SMA/fakegz:$PATH" FAKE_KERNEL="$SMA/kern.gz" sm32_eb "$SM_W" "$SMA/boot_v0.img") $([ "$(sm32_ck "$SM_W")" = "$SM_H2" ] && echo same)" "3 same"
+chk "표준 도구가 실패하면 종료코드 3, 적재된 fw/ 는 그대로" \
+    "$(FAKE_FAIL=1 FAKE_KERNEL="$SMA/kern.bin" sm32_eb "$SM_W" "$SMA/boot_v0.img") $([ "$(sm32_ck "$SM_W")" = "$SM_H2" ] && echo same)" "3 same"
+SM_UNPACK=""; unset FAKE_RAMDISK FAKE_DTB
+
+# ---------------------------------------------------------------------------
 hdr "carve_disasm.py: arm32 진입 점수 (ARM 상태 진입은 ARM 으로 해독)"
 if python3 -c "import capstone" 2>/dev/null; then
   SM_SC="$(python3 "$S/carve_disasm.py" score_entry "$SMA/lk_ok.bin" 0x300 --arch arm32 2>&1)"
@@ -404,6 +646,13 @@ if [ -n "$SM_FX" ] && [ -f "$SM_FX/lk-verified.img" ] && [ -f "$SM_FX/preloader.
   chk "프리로더 GFH 는 페이로드+0x600" \
       "$(sm32_j "$SM_R" '[a for a in d["stages"][0]["base"]["anchors"] if a["kind"]=="gfh_load_addr"][0]["gfh_payload_offset"]')" "1536"
   chk "프리로더 컨테이너" "$(sm32_j "$SM_R" 'd["stages"][0]["container"]["format"] + " " + str(d["stages"][0]["container"]["payload_offset"])')" "emmc_boot 512"
+  chk "detect-arch: 실제 LK 는 arm32 (벡터 테이블 + 자기재배치 스텁 + 패턴)" "$(sm32_dt "$SM_FX/lk-verified.img")" "arm32 vector_table cross_checked"
+  chk "detect-arch: 실제 프리로더는 arm32 (GFH 가 선언한 진입 + crt0)" "$(sm32_dt "$SM_FX/preloader.img")" "arm32 gfh cross_checked"
+  chk "  실제 프리로더에서 AArch64 시그니처는 찾지 않는다" \
+      "$(sm32_det "$SM_FX/preloader.img" 'int(not any("AArch64 진입 스텁" in b for b in d["basis"]))')" "1"
+  if [ -f "$SM_FX/boot_head.img" ]; then
+    chk "detect-arch: 헤더뿐인 boot_head.img 는 unknown (부트로더 코드가 아니다)" "$(sm32_dt "$SM_FX/boot_head.img")" "unknown none unconfirmed"
+  fi
   chk "프리로더 점프 리터럴이 근거 (옛 오류값 0x200f10 은 지지하지 못한다)" \
       "$(REPO="$REPO" PYTHONDONTWRITEBYTECODE=1 python3 - "$SM_FX/preloader.img" <<'PYR'
 import os, sys
