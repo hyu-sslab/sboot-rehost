@@ -52,7 +52,7 @@ anything.
 The eMMC controller walls are in **`knowledge/faults_storage.md`** (section
 "eMMC controller") and are owned by `fixer-storage`: `emmc_sd_probe_answered` ·
 `emmc_36bit_addr` · `emmc_wp_group` · `msdc_dma_rerun` · `msdc_basic_len` ·
-`msdc_write_lost`. The boot medium type is decided in step S4 of the runbook,
+`msdc_write_lost`. The boot medium type is decided in step S5 of the runbook,
 from the bootloader's own log - not from a `ufshci` node alone.
 
 ## 5. Seen, not yet classified
@@ -62,7 +62,7 @@ fires, the honest answer is `unknown` and a re-derivation; the finding then
 becomes a row in `STATIC.md`.
 
 - The EL3 monitor stops on an exception at an access to an implementation-defined
-  or RAS register. The instruction at ELR names the register; the runbook (S5)
+  or RAS register. The instruction at ELR names the register; the runbook (S4)
   gives the order of treatment.
 - The secure OS' first execution stops while searching a core table: check which
   MPIDR it requires.

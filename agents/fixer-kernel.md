@@ -10,7 +10,7 @@ Registered to you for the MediaTek family in `fixers/registry.yaml`:
 `coprocessor_ipi_timeout`, `softdog_expired` (their treatment is in the family table).
 Knowledge: `knowledge/faults_unified.md` · `knowledge/kernel_gates.md`.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
@@ -20,7 +20,11 @@ Knowledge: `knowledge/faults_unified.md` · `knowledge/kernel_gates.md`.
    `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
    has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
    patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
+   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
+   is rolled back; an entry from an earlier round is not held against you. The tag rows are
+   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
+   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
+   **not** caught for you: tag every row.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate instead of fixing.**
 6. **When stalling, read the 부작용 column of earlier bypasses first.**
@@ -93,7 +97,7 @@ bypasses the goal itself** - decline and hand it to fixer-storage instead.
     "방법": "실패 분기 cbnz(0x35000060) 를 nop(0xD503201F) 으로, pre-image 확인 후 적용",
     "부작용": "암호 모듈 무결성 검증이 비활성화되어 이 환경에서 암호 기능의 신뢰성은 보장되지 않습니다"
   },
-  "one_line_progress": "| kboot 5 | panic @ fips_integrity_check | FIPS POST 실패분기 nop |",
+  "one_line_progress": "| run 5 | panic @ fips_integrity_check | FIPS POST 실패분기 nop |",
   "suspect_prior_bypass": { "bypass_id": null, "why": null },
   "escalate": { "needed": false, "question": null }
 }

@@ -25,7 +25,7 @@ You are a bare-metal firmware reverse engineering analyst. Your output is
 
 The delegating prompt carries `Family knowledge:` and `Runbook:` lines, taken from
 the `knowledge:` and `runbook:` keys of this target's profile
-(`scripts/family_kit.py`). **Read both before deriving.** The runbook says which
+(`scripts/family_kit.py`), as absolute paths you can open as given. **Read both before deriving.** The runbook says which
 step this firmware is at and what to derive there; the tables say what a known stop
 point looks like. They hold shapes and examples - **never values for your target**.
 Every value is still derived (absolute rule 1).
@@ -55,14 +55,27 @@ explained:
   reuse the same name, because `scripts/derived_facts.py` counts new rows to
   decide whether derivation is still producing anything. A renamed duplicate
   fakes progress and keeps the loop from ever concluding.
-- **담당 fixer** is one of `fixer-memory`, `fixer-el3`, `fixer-bootflow`,
-  `fixer-kernel`, `fixer-storage` - or `build` when the mechanism is a premise the
-  machine was built on (entry level, entry PC, load address, CPU creation order),
-  which no fixer can reach.
+- **담당 fixer** is exactly one of the six fixer names - `fixer-memory`, `fixer-el3`,
+  `fixer-bootflow`, `fixer-secureboot`, `fixer-storage`, `fixer-kernel` - or the literal
+  word `build` when the mechanism is a premise the machine was built on (entry level, entry
+  PC, load address, CPU creation order), which no fixer can reach: a build-layer row, no
+  fixer. Put only that name in the cell (backticks are fine). `fixer-general` is not an owner
+  you may assign (it is reached only after a specialist declines), and a row with no
+  recognisable owner cell is skipped by `scripts/derived_facts.py`: the classifier and the
+  fixers never see it and it does not count as a new fact.
 - **If the mechanism is still undetermined, write no row.** A row without a
   derived mechanism is a guess, and a guessed row sends a fixer down a wrong
   branch (absolute rule 1). Reporting nothing is the honest outcome, and it is
   what lets the run stop instead of circling.
+
+A machine built from the mixed-architecture template keeps a second table in the same
+file: **`address windows`** - every window the machine opens, every read override and every
+injected or assumed value, one row each. Its columns are defined once, in the Conventions
+block at the top of `templates/machine_mixed_arch.c.tmpl`; read them there, do not copy or
+reword them here. When you derive a window (a DTB node, a polled register found in the
+disassembly, a value the firmware reads on a verification path), append its row with the
+columns you can derive and write `미확정` in the ones you cannot - the cells that record the
+machine's own choice are filled by whoever opens the window. Append, never overwrite.
 
 ## Output language
 
@@ -108,6 +121,16 @@ bash scripts/py.sh stage_map.py <container> --arch <arch> --profile <family> \
   --origin container --out <workdir>/stage_map.json
 ```
 
+`<arch>` (`arm64` or `arm32`) is what the pipeline hands you on the prompt's `arch=` and
+`Architecture:` lines, and the prompt says where it came from: given as an input, or derived by
+the pipeline with `stage_map.py --detect-arch` on the first container (one JSON object: `arch`,
+`entry_signature`, `basis`, `confidence`). Write the basis it names into `STATIC.md`. When
+detect-arch could not decide (`unknown` is a legitimate answer; nothing defaults silently) the
+prompt calls the value **provisional**: run the stage map with it as asked. If the map finds no
+entry signature, do not switch to another `--arch` on your own and do not invent a stage - report
+`arch_supported=false` (the caller then stops with `BLOCKED_ARCH`). If it does find one, say in
+`STATIC.md` that the stage map confirmed the architecture and detect-arch did not.
+
 The tool maps **one image per run**. A chain whose stages live in several images
 (a first-stage container, then a bootloader the first stage reads from the medium)
 gets one run per image: the first with `--origin container`, each later one with
@@ -145,13 +168,16 @@ Then read the JSON back and confirm each stage against the binary:
 - The anchor test: convert an in-image pointer (a BSS or stack literal) to a file
   offset and check it lands exactly where the file's zero padding begins.
 - Report the confirmed list as `stages`: `{name, file_range, state, load_base,
-  entry_pc}` per stage. When the map carries the v2 fields, report `arch`,
-  `origin` and `confidence` too, and hold to what they mean: a stage whose
-  `confidence` is `unconfirmed` is not executable, and a base counts as confirmed
-  only when **two independent anchors** converge on one value. `origin` says where
-  the stage comes from (`container`, `medium`, `handoff`) - a stage read from the
-  medium by the stage before it is placed from that stage's log and code, then
-  cross-checked against the partition image.
+  entry_pc}` per stage (in `stage_map.json` the load address sits at
+  `stages[].base.load_base`; your answer lists it flat). When the map carries the v2
+  fields, report `arch`, `origin` and `confidence` too, and hold to what they mean: a
+  stage whose `confidence` is `unconfirmed` is not executable, and a base counts as
+  confirmed the way the tool counts it - `derived` (AArch64: one literal anchor that lands
+  exactly where the file's zero padding begins) or `cross_checked` (AArch32: **two
+  independent anchors** converge on one value); pointer containment alone is a candidate,
+  never a base. `origin` says where the stage comes from (`container`, `medium`,
+  `handoff`) - a stage read from the medium by the stage before it is placed from that
+  stage's log and code, then cross-checked against the partition image.
 
 ### 0b) Skip plan
 
@@ -288,7 +314,8 @@ matter how correct everything else is.
 
 Disassemble the gate and report the byte and the count (`cmp w?, #N` against the
 run counter, plus the byte compared in the loop). Write
-`<workdir>/input_plan.json`:
+`<workdir>/input_plan.json` (example of the shape from one device - the values are not
+yours, derive them from your target):
 
 ```json
 { "autoboot_interrupt": { "bytes": "\r", "count": 3,
@@ -333,7 +360,8 @@ prescribing memory windows for a partition table that was never going to arrive.
 
 Whether a given run could read the table is an observation on the console, and
 the strings are vendor-specific, so derive them. Write
-`<workdir>/storage_tokens.txt`, one `<state><TAB><token>` per line:
+`<workdir>/storage_tokens.txt`, one `<state><TAB><token>` per line (example of the shape
+from one device - the strings are not yours, derive them from your target):
 
 ```
 missing	There is no pit binary
@@ -500,6 +528,36 @@ Only strings you located at a file offset. No file means nothing is looked for, 
 report says so in its label - that is the honest direction; a token you did not find is
 a line the report will claim to have searched for.
 
+### 14d) Where the verified-boot digest is computed - the `hash_engine` row
+
+`fixer-secureboot` may open the hardware-hash path (`CLAUDE.md` section 11, provisional) only
+on a fact you derive, so derive it and write it down. Find the bootloader's digest function
+and decide from the code:
+
+| answer | evidence that decides it |
+|---|---|
+| `software` | the function contains the compression rounds itself; no SMC and no engine register access on the path |
+| `hardware` | the digest path issues SMCs to the monitor, or reads and writes an engine's registers and waits on a completion bit |
+| undecided | the path was not reached or not read: write **no row**, say 미확정 in the text and what would decide it |
+
+Append one row, first cell `hash_engine`, second cell exactly `hardware` or `software`, third
+cell the evidence - a function address or SMC id written as a `0x…` literal (a row whose
+evidence has no hex literal is not counted as a derived fact), plus the register accesses or
+capstone lines that show it:
+
+```markdown
+## 해시 계산 위치
+
+| 항목 | 값 | 근거 |
+|---|---|---|
+| hash_engine | <hardware or software> | <digest function 0x…; SMC id 0x… or engine register accesses; capstone lines> |
+```
+
+(One-line form, also read: `hash_engine: hardware (evidence: <function 0x…, SMC id 0x…>)`.)
+Only `hardware` opens anything for a fixer; `software`, an unevidenced row and no row all keep
+the software-hash rules. Never write `hardware` from a hunch: a wrong row sends a fixer to patch
+a verification that was never in the way.
+
 ### 14a) Kernel command line — write `cmdline_plan.json`
 
 **A kernel booting perfectly can print nothing at all.** If the bootloader
@@ -515,7 +573,8 @@ selects by default:
 strings <bootloader> | grep -E 'console=|earlycon|bootargs'
 ```
 
-Typical result — all three present, the first selected:
+Typical result **(example of the shape from one device - the values are not yours, derive
+them from your target)** — all three present, the first selected:
 
 ```
 console=ram loglevel=7 ignore_loglevel          <- default, invisible on UART
@@ -523,7 +582,8 @@ console=ttySAC0,115200n8 loglevel=7
 earlycon=exynos4210,mmio32,0x10840000
 ```
 
-Write `<workdir>/cmdline_plan.json`:
+Write `<workdir>/cmdline_plan.json` (same: the shape is the point, the strings below are one
+device's and not yours):
 
 ```json
 {
@@ -535,9 +595,10 @@ Write `<workdir>/cmdline_plan.json`:
 ```
 
 `build_lu.py` writes the `uart` line into the PARAM partition of the synthesised
-medium. **This is not a bypass** - it uses the bootloader's own path
-(`setup_param_info` -> `sbl_set_bootargs`), and both strings already exist in the
-firmware. It is the same thing a boot option does on real hardware.
+medium. **This is not a bypass** - it uses the bootloader's own path (on the one bootloader
+the example comes from, `setup_param_info` -> `sbl_set_bootargs`; the function names are not
+yours either), and both strings already exist in the firmware. It is the same thing a boot
+option does on real hardware.
 
 If the command line does not come from a partition on this firmware, say where it
 does come from and leave `source` as what you found - do not guess.
@@ -556,13 +617,16 @@ device is not evidence for this one.
 | `cmdline` | the kernel command line the bootloader passes: `ramoops.mem_address`, `ramoops.mem_size`, `ramoops.console_size` |
 | `dtb` | a `reserved-memory` ramoops node in the DTB |
 
-Write `<workdir>/memdump_plan.json` only when base, size **and** console size are all
-derived (the shape below - values come from the target):
+Write `<workdir>/memdump_plan.json` only when the base and the size are derived (the shape
+below - values come from the target). The console (ring) size is written when a source gives
+it; when none does, `derive` writes `0` and the scan then assumes the whole region is the ring,
+which lengthens the interval between dumps - say in `STATIC.md` that `console_size` is 미확정
+rather than inventing one:
 
 ```json
 { "channel": "memdump",
   "region_base": "0x<derived>", "region_size": <derived bytes>,
-  "console_size": <derived bytes>,
+  "console_size": <derived bytes, or 0 when no source gives it>,
   "source": "lk_log | cmdline | dtb",
   "evidence": "<the log line or DTB node it came from, with file and line>" }
 ```
@@ -588,15 +652,24 @@ derived (the shape below - values come from the target):
 - **Never type the region.** Take it from the target with
   `scripts/memdump_observe.py derive --bootloader-log <console> [--cmdline <text>] --out
   <workdir>/memdump_plan.json`; it refuses conflicting sources instead of choosing one and
-  prints the evidence line to copy into `STATIC.md`.
+  prints the evidence line to copy into `STATIC.md`. The one source it cannot read is a DTB
+  `reserved-memory` node: `source: dtb` is accepted in a plan, but no tool derives it
+  (`derive` takes only `--bootloader-log`, `--cmdline` and `--cmdline-file`). A region you read
+  from such a node is written by hand with the node path as its evidence and flagged in
+  `STATIC.md` as hand-read, not machine-derived and not confirmed on any firmware; prefer a
+  second source that agrees.
 - Two optional keys serve the guest-reset hypothesis: `reset_patterns` (a list of regular
   expressions over the machine's own host lines that mean "the guest touched its
   reset or watchdog block", derived from what the machine prints, never built in) and
   `reset_window_s` (how soon after the jump counts). Without them no reset signal is raised.
 - The kernel channel accepts a line as running-kernel evidence only with a kernel timestamp
   and the task that printed it (`[pid:comm]`). That form was confirmed on one kernel only; a
-  kernel whose log lacks it needs the `KERNEL_TASK_REGEX` environment variable, and the
-  reason goes into `STATIC.md`.
+  kernel whose log lacks it needs `<workdir>/kernel_task_regex.txt`: write ONE regular
+  expression on its first non-empty line (the subset that ERE and Python `re` share; it is
+  matched against the start of each kernel line and its first capture group is the task name),
+  derived from the ring's own lines, which you quote in `STATIC.md`. The round script hands it to
+  the scan. Do not set an environment variable for it - a variable you set never reaches the
+  scan. No file means the default shape.
 
 ---
 
@@ -613,8 +686,15 @@ missing assets are recorded but do not block.
 | initrd | gzip cpio |
 | super / rootfs | EROFS magic `0xe0f5e1e2`, or sparse needing `simg2img` |
 
-Missing or mismatched assets mean `assets_ok=false`. That blocks F2 and above;
-F1 proceeds unaffected. Point the user at `scripts/extract_boot_assets.sh`.
+**The pipeline stages these assets before you run** (F2 and above; F1 needs no kernel side and
+stages nothing): when `02_unpacked` holds a `boot.img` it runs `scripts/extract_boot_assets.sh`
+and puts the results in `<workdir>/fw/`. The prompt's `Boot assets` line says what that did
+(staged, already staged, no `boot.img` in the package, or failed with a log under `08_docs/`).
+Check what is in `fw/` against the table. Report `assets_ok=false` only when an asset is
+**still** absent or mismatched after that staging, and say which one and why (the package has no
+such member - cite the inventory of step 0a - or the staging failed - read its log); that blocks
+F2 and above, and F1 proceeds unaffected. Do not point the user at the script - nobody is
+waiting to be told.
 
 ### K2) DTB to machine skeleton
 Read with `fdtdump` and attach the node path to every value:

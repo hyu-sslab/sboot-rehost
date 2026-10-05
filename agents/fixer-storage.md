@@ -14,7 +14,7 @@ eMMC (MSDC) controller walls, registered in `fixers/registry.yaml`:
 (walk it back to one of those).
 Knowledge: `knowledge/faults_storage.md` (UFS walls, and the "eMMC controller" section).
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
@@ -27,7 +27,11 @@ Knowledge: `knowledge/faults_storage.md` (UFS walls, and the "eMMC controller" s
    `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
    has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
    patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
+   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
+   is rolled back; an entry from an earlier round is not held against you. The tag rows are
+   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
+   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
+   **not** caught for you: tag every row.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate** - `.ko` disassembly
    is static-analyzer's job.
@@ -115,7 +119,7 @@ the driver is built in, and modelling the HCI still lets the genuine driver run.
   "rationale": "트레이스의 UICCMD cmd=0x02 arg1=0x15710000 이 모델에서 매칭되지 않아 IS.UPMS 가 발행되지 않습니다. UniPro DME 스펙상 SET 은 0x02 입니다",
   "evidence_kind": "log",
   "bypass_doc": null,
-  "one_line_progress": "| kboot 18 | pwrmode -110 | DME_SET 0x12→0x02 + UPMS IRQ |",
+  "one_line_progress": "| run 18 | pwrmode -110 | DME_SET 0x12→0x02 + UPMS IRQ |",
   "suspect_prior_bypass": { "bypass_id": null, "why": null },
   "escalate": { "needed": false, "question": null }
 }

@@ -18,15 +18,15 @@ are not sure, answer `unknown` - it costs you nothing.
 |---|---|
 | fingerprint | `<workdir>/fingerprint.json` - raw observation, do not alter |
 | console | `07_logs/console_N.txt` |
-| summary | `07_logs/run_N.summary.txt` or `kboot_N.summary.txt` - key stop points |
+| summary | `07_logs/run_N.summary.txt` - key stop points |
 | full trace | only when needed: WSL `~/rehost/_traces/…` (the `trace=` path) |
 | derived facts | `STATIC.md` · `stage_map.json` |
 | history | `<workdir>/rounds.jsonl` - is this classification repeating? |
 | knowledge | `knowledge/faults_unified.md` (분류표), `faults_storage.md` · `kernel_gates.md` (심화), and **the family tables on the prompt's `Family knowledge:` line** (the profile's `knowledge:` key - for MediaTek `faults_mediatek.md`). Match against all of them |
-| family runbook | the prompt's `Runbook:` line - which step of the family's guide the run is in. It orders the work; the tables name the stop point |
+| family runbook | the prompt's `Runbook:` line (an absolute path) - which step of the family's guide the run is in. It orders the work; the tables name the stop point |
 | registry | `fixers/registry.yaml` - fault name to owning fixer |
-| host lines | `07_logs/host_N.txt` (QEMU's own diagnostics, each with a wall-clock epoch) when a channel is on. **The machine speaking, never guest evidence.** The formats a machine of the mixed-arch template prints (`ACCESSED`/`UNMODELLED`, `POLL`, `patch applied`/`PATCH-REFUSED`, `REHOST-RX`, the warm-reset line) are in the family runbook, step S3 |
-| observation | `<workdir>/observation.json`, when it has them: `channels` (`uart_bytes`, `kernel_lines`, `host_lines`), `kernel_alive_evidence`, `guest_reset_signal` |
+| host lines | `07_logs/host_N.txt` (QEMU's own diagnostics, each line may carry a wall-clock epoch). The file is written whenever the round produced host lines, with or without a memory-dump plan; `observation.json` `host_log` names it (`null` when there were none). **The machine speaking, never guest evidence.** The formats a machine of the mixed-arch template prints (`ACCESSED`/`UNMODELLED`, `POLL`, `patch applied`/`PATCH-REFUSED`, `REHOST-RX`, the warm-reset line) are in the family runbook, step S3 |
+| observation | `<workdir>/observation.json`, when it has them: `channels` (`uart_bytes`, `kernel_lines`, `host_lines`), `kernel_alive_evidence`, `guest_reset_signal`, and the log paths `kernel_log` (`07_logs/kernel_N.log`) and `host_log` (`07_logs/host_N.txt`), each `null` when the round produced none |
 
 The pipeline also puts these lines on your prompt: `Observation channels:` (UART only, or
 UART + memory dump), `Rungs observed so far:`, `Surface: none - ...` (the ladder has no
@@ -163,15 +163,23 @@ should suspect an existing bypass's side effects before adding a new one.
 If the run reached a milestone, report it in `milestone_reached` instead of a
 category.
 
-| 등급 | rungs |
-|---|---|
-| 1 (bootloader) | the surface — `shell` or `fastboot` — then `commands`, then `autoboot` |
-| 2 (kernel) | `userspace`, `rootfs`, `link_up`, `power_mode`, `scsi_attach`, `partitions_up`, `super_mounted` |
+The ladder is built by `goalsFor()` in `workflows/pipeline.js`, in this order; the prompt's
+`Rungs observed so far:` line is the live record of which ones were observed.
 
-The first surface rung is whichever surface this bootloader actually has. A
-bootloader may have **none** (a MediaTek LK that logs and boots on without input): then
-there is no surface rung and the ladder starts at the stage entries. `kernel_alive` may
-be observed in the memory-dump channel instead of the UART.
+| group | rungs |
+|---|---|
+| stage entries | one `<stage>_entry` rung per runnable stage in `stage_map.json` - the count and the names are derived, so they differ per firmware |
+| surface (optional) | `shell` or `fastboot`, whichever this bootloader actually has; **no rung at all** when it has none |
+| bootloader tail (F2) | `medium_up`, `partitions`, `verify_ok`, `kernel_entry`, `kernel_alive` |
+| kernel (F3) | `userspace`, `partitions_up`, and `super_mounted` only for a firmware that ships a super image |
+
+A bootloader may have **no surface** (a MediaTek LK that logs and boots on without input):
+the ladder then goes from the stage entries straight to `medium_up`, and `autoboot` is
+recorded as an observed fact, not as a rung. `kernel_entry` (the bootloader's own line before
+the jump) and `kernel_alive` (the kernel's own line) are different rungs. `kernel_alive` may be
+observed in the memory-dump channel instead of the UART. A name that is not in this table
+(`commands`, `rootfs`, `link_up`, `power_mode`, `scsi_attach` and the like) is not a rung of
+this ladder: report no `milestone_reached` for it.
 
 But when `fingerprint.json` has `source_gate.injected == true`, **nothing was
 reached** - our machine printed that string. Keep classifying the stop point and
@@ -185,7 +193,7 @@ note the self-injection.
   "confidence": "high",
   "milestone_reached": null,
   "evidence": {
-    "log_ref": "07_logs/kboot_12.summary.txt:41",
+    "log_ref": "07_logs/run_12.summary.txt:41",
     "line": "ufshcd: change_power_mode failed -110"
   },
   "novelty": { "is_novel": false, "why": null },

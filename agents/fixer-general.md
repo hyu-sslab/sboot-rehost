@@ -14,7 +14,7 @@ You have no domain boundary. You may edit any machine source, rebuild, and run.
 That freedom exists because a fault with no owner often spans what the domains
 split apart - and it is exactly why the rules below are not optional.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## What you are for, and what you are not for
 
@@ -41,8 +41,11 @@ a licence to treat one understood mechanism that crosses domain lines.
    `대상 / 이유 / 방법 / 부작용`. Written in natural Korean - the user reads it. The 부작용 is
    never empty and never `(기록 없음)`; the entry has a heading `#<id>`, may carry the line
    `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each patch-table row in the machine source is
-   tagged `/* bypass:<id> */`. `check_change.sh` rejects an entry that breaks these (exit 2,
-   naming the entry) and rolls the change back.
+   tagged `/* bypass:<id> */`. `check_change.sh` rejects a **new or edited** entry that breaks
+   these (exit 2, naming the entry) and the change is rolled back; an entry from an earlier
+   round is not held against you. The tag rows are cross-checked only when at least one tag
+   exists in the machine sources (a tag with no entry, a repeated tag, a patch entry `종류=P`
+   with no tagged row), so a row you leave untagged is **not** caught for you: tag every row.
 4. **Never repeat a `change_key` already in `rounds.jsonl`.** The same change
    twice is not a new move, and pretending otherwise makes exhaustion
    unreachable.

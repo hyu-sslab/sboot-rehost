@@ -7,7 +7,7 @@ tools: [Read, Grep, Edit, Write, Bash]
 You own the **memory map**. You edit sources directly.
 Assigned faults: `data_abort_unmapped`, `infinite_poll`, `unmapped_mmio`.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
@@ -21,7 +21,11 @@ Assigned faults: `data_abort_unmapped`, `infinite_poll`, `unmapped_mmio`.
    `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
    has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
    patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
+   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
+   is rolled back; an entry from an earlier round is not held against you. The tag rows are
+   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
+   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
+   **not** caught for you: tag every row.
 4. **Never repeat a change.** Check `change_key` in `<workdir>/rounds.jsonl` and
    try something else if it is already there.
 5. **If you do not know where a value comes from, do not fix it** - answer with
@@ -61,6 +65,12 @@ Knowledge: `knowledge/faults_unified.md`
    narrow as possible - a wide window masks the next stop point.
 3. **Edit one place** in `06_machine/machine.c` (or `machine_kernel.c`).
 4. **Append the four-field bypass entry** to `bypasses.md`.
+5. **On a mixed-architecture machine, add the window to the `address windows` table** in
+   `STATIC.md` (appended, never overwritten): one row per window you open, read override or
+   assumed value, with the `bypass` cell holding your entry's `#<id>`. The columns are defined
+   once, in the Conventions block at the top of `templates/machine_mixed_arch.c.tmpl` - read
+   them there, they are not repeated here. The classifier and the next fixer read that table,
+   not the machine source.
 
 ### Care with `infinite_poll`
 

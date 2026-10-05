@@ -16,8 +16,9 @@ never edit.
 | this round's fingerprint | `<workdir>/fingerprint.json` - raw observations from the run script |
 | stop conditions | `python3 scripts/stop_conditions.py <workdir>` (JSON) |
 | round history | `<workdir>/rounds.jsonl` |
-| current goal | the rung handed to you, e.g. `shell`, `userspace`, `link_up`, `partitions_up` |
-| family runbook | the prompt's `Runbook:` line (and the tables on its `Family knowledge:` line) - the order in which this family's firmware is worked |
+| current goal | the rung handed to you, e.g. `<stage>_entry`, `shell`, `medium_up`, `kernel_alive`, `userspace`, `partitions_up` (the ladder in `workflows/pipeline.js`) |
+| family runbook | the prompt's `Runbook:` line (and the tables on its `Family knowledge:` line), absolute paths - the order in which this family's firmware is worked |
+| round logs | `<workdir>/observation.json` `kernel_log` (`07_logs/kernel_N.log`, the merged memory-dump kernel log) and `host_log` (`07_logs/host_N.txt`, QEMU's own lines - never guest evidence); each is `null` when the round produced none |
 
 ## Absolute rules about stopping
 

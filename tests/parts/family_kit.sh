@@ -272,5 +272,234 @@ if [ -n "${SBOOT_MT_FIXTURES:-}" ] && [ -f "$SBOOT_MT_FIXTURES/lk-verified.img" 
   chk "LK: arm64 기준도 full (컨테이너 헤더가 선언한 크기만큼 있음)" "$A64" "True"
 fi
 
+
+# =============================================================================
+hdr "가이드 본문: 진행 가이드 · 분류기 · 도출 규칙이 코드가 하는 일과 같다"
+# 문구가 있는지만이 아니라 코드와 맞물리는 것은 코드로 확인한다 (사다리는 pipeline.js 에서 읽고,
+# 장부 규칙은 verify_gates.py · check_change.sh 를 실제로 돌린다).
+cat > "$FT/guide_check.py" <<'PY'
+import importlib.util, os, re, sys
+sys.dont_write_bytecode = True
+root = sys.argv[1]
+out = []
+def emit(k, v): out.append("%s=%s" % (k, v))
+def rd(p): return open(os.path.join(root, p), encoding="utf-8").read()
+def norm(t): return re.sub(r"\s+", " ", t)
+def section(text, start, end):
+    a = text.find(start); b = text.find(end, a + 1)
+    return text[a:b] if a >= 0 and b > a else ""
+
+rb = rd("knowledge/runbook_mediatek.md"); rbn = norm(rb)
+sa = rd("agents/static-analyzer.md"); san = norm(sa)
+fc = rd("agents/fault-classifier.md")
+pj = rd("workflows/pipeline.js")
+
+# ---- 사다리는 pipeline.js 의 goalsFor 에서 읽는다
+m = re.search(r"function goalsFor\(.*?\n\}\n", pj, re.S)
+ladder = [x for x in re.findall(r"'([a-z_]+)'", m.group(0)) if x != "none"] if m else []
+emit("ladder_read", "OK" if len(ladder) >= 8 and ladder[0] == "medium_up" and ladder[-1] == "super_mounted" else "BAD:%s" % ladder)
+
+# ---- 1. 단계 번호가 사다리 순서를 따른다 (rs-1, rs-2)
+steps = [(int(n), t) for n, t in re.findall(r"^### S(\d+)\. (.*)$", rb, re.M)]
+def step_of(rung):
+    for n, t in steps:
+        if "`%s`" % rung in t: return n
+    return None
+pos = [(r, step_of(r)) for r in ladder]
+miss = [r for r, n in pos if n is None]
+seq = [n for r, n in pos if n is not None]
+emit("runbook_rungs_in_headings", "OK" if not miss else "MISSING:" + ",".join(miss))
+emit("runbook_steps_follow_ladder", "OK" if seq == sorted(seq) else "ORDER:%s" % pos)
+hand = [n for n, t in steps if "Chain handoff" in t]
+emit("runbook_handoff_before_medium", "OK" if hand and step_of("medium_up") and hand[0] < step_of("medium_up") else "NO")
+
+# ---- 2. S1 (rs-6, fc-9)
+s1 = norm(section(rb, "### S1.", "### S2."))
+emit("s1_base_load_base", "OK" if "base.load_base" in s1 else "NO")
+emit("s1_confidence_per_isa", "OK" if "AArch64: `derived`" in s1 and "AArch32: `cross_checked`" in s1 else "NO")
+emit("s1_failure_path", "OK" if "one bounded re-derivation" in s1 and "BLOCKED_BUILD" in s1 else "NO")
+
+# ---- 3. 예외 루프 함정 (rs-4, fc-3)
+emit("exception_trap_opt_in", "OK" if "opt-in and off by default" in rbn and "do not lower it" not in rbn else "NO")
+
+# ---- 4. 그 밖의 런북 문구
+emit("rule6_untested", "OK" if re.search(r"^\| 6 \|.*\(design proposal, untested\) \|$", rb, re.M) else "NO")
+emit("header_not_exercised", "OK" if "has not yet been exercised end to end by the agent loop" in rbn else "NO")
+emit("rehost_rx_prefix", "OK" if "REHOST-RX" in rbn and "printed without the `rehost: ` prefix" in rbn else "NO")
+emit("resume_no_step_promise", "OK" if "which step of this runbook it stopped in" not in rbn and "does not record a runbook step" in rbn else "NO")
+emit("host_file_guarantee", "OK" if "whenever a round produced host lines" in rbn and "host_log" in rbn else "NO")
+emit("task_regex_file", "OK" if all("kernel_task_regex.txt" in t and "KERNEL_TASK_REGEX" not in t for t in (rb, sa)) else "NO")
+
+# ---- 5. 주소 창 표는 템플릿의 정의를 가리킨다 (복사하지 않는다)
+tmpl_head = "\n".join(rd("templates/machine_mixed_arch.c.tmpl").splitlines()[:80])
+emit("windows_defined_in_template", "OK" if "address windows" in tmpl_head and "security_effect" in tmpl_head else "NO")
+for name, path in (("runbook", "knowledge/runbook_mediatek.md"), ("static_analyzer", "agents/static-analyzer.md"), ("fixer_memory", "agents/fixer-memory.md")):
+    t = rd(path)
+    emit("windows_pointer_" + name, "OK" if "templates/machine_mixed_arch.c.tmpl" in t and "address windows" in t and "security_effect" not in t else "NO")
+
+# ---- 6. 분류기 (fc-10, fc-13)
+emit("classifier_no_kboot", "OK" if "kboot" not in fc else "NO")
+rg = section(fc, "## Reaching a goal is not a stop point", "## Output (JSON)")
+rows = [l for l in rg.splitlines() if l.startswith("|")]
+rowtext = "\n".join(rows)
+emit("classifier_ladder_table", "OK" if all(("`%s`" % r) in rowtext for r in ladder) else "MISSING:" + ",".join(r for r in ladder if ("`%s`" % r) not in rowtext))
+bogus = [x for x in ("commands", "rootfs", "link_up", "power_mode", "scsi_attach") if x in rowtext]
+emit("classifier_no_foreign_rungs", "OK" if not bogus else "FOREIGN:" + ",".join(bogus))
+emit("classifier_summary_name", "OK" if "07_logs/run_N.summary.txt" in fc else "NO")
+
+# ---- 7. static-analyzer
+emit("sa_no_point_user", "OK" if "Point the user at" not in sa and "The pipeline stages these assets before you run" in sa else "NO")
+owner = section(sa, "- **담당 fixer**", "- **If the mechanism")
+want = ["fixer-memory", "fixer-el3", "fixer-bootflow", "fixer-secureboot", "fixer-storage", "fixer-kernel"]
+emit("sa_owner_column", "OK" if all(("`%s`" % w) in owner for w in want) and "`build`" in owner else "NO")
+emit("sa_memdump_plan", "OK" if "only when the base and the size are derived" in san and "no tool derives it" in san and "console_size" in san else "NO")
+s14a = norm(section(sa, "### 14a)", "### 14b)"))
+emit("sa_cmdline_labelled", "OK" if s14a.count("the values are not yours, derive them from your target") >= 1 else "NO")
+
+# ---- 7b. 다른 지식표가 부르는 런북 단계 번호가 그 단계의 제목과 맞는다 / 도출 행의 담당 칸 규칙
+head = dict(steps)
+fm = norm(rd("knowledge/faults_mediatek.md"))
+refs = (("decided in step S(\\d+) of the runbook", "Boot medium"),
+        ("the runbook \\(S(\\d+)\\) gives the order", "Chain handoff"),
+        ("verification order in the runbook \\(S(\\d+)\\)", "verify_ok"))
+badref = []
+for rx, word in refs:
+    mm = re.search(rx, fm)
+    if not mm or word not in head.get(int(mm.group(1)), ""): badref.append("%s->%s" % (rx[:24], mm.group(1) if mm else None))
+emit("faults_mediatek_step_refs", "OK" if not badref else "BAD:" + ";".join(badref))
+fu = norm(section(rd("knowledge/faults_unified.md"), "## Derived stop points", "## Common 4-byte"))
+emit("faults_unified_owner_rule", "OK" if all(("`%s`" % w) in fu for w in want) and "`build`" in fu and "not `fixer-general`" in fu else "NO")
+
+# ---- 8. 행 모양이 코드가 읽는 모양과 같다
+sys.path.insert(0, os.path.join(root, "scripts"))
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(root, "scripts", name + ".py"))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); return mod
+try:
+    df = load("derived_facts")
+    static = "## 도출된 정지점\n\n| 시그니처 | 관측 | 메커니즘 | 담당 fixer | 시도할 변경 |\n|---|---|---|---|---|\n"
+    for i, w in enumerate(want + ["build"]):
+        static += "| `sig_%d` | o | m | `%s` | t |\n" % (i, w)
+    static += "| `sig_prose` | o | m | the memory fixer, probably | t |\n"
+    tmp = os.path.join(sys.argv[2], "STATIC.md")
+    open(tmp, "w", encoding="utf-8").write(static)
+    got = {r["signature"]: r["fixer"] for r in df.parse_table(tmp)}
+    emit("owner_rows_read", "OK" if [got.get("sig_%d" % i) for i in range(7)] == want + ["build"] else "BAD:%s" % got)
+    emit("owner_prose_skipped", "OK" if "sig_prose" not in got else "NO")
+except Exception as exc:                       # noqa: BLE001
+    emit("owner_rows_read", "ERR:%s" % exc); emit("owner_prose_skipped", "ERR")
+try:
+    vg = load("verify_gates")
+    fn = getattr(vg, "parse_hash_engine_rows", None)
+    if fn is None:
+        emit("hash_row_shape_read", "SKIP")
+    else:
+        block = re.search(r"```markdown\n## 해시 계산 위치\n(.*?)```", sa, re.S).group(1)
+        row = [l for l in block.splitlines() if l.startswith("| hash_engine")][0]
+        row = row.replace("<hardware or software>", "hardware")
+        row = re.sub(r"<digest function.*?>", "digest function 0x1234; SMC id 0x82000001", row)
+        r = fn("## 해시 계산 위치\n\n" + row + "\n")
+        emit("hash_row_shape_read", "OK" if len(r) == 1 and r[0]["ok"] and r[0]["value"] == "hardware" else "BAD:%s" % r)
+except Exception as exc:                       # noqa: BLE001
+    emit("hash_row_shape_read", "ERR:%s" % exc)
+print("\n".join(out))
+PY
+GC=$(python3 "$FT/guide_check.py" "$REPO" "$FT")
+gc() { printf '%s\n' "$GC" | sed -n "s/^$1=//p"; }
+chk "사다리를 pipeline.js 의 goalsFor 에서 읽었다"            "$(gc ladder_read)" "OK"
+chk "runbook: 사다리의 칸이 단계 제목에 다 있다"              "$(gc runbook_rungs_in_headings)" "OK"
+chk "runbook: 단계 번호가 사다리 순서를 따른다 (userspace 가 partitions_up 앞)" "$(gc runbook_steps_follow_ladder)" "OK"
+chk "runbook: 체인 핸드오프가 부트 매체 앞 단계다"            "$(gc runbook_handoff_before_medium)" "OK"
+chk "runbook S1: load_base 는 base.load_base"                 "$(gc s1_base_load_base)" "OK"
+chk "runbook S1: ISA 별 confidence (AArch64 derived · AArch32 cross_checked)" "$(gc s1_confidence_per_isa)" "OK"
+chk "runbook S1: 실패 경로 (재도출 한 번, BLOCKED_BUILD)"     "$(gc s1_failure_path)" "OK"
+chk "runbook: 예외 루프 조기 종료는 선택이고 기본 꺼짐"        "$(gc exception_trap_opt_in)" "OK"
+chk "runbook: 규칙 6 에 (design proposal, untested)"          "$(gc rule6_untested)" "OK"
+chk "runbook: 에이전트 루프로 끝까지 돌려 본 적 없다고 적음"   "$(gc header_not_exercised)" "OK"
+chk "runbook: REHOST-RX 는 rehost: 접두 없이 찍힌다고 적음"    "$(gc rehost_rx_prefix)" "OK"
+chk "runbook: RESUME.md 에 단계를 적는다는 약속이 없다"        "$(gc resume_no_step_promise)" "OK"
+chk "runbook: host_<N>.txt 는 호스트 줄이 있으면 쓰인다"       "$(gc host_file_guarantee)" "OK"
+chk "runbook · static-analyzer: kernel_task_regex.txt (환경변수 아님)" "$(gc task_regex_file)" "OK"
+chk "주소 창 표의 정의는 템플릿 Conventions 에 있다"           "$(gc windows_defined_in_template)" "OK"
+chk "runbook 이 주소 창 표를 템플릿 정의로 가리킨다 (복사하지 않음)"           "$(gc windows_pointer_runbook)" "OK"
+chk "static-analyzer 가 주소 창 표를 템플릿 정의로 가리킨다 (복사하지 않음)"   "$(gc windows_pointer_static_analyzer)" "OK"
+chk "fixer-memory 가 주소 창 표를 템플릿 정의로 가리킨다 (복사하지 않음)"      "$(gc windows_pointer_fixer_memory)" "OK"
+chk "fault-classifier: kboot_ 가 없다"                        "$(gc classifier_no_kboot)" "OK"
+chk "fault-classifier: 목표 표가 사다리의 칸을 전부 담는다"    "$(gc classifier_ladder_table)" "OK"
+chk "fault-classifier: 목표 표에 사다리에 없는 칸이 없다"      "$(gc classifier_no_foreign_rungs)" "OK"
+chk "fault-classifier: 요약 로그 이름은 run_N.summary.txt"    "$(gc classifier_summary_name)" "OK"
+chk "faults_mediatek.md 가 부르는 런북 단계 번호가 제목과 맞는다 (S5 매체 · S4 핸드오프 · S6 검증)" "$(gc faults_mediatek_step_refs)" "OK"
+chk "faults_unified.md: 도출 행의 담당 칸은 여섯 fixer 또는 build" "$(gc faults_unified_owner_rule)" "OK"
+chk "static-analyzer: 사용자에게 추출 스크립트를 안내하지 않는다" "$(gc sa_no_point_user)" "OK"
+chk "static-analyzer: 담당 칸은 여섯 fixer 와 build"          "$(gc sa_owner_column)" "OK"
+chk "static-analyzer: derived_facts.py 가 여섯 fixer 와 build 를 담당으로 읽는다" "$(gc owner_rows_read)" "OK"
+chk "static-analyzer: 담당 칸이 문장이면 그 행은 읽히지 않는다" "$(gc owner_prose_skipped)" "OK"
+chk "static-analyzer: memdump 계획 (base·size 도출, console_size, dtb 는 손으로)" "$(gc sa_memdump_plan)" "OK"
+chk "static-analyzer: 명령줄 예시에 값은 대상에서 도출하라는 표시" "$(gc sa_cmdline_labelled)" "OK"
+HR=$(gc hash_row_shape_read)
+if [ "$HR" = "SKIP" ]; then echo "  (verify_gates.py 에 parse_hash_engine_rows 가 아직 없음 - hash_engine 행 모양 대조는 건너뜀)"
+else chk "static-analyzer: hash_engine 행 모양을 verify_gates.py 가 읽는다" "$HR" "OK"; fi
+
+hdr "가이드 본문: 장부 규칙 문장이 일곱 fixer 에 같고, 게이트가 실제로 하는 일과 같다"
+for a in fixer-memory fixer-el3 fixer-bootflow fixer-storage fixer-kernel fixer-general fixer-secureboot; do
+  F="$REPO/agents/$a.md"; N=$(tr '\n' ' ' < "$F" | tr -s ' ')
+  ALL=yes
+  for frag in 'never `(기록 없음)`' 'heading `#<id>`' '- 메타: 종류=…; 표지=…; 출처=…; 도출=…' '/* bypass:<id> */' 'rejects a **new or edited** entry' '(exit 2, naming the entry)' 'only when at least one tag exists' 'tag every row' 'as absolute paths - open them as given'; do
+    case "$N" in *"$frag"*) ;; *) ALL="no: $frag" ;; esac
+  done
+  chk "$a: 장부 규칙 문장 (비움 금지 · #<id> · 메타 · 행 태그 · 새·고친 항목만 반려 · 태그 점검의 한계)와 계열 자료 절대 경로 안내" "$ALL" "yes"
+done
+SBN=$(tr '\n' ' ' < "$REPO/agents/fixer-secureboot.md" | tr -s ' ')
+case "$SBN" in *"or the gate rolls it back"*) SBR=old ;; *) SBR=fixed ;; esac
+chk "fixer-secureboot: 태그 행 규칙을 게이트가 막는다는 서술이 없다" "$SBR" "fixed"
+case "$SBN" in *"a row you forget to tag passes the gate"*) SBR=says ;; *) SBR=missing ;; esac
+chk "fixer-secureboot: 태그가 하나도 없으면 안 걸린다고 적었다" "$SBR" "says"
+
+# 위 문장이 말하는 동작을 실제 스크립트로 확인한다 (verify_gates.py ledger, check_change.sh)
+LG="$FT/ledger"; rm -rf "$LG"; mkdir -p "$LG/06_machine"
+E1=$'### #1 first\n- 대상: window A\n- 이유: r\n- 방법: m\n- 부작용: a real side effect\n- 메타: 종류=P; 출처=A; 도출=semi\n'
+E2=$'### #2 second\n- 대상: window B\n- 이유: r\n- 방법: m\n- 부작용: (기록 없음)\n- 메타: 종류=P; 출처=A; 도출=semi\n'
+printf '%s\n' "$E1" > "$LG/base.md"
+printf '%s\n%s\n' "$E1" "$E2" > "$LG/06_machine/bypasses.md"
+printf 'int x;\n' > "$LG/06_machine/m.c"
+kinds() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(",".join(sorted(set(i["kind"] for i in d["issues"]))) or "none")'; }
+OUT=$(python3 "$S/verify_gates.py" ledger "$LG" --baseline "$LG/base.md" 2>/dev/null)
+chk "게이트: 새 항목의 부작용이 '(기록 없음)' 이면 반려 (항목 번호를 댄다)" "$(printf '%s' "$OUT" | kinds | grep -c side_effect_empty) $(printf '%s' "$OUT" | grep -c '#2')" "1 1"
+printf '%s\n%s\n' "$E1" "$E2" > "$LG/base2.md"
+OUT=$(python3 "$S/verify_gates.py" ledger "$LG" --baseline "$LG/base2.md" 2>/dev/null)
+chk "게이트: 옛 회차의 같은 결함은 이번 회차 탓으로 세지 않는다" "$(printf '%s' "$OUT" | kinds | grep -c side_effect_empty)" "0"
+E2OK=$'### #2 second\n- 대상: window B\n- 이유: r\n- 방법: m\n- 부작용: a real side effect\n- 메타: 종류=P; 출처=A; 도출=semi\n'
+printf '%s\n%s\n' "$E1" "$E2OK" > "$LG/06_machine/bypasses.md"
+OUT=$(python3 "$S/verify_gates.py" ledger "$LG" 2>/dev/null)
+chk "게이트: 소스에 태그가 하나도 없으면 종류=P 항목의 행이 없어도 안 걸린다 (그래서 행 태그는 fixer 의 몫)" "$(printf '%s' "$OUT" | kinds)" "none"
+printf 'int x; /* bypass:2 */\n' > "$LG/06_machine/m.c"
+OUT=$(python3 "$S/verify_gates.py" ledger "$LG" 2>/dev/null)
+chk "게이트: 태그가 하나라도 있으면 행 없는 종류=P 항목(#1)을 반려한다" "$(printf '%s' "$OUT" | kinds)" "entry_no_tag"
+# check_change.sh: 종료코드 2, 사유가 항목 번호를 댄다
+CC="$FT/cc"; rm -rf "$CC"; mkdir -p "$CC/06_machine"
+printf 'int a;\n' > "$CC/06_machine/m.c"; printf '%s\n' "$E1" > "$CC/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$CC" snapshot >/dev/null 2>&1
+printf 'int a;\nint b;\n' > "$CC/06_machine/m.c"; printf '%s\n%s\n' "$E1" "$E2" > "$CC/06_machine/bypasses.md"
+OUT=$(bash "$S/check_change.sh" "$CC" verify 2>/dev/null); RC=$?
+chk "check_change.sh: 새 항목이 장부 규칙을 어기면 종료코드 2, 사유가 #2 를 댄다" "$RC $(printf '%s' "$OUT" | grep -c '#2')" "2 1"
+
+hdr "registry.yaml 머리말이 코드와 맞다"
+RG=$(tr '\n' ' ' < "$REPO/fixers/registry.yaml" | tr -s ' ' | tr -d '#')
+case "$RG" in *"The pipeline only reads this file"*) RGO=old ;; *) RGO=fixed ;; esac
+chk "registry: '파이프라인이 읽는다 / 코드는 안 바뀐다' 서술이 없다" "$RGO" "fixed"
+case "$RG" in *"hard-coded KNOWN_FIXERS list in workflows/pipeline.js"*) RGO=says ;; *) RGO=missing ;; esac
+chk "registry: KNOWN_FIXERS 가 하드코딩이라고 적었다" "$RGO" "says"
+python3 - "$REPO" > "$FT/kf.txt" <<'PY'
+import re, sys
+root = sys.argv[1]
+pj = open(root + "/workflows/pipeline.js", encoding="utf-8").read()
+reg = open(root + "/fixers/registry.yaml", encoding="utf-8").read()
+known = re.search(r"KNOWN_FIXERS = \[([^\]]*)\]", pj, re.S).group(1)
+known = set(re.findall(r"'(fixer-[a-z0-9-]+)'", known))
+listed = set(re.findall(r"^  (fixer-[a-z0-9-]+):", reg, re.M))
+print("OK" if known <= listed and listed - known == {"fixer-general"} else "DIFF known=%s listed=%s" % (sorted(known), sorted(listed)))
+PY
+chk "registry 의 fixer 블록 = KNOWN_FIXERS + fixer-general (머리말이 말하는 두 목록의 관계)" "$(cat "$FT/kf.txt")" "OK"
+
 rm -rf "$FT"
 parts_finish

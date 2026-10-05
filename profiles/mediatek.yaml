@@ -201,7 +201,9 @@ observation:
         says pstore, ram_console or ramoops
       - the kernel command line the bootloader passes (ramoops.mem_address,
         ramoops.mem_size, ramoops.console_size)
-      - a DTB reserved-memory ramoops node (not yet confirmed on any firmware)
+      - a DTB reserved-memory ramoops node (not yet confirmed on any firmware; no tool
+        derives it from the DTB, so a region read there is written by hand with the node
+        path as evidence)
     notes:
       - write the derived region to memdump_plan.json and the evidence to STATIC.md;
         without that file the channel is off and nothing else changes

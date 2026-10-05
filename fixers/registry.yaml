@@ -1,8 +1,20 @@
 # fixers/registry.yaml - maps a fault name to the fixer that owns it.
 #
 # fault-classifier names the stop point and then looks the owner up here.
-# The pipeline only reads this file, so **adding a fixer is one agent file plus a
-# few lines here** - the orchestration code never changes.
+#
+# Who reads this file: the AGENTS. fault-classifier ranks owners from it and supervisor
+# reads it before it prescribes; workflows/pipeline.js only hands them its path (it does
+# not parse it); no script parses it either. tests/parts/family_kit.sh reads it to check
+# its rows against the knowledge tables.
+#
+# What it does NOT drive: the set of fixers the pipeline will actually call is the
+# hard-coded KNOWN_FIXERS list in workflows/pipeline.js (and tests/smoke.sh asserts that
+# list). So:
+#   - a stop point for an EXISTING fixer is one name added to its `handles` here, and
+#     nothing else;
+#   - a NEW fixer is not "one file and a few lines": it needs its agent file, a block
+#     here, AND an entry in KNOWN_FIXERS (with the smoke assertion). A fixer registered
+#     only here is never asked.
 #
 # Rules
 #   - One fault may list several candidate owners; fault-classifier ranks them.

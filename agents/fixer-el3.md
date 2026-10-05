@@ -9,7 +9,7 @@ Assigned faults: `smc_undef`, `psci_suspend`, `hvc_pkvm`, `fpu_trap`.
 
 These appear on both tracks, but the repair is the same, so one fixer owns them.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## Rules shared by every fixer (violations are rolled back at the gate)
 
@@ -19,7 +19,11 @@ These appear on both tracks, but the repair is the same, so one fixer owns them.
    `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
    has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
    patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects an entry that breaks these (exit 2, naming the entry) and rolls the change back.
+   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
+   is rolled back; an entry from an earlier round is not held against you. The tag rows are
+   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
+   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
+   **not** caught for you: tag every row.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate instead of fixing.**
 6. **When stalling, read the 부작용 column of earlier bypasses first.**
@@ -93,7 +97,7 @@ match the expected pre-image**.
     "방법": "machine 의 smc_handler 에서 arm_handle_psci_call 로 위임하고 psci_conduit=SMC 로 둡니다",
     "부작용": "TF-A 고유의 보안 서비스 동작은 재현되지 않습니다. eFuse·TEE 호출은 별도로 미달입니다"
   },
-  "one_line_progress": "| kboot 12 | smc undef ELR=0xffff8000081c034 | PSCI CPU_ON shim 처리 |",
+  "one_line_progress": "| run 12 | smc undef ELR=0xffff8000081c034 | PSCI CPU_ON shim 처리 |",
   "suspect_prior_bypass": { "bypass_id": null, "why": null },
   "escalate": { "needed": false, "question": null }
 }

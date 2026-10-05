@@ -55,7 +55,7 @@ Depth references (procedure, not classification):
 
 | name | log signature | owning fixer | treatment |
 |---|---|---|---|
-| `avb_verify_fail` | the bootloader's own AVB path reports a verification failure | `fixer-secureboot` | ⚠ **first ask whether it SHOULD fail.** In the negative test a corrupted vbmeta must fail - that is a pass, not a fault. If the image is intact, the fault is in what we fed it: check the vbmeta/keystorage partitions in the boot medium, then the RPMB rollback answer. **First derive where the digest is computed.** Software hash: **patching the verification out forfeits the whole claim.** Hardware engine (the digest path goes through an SMC or engine MMIO): an untouched pass is impossible without an engine, so the order is **model the engine -> labelled bypass (flag F, the cell becomes `reached_bypassed`) -> stop**; a bypass is never silent and never loosens the recording rule |
+| `avb_verify_fail` | the bootloader's own AVB path reports a verification failure | `fixer-secureboot` | ⚠ **first ask whether it SHOULD fail.** In the negative test a corrupted vbmeta must fail - that is a pass, not a fault. If the image is intact, the fault is in what we fed it: check the vbmeta/keystorage partitions in the boot medium, then the RPMB rollback answer. **First derive where the digest is computed** (the static-analyzer's `hash_engine` row in `STATIC.md`: `hardware` or `software`, with a hex function address or SMC id as evidence; only a usable `hardware` row opens the exception below). Software hash: **patching the verification out forfeits the whole claim.** Hardware engine (the digest path goes through an SMC or engine MMIO): an untouched pass is impossible without an engine, so the order is **model the engine -> labelled bypass (flag F, the cell becomes `reached_bypassed`) -> stop**; a bypass is never silent and never loosens the recording rule |
 | `rollback_index_unavailable` | verification stalls or fails right after an RPMB read | `fixer-secureboot` | answer the RPMB read from the modelled key/counter store. Derive the expected index from the image, do not invent a value that merely makes it pass |
 | `keystore_partition_missing` | the bootloader cannot find its key store on the medium | `fixer-storage` | the synthesised medium is missing that partition. Add it in `build_lu.py` with the name the bootloader actually looks for (derive the name from its strings) |
 
@@ -104,6 +104,17 @@ identical fingerprints looks like.
 
 `stage_map.json` is the record of those premises. When a build-layer stop point
 fires, re-read it before proposing the correction.
+
+## Derived stop points - the owner column in `STATIC.md`
+
+The static-analyzer appends each stop point it has explained to the `## 도출된 정지점` table of
+`STATIC.md` (`scripts/derived_facts.py` reads it; the classifier and the fixers match against
+it). The **owner cell** of such a row is exactly one of the six fixer names - `fixer-memory`,
+`fixer-el3`, `fixer-bootflow`, `fixer-secureboot`, `fixer-storage`, `fixer-kernel` - or the
+literal word `build` (a build-layer premise: no fixer). Nothing else goes there: not
+`fixer-general` (reached only after a specialist declines), not a sentence. A row whose owner
+cell is none of these is skipped, so nobody ever sees it. This file's own tables write the
+same thing as "build layer - no fixer"; a derived row writes `build`.
 
 ## Common 4-byte AArch64 encodings
 

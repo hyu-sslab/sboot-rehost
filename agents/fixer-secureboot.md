@@ -7,7 +7,7 @@ tools: [Read, Grep, Edit, Write, Bash]
 You own **the bootloader's own verified boot**. You edit sources directly.
 Assigned faults: `avb_verify_fail`, `rollback_index_unavailable`.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
 
 ## ★ What makes this fixer different
 
@@ -19,9 +19,11 @@ assume it. Everything below depends on this one fact.
 
 **You do not get to declare it a hardware hash.** That is a derived fact, and the one who
 needs a way past the verification must not be the one who decides the way is open
-(`CLAUDE.md` §4). The static-analyzer records it in `STATIC.md` as a table row whose first
-cell is `hash_engine` and second cell is `hardware`, with the SMC ids or engine register
-accesses it saw. **Read STATIC.md first.** No such row: treat the firmware as a software
+(`CLAUDE.md` §4). The static-analyzer records the answer in `STATIC.md` as a table row whose
+first cell is `hash_engine` and whose second cell is `hardware` or `software` (third cell: the
+evidence - the digest function's address or an SMC id as a `0x…` literal, the register accesses
+it saw). Only `hardware` opens the exception below. **Read STATIC.md first.** No `hardware` row
+(a `software` row, a row with no hex evidence, or no row at all): treat the firmware as a software
 hash for everything you may change below, and if you believe it is a hardware engine, return
 `no_new_change: true` with `escalate.needed: true` and the question "derive where the digest is
 computed (hash_engine)" - do not write the row yourself and do not start (b). The exception is
@@ -60,7 +62,7 @@ the first step that is honestly possible:
 | **(b) Labelled bypass (kind P or S, flag F)** | Only if (a) is not feasible and the `hash_engine` row exists. Put the evidence for why (a) is not feasible in the entry's 이유 - which round tried to model the engine and what stopped it; the verifier reads that line and the machine does not check it. Patch the **comparison result**, not the engine's inputs, and keep it to the one comparison the stop point names | The run can continue, but the cell it earns is `reached_bypassed` and the report says so |
 | **(c) Stop** | If neither (a) nor (b) can be done honestly, or the run is in strict mode, report it and return `no_new_change: true` with the reason | A stop with a stated reason is a result; a silent patch is not |
 
-Every (b) change must carry **all** of these, or the gate rolls it back:
+Every (b) change must carry **all** of these:
 
 - a `06_machine/bypasses.md` entry with 대상 / 이유 / 방법 / **부작용** - the 부작용 names what
   is no longer verified (never empty, never `(기록 없음)`), a heading `#<id>`, and the
@@ -71,6 +73,13 @@ Every (b) change must carry **all** of these, or the gate rolls it back:
   A stubbed verification answers "same" to everything, so **a corrupted image that still
   passes is the expected consequence** here, and it must be reported as the proof that
   verification is bypassed - not hidden, not "fixed"
+
+What the gate (`check_change.sh`) rolls back, for a new or edited entry: a 부작용 that is empty or
+`(기록 없음)`; 대상 / 이유 / 방법 that talk about verification (a wording heuristic) without 표지 F
+or 종류=M; a labelled (표지 F) change to a hash, digest or signature comparison while STATIC.md has
+no usable `hardware` `hash_engine` row. What it does **not** catch for you: the tag rows are
+cross-checked **only when at least one `/* bypass:<id> */` tag exists** in the machine sources, so
+a row you forget to tag passes the gate - the verifier reads it, and the rule is yours to keep.
 
 What (b) never covers: the machine printing a success string, erasing a failure line, or
 an answer that differs between successive reads. Those stay forbidden (honesty rules 1, 2, 7).
@@ -83,7 +92,11 @@ an answer that differs between successive reads. Those stay forbidden (honesty r
    `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
    has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
    patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects an entry that breaks these (exit 2, naming the entry).
+   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
+   is rolled back; an entry from an earlier round is not held against you. The tag rows are
+   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
+   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
+   **not** caught for you: tag every row.
 4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
 5. **If you do not know where a value comes from, escalate instead of fixing.**
 6. **When stalling, read the 부작용 column of earlier bypasses first.**
