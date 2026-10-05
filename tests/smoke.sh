@@ -1316,6 +1316,13 @@ RC=$(MIN_FREE_MB=999999999 QEMU="$BIN/fake-qemu" bash "$S/run_full.sh" \
 chk "디스크 부족이면 시작 안 함"  "$RC" "3"
 
 
+# =============================================================================
+# 영역별 추가 시험 (tests/parts/*.sh) - 각 파일은 단독 실행도 된다
+for _part in "$REPO"/tests/parts/[a-z]*.sh; do
+  [ -f "$_part" ] || continue
+  . "$_part"
+done
+
 printf '\n\033[1m════════ 결과: %d 통과 / %d 실패 ════════\033[0m\n' "$PASS" "$FAIL"
 echo "작업 폴더: $ROOT"
 [ "$FAIL" -eq 0 ]
