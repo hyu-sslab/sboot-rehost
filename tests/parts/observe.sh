@@ -124,6 +124,9 @@ def main(argv):
     env = os.environ.get
     with open(env("FAKE_ARGS_OUT", os.devnull), "w") as fh:
         fh.write(" ".join(argv) + "\n")
+    # what the QEMU process was given in its environment (the machine reads these)
+    with open(env("FAKE_ENV_OUT", os.devnull), "w") as fh:
+        fh.write("REHOST_MEMDUMP_REGION=%s\n" % os.environ.get("REHOST_MEMDUMP_REGION", "<unset>"))
 
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     ring = Ring(int(env("FAKE_SIZE", "16384"), 0), int(env("FAKE_ZONE", "4096"), 0),
@@ -151,8 +154,9 @@ def main(argv):
         if extra:
             out.write(extra + "\n")
             out.flush()
-    err.write("qemu-system-aarch64: info: fake-machine: image attached\n")
-    err.flush()
+    if env("FAKE_NO_HOST") != "1":
+        err.write("qemu-system-aarch64: info: fake-machine: image attached\n")
+        err.flush()
     reset_after = env("FAKE_RESET_AFTER")
     reset_done = reset_after is None
 
@@ -732,6 +736,7 @@ PY
 # 12a. 계획이 있다: 모니터가 붙고, 호스트 줄이 갈라지고, 커널 로그가 칸을 채운다
 OBW1=$(ob_ws e2e_on); cp "$OB/plan_e2e.json" "$OBW1/memdump_plan.json"; cp "$OB/sm_e2e.json" "$OBW1/stage_map.json"
 TIMEOUT=4 TIMEOUT_PROBE=0 FAKE_RUN=30 FAKE_RESET_AFTER=0.4 FAKE_ARGS_OUT="$OB/args_on.txt" \
+    FAKE_ENV_OUT="$OB/env_on.txt" REHOST_MEMDUMP_REGION=0x1:0x2 \
     FAKE_TRACE='0x0000000060000000:  nop|0x60400000:  nop' \
     FAKE_STDOUT_EXTRA='qemu-system-aarch64: info: leaked into stdout|S-BOOT guest line' \
     ob_round "$OBW1" 1 "kernel_entry,kernel_alive,userspace"
@@ -756,22 +761,43 @@ chk "[계획 있음] 감시 PC: v2 진입 PC 를 (제로 패딩 포함) 트레�
 chk "[계획 있음] 원본 스냅샷이 트레이스 영역에 남음" "$(ls "$OB/traces/memdump_1"/ps_*.bin 2>/dev/null | wc -l | tr -d ' ' | awk '{print ($1>=3)?"yes":"no"}')" "yes"
 chk "[계획 있음] 지문에 channels/kernel 이 붙음" "$(ob_jget "$OBW1/fingerprint.json" "'channels' in d and d['kernel']['enabled']")" "True"
 chk "[계획 있음] run_ok" "$(ob_jget "$OB_O" "d['run_ok']")" "True"
+# K2: the machine's write guard is armed from the plan - the range the host reads (16384 = 0x4000)
+chk "[계획 있음] QEMU 프로세스에 REHOST_MEMDUMP_REGION=<base>:<size> (계획의 값. 환경에 있던 옛 값이 아님)" \
+    "$(cat "$OB/env_on.txt")" "REHOST_MEMDUMP_REGION=0x50100000:0x4000"
+chk "[계획 있음] 보호 영역을 회차 stderr 에 밝힘" "$(grep -c 'REHOST_MEMDUMP_REGION=0x50100000:0x4000' "$OBW1/err_1.txt")" "1"
+# K3: where the channel logs are
+chk "[계획 있음] 관측 문서에 kernel_log · host_log 경로 (이 회차의 07_logs, 파일이 실제로 있음)" \
+    "$(ob_jget "$OB_O" "d['kernel_log'].endswith('/07_logs/kernel_1.log') and d['host_log'].endswith('/07_logs/host_1.txt')") $([ -f "$OBW1/07_logs/kernel_1.log" ] && [ -f "$OBW1/07_logs/host_1.txt" ] && echo files)" \
+    "True files"
 
 # 12b. 계획이 없다: 예전과 똑같다 (모니터 없음, 새 파일 없음, 콘솔 그대로, 지문 키 그대로)
 OBW2=$(ob_ws e2e_off); cp "$OB/sm_e2e.json" "$OBW2/stage_map.json"
 TIMEOUT=4 TIMEOUT_PROBE=0 FAKE_RUN=1 FAKE_ARGS_OUT="$OB/args_off.txt" \
+    FAKE_ENV_OUT="$OB/env_off.txt" REHOST_MEMDUMP_REGION=0x1:0x2 REHOST_RESET_PATTERNS= \
     FAKE_STDOUT_EXTRA='qemu-system-aarch64: info: leaked into stdout|S-BOOT guest line' \
     ob_round "$OBW2" 1 "kernel_entry,kernel_alive,userspace"
 OB_O="$OBW2/obs_1.json"
 chk "[계획 없음] QEMU 인자에 모니터 소켓이 없다" "$(grep -c -- '-monitor' "$OB/args_off.txt")" "0"
-chk "[계획 없음] kernel/host/memdump 파일을 만들지 않는다" \
-    "$(ls "$OBW2/07_logs" | grep -c '^kernel_\|^host_\|^memdump_\|^reset_')" "0"
-chk "[계획 없음] 콘솔은 QEMU stdout 그대로 (호스트 줄 분리 안 함)" "$(grep -c 'leaked into stdout' "$OBW2/07_logs/console_1.txt")" "1"
-chk "[계획 없음] 지문에 새 키가 없다" \
-    "$(ob_jget "$OBW2/fingerprint.json" "any(k in d for k in ('channels','kernel','guest_reset_signal','early_exit'))")" "False"
+chk "[계획 없음] 커널 로그 · memdump · 리셋 파일을 만들지 않는다" \
+    "$(ls "$OBW2/07_logs" | grep -c '^kernel_\|^memdump_\|^reset_')" "0"
+# K4: the host lines are recorded without a plan and without reset patterns
+chk "[계획 없음] 호스트 줄이 있었으니 host_1.txt 가 있다 (계획 · 리셋 패턴과 무관)" \
+    "$(grep -c 'qemu-system' "$OBW2/07_logs/host_1.txt") $(grep -c 'image attached' "$OBW2/07_logs/host_1.txt") $(grep -c 'leaked into stdout' "$OBW2/07_logs/host_1.txt")" "2 1 1"
+chk "[계획 없음] stderr 에서 온 줄에는 시각이 붙는다 (옮겨 온 줄에는 없다)" \
+    "$(grep -c '^[0-9]*\.[0-9]* qemu-system' "$OBW2/07_logs/host_1.txt")" "1"
+chk "[계획 없음] 같은 줄이 qemu_1.stderr.txt 에도 그대로 남는다" "$(grep -c 'image attached' "$OBW2/07_logs/qemu_1.stderr.txt")" "1"
+chk "[계획 없음] 콘솔은 게스트 줄만 (QEMU 가 stdout 에 흘린 호스트 줄은 host 로그로 옮겨진다)" \
+    "$(grep -c 'leaked into stdout' "$OBW2/07_logs/console_1.txt") $(grep -c 'S-BOOT guest line' "$OBW2/07_logs/console_1.txt")" "0 1"
+chk "[계획 없음] 지문에 커널 · 리셋 · 조기 종료 키가 없다 (channels 는 호스트 줄 수만)" \
+    "$(ob_jget "$OBW2/fingerprint.json" "any(k in d for k in ('kernel','guest_reset_signal','early_exit')), d['channels']")" \
+    "False {'uart_bytes': $(ob_jget "$OBW2/fingerprint.json" "d['console_bytes']"), 'kernel_lines': 0, 'host_lines': 2, 'host_lines_moved': 1}"
+chk "[계획 없음] QEMU 프로세스에 REHOST_MEMDUMP_REGION 이 없다 (호출자 환경에 있어도)" "$(cat "$OB/env_off.txt")" "REHOST_MEMDUMP_REGION=<unset>"
+chk "[계획 없음] 환경의 보호 영역을 무시했다고 밝힘" "$(grep -c 'REHOST_MEMDUMP_REGION 을 무시' "$OBW2/err_1.txt")" "1"
+chk "[계획 없음] 관측 문서: kernel_log 는 null, host_log 는 경로" \
+    "$(ob_jget "$OB_O" "d['kernel_log'], d['host_log'].endswith('/07_logs/host_1.txt')")" "None True"
 chk "[계획 없음] memdump 토큰 칸은 도달로 세지 않는다 (uart 토큰만)" "$(ob_jget "$OB_O" "','.join(d['milestones_reached'])")" "kernel_entry"
-chk "[계획 없음] 관측 문서의 채널은 0 으로 (끈 채널은 모름이 아니라 0)" \
-    "$(ob_jget "$OB_O" "d['channels']['kernel_lines'], d['channels']['host_lines'], d['guest_reset_signal'], d['kernel_alive_evidence']")" "0 0 False None"
+chk "[계획 없음] 관측 문서: 끈 커널 채널은 모름이 아니라 0, 호스트 줄은 센 만큼" \
+    "$(ob_jget "$OB_O" "d['channels']['kernel_lines'], d['channels']['host_lines'], d['guest_reset_signal'], d['kernel_alive_evidence']")" "0 2 False None"
 chk "[계획 없음] 안내 문구: 관측 채널이 없다 (도달 불가가 아님)" "$(grep -c '관측 채널이 없는 것' "$OBW2/err_1.txt")" "1"
 chk "[계획 없음] v2 지도에서도 감시 PC 를 잡는다 (예전엔 항상 빈 목록)" \
     "$(ob_jget "$OBW2/07_logs/trace_1.json" "len(d['watch'])")" "2"
@@ -809,6 +835,147 @@ OB_ELAPSED=$(( $(date +%s) - OB_START ))
 chk "[조기 종료] 예외가 한도를 넘으면 시간 한도 전에 끝난다" "$([ "$OB_ELAPSED" -lt 20 ] && echo early || echo "late(${OB_ELAPSED}s)")" "early"
 chk "[조기 종료] 사유와 한도가 관측 문서에 남는다" "$(ob_jget "$OBW4/obs_1.json" "d['early_exit']['reason'], d['early_exit']['limit']")" "exception_threshold 4000"
 chk "[조기 종료] 실행 실패로 취급하지 않는다" "$(ob_jget "$OBW4/obs_1.json" "d['run_ok']")" "True"
+
+# 12e. 호스트 줄이 하나도 없는 회차: 계획도 채널도 없으면 host 파일을 만들지 않는다 (null 은 "없음")
+OBW6=$(ob_ws e2e_quiet); cp "$OB/sm_e2e.json" "$OBW6/stage_map.json"
+TIMEOUT=3 TIMEOUT_PROBE=0 FAKE_RUN=1 FAKE_NO_HOST=1 REHOST_RESET_PATTERNS= ob_round "$OBW6" 1 "kernel_entry"
+chk "[호스트 줄 없음] host_1.txt 를 만들지 않는다 (빈 파일로 '말이 없었다' 와 '채널이 없다' 를 섞지 않는다)" \
+    "$(ls "$OBW6/07_logs" | grep -c '^host_\|^kernel_')" "0"
+chk "[호스트 줄 없음] 관측 문서: kernel_log · host_log 는 null, 호스트 줄 0" \
+    "$(ob_jget "$OBW6/obs_1.json" "d['kernel_log'], d['host_log'], d['channels']['host_lines']")" "None None 0"
+chk "[호스트 줄 없음] 지문에 channels 키가 없다 (끈 채널의 지문은 예전 그대로)" \
+    "$(ob_jget "$OBW6/fingerprint.json" "any(k in d for k in ('channels','kernel','guest_reset_signal','early_exit'))")" "False"
+
+# 12f. 리셋 패턴만 있고 계획은 없다 (옛 채널): 말이 없어도 빈 host 파일이 있다 = "채널 켬, 조용함"
+OBW7=$(ob_ws e2e_pat); cp "$OB/sm_e2e.json" "$OBW7/stage_map.json"
+TIMEOUT=3 TIMEOUT_PROBE=0 FAKE_RUN=1 FAKE_NO_HOST=1 REHOST_RESET_PATTERNS='UNMODELLED read 0x1' ob_round "$OBW7" 1 "kernel_entry"
+chk "[리셋 패턴] 채널이 켜져 있고 조용하면 빈 host_1.txt 가 있다" \
+    "$([ -f "$OBW7/07_logs/host_1.txt" ] && [ ! -s "$OBW7/07_logs/host_1.txt" ] && echo empty-file || echo other)" "empty-file"
+chk "[리셋 패턴] 관측 문서: host_log 는 그 파일, kernel_log 는 null (계획이 없으므로)" \
+    "$(ob_jget "$OBW7/obs_1.json" "d['host_log'].endswith('/07_logs/host_1.txt'), d['kernel_log']")" "True None"
+
+# 12g. 깨진 계획: 채널을 켜지 않고, 보호 영역도 주지 않는다
+OBW8=$(ob_ws e2e_badplan); cp "$OB/sm_e2e.json" "$OBW8/stage_map.json"; cp "$OB/bad_plan.json" "$OBW8/memdump_plan.json"
+TIMEOUT=3 TIMEOUT_PROBE=0 FAKE_RUN=1 FAKE_ARGS_OUT="$OB/args_bad.txt" FAKE_ENV_OUT="$OB/env_bad.txt" ob_round "$OBW8" 1 "kernel_entry"
+chk "[깨진 계획] 모니터 소켓도 보호 영역도 없고 회차는 정상" \
+    "$(grep -c -- '-monitor' "$OB/args_bad.txt") $(cat "$OB/env_bad.txt") $(ob_jget "$OBW8/obs_1.json" "d['run_ok'], d['kernel_log']")" \
+    "0 REHOST_MEMDUMP_REGION=<unset> True None"
+chk "[깨진 계획] 쓸 수 없다고 밝힘" "$(grep -c 'memdump_plan.json 을 쓸 수 없어' "$OBW8/err_1.txt")" "1"
+
+# 12h. 커널 태스크 줄 형식 (K5): 이 대상의 커널이 [pid:comm] 으로 찍지 않을 때 분석가가 파일에 쓴다.
+# 가짜 커널은 "{comm=init}" 로 찍는다. 기본 형식으로는 태스크 줄이 하나도 없어 kernel_alive 를 인정하지 않는다.
+ob_rx_ws() {   # $1 이름 -> 작업 폴더 (계획 있음, memdump 토큰만 있는 칸)
+    local wd; wd=$(ob_ws "$1"); cp "$OB/plan_e2e.json" "$wd/memdump_plan.json"; cp "$OB/sm_e2e.json" "$wd/stage_map.json"
+    printf 'kernel_entry\tjump to K64\nkernel_alive\tmsg\tmemdump\n' > "$wd/milestone_tokens.txt"
+    echo "$wd"
+}
+ob_rx_round() {   # $1 작업폴더 — 환경변수는 호출 쪽에서
+    TIMEOUT=4 TIMEOUT_PROBE=0 FAKE_RUN=30 FAKE_BANNER=0 FAKE_TASK='{comm=init}' ob_round "$1" 1 "kernel_entry,kernel_alive"
+}
+OBW9=$(ob_rx_ws e2e_rx_file); printf '\\{comm=([a-z]+)\\}\n' > "$OBW9/kernel_task_regex.txt"
+KERNEL_TASK_REGEX= ob_rx_round "$OBW9"
+chk "[태스크 형식] kernel_task_regex.txt 의 형식으로 kernel_alive 를 인정한다 (태스크 이름은 첫 그룹)" \
+    "$(ob_jget "$OBW9/obs_1.json" "d['milestone'], d['kernel_alive_evidence']['task']")" "kernel_alive init"
+chk "[태스크 형식] 어떤 형식으로 판정했는지 스캔 보고에 남는다 (기본 형식이 아니다)" \
+    "$(ob_jget "$OBW9/07_logs/memdump_scan_1.json" "d['task_regex']['custom'], d['task_regex']['pattern']")" 'True \{comm=([a-z]+)\}'
+chk "[태스크 형식] 어느 파일에서 왔는지 stderr 에 밝힌다" "$(grep -c 'kernel_task_regex.txt' "$OBW9/err_1.txt")" "1"
+OBW10=$(ob_rx_ws e2e_rx_env); printf '\\{comm=([a-z]+)\\}\n' > "$OBW10/kernel_task_regex.txt"
+KERNEL_TASK_REGEX='\{nomatch=([a-z]+)\}' ob_rx_round "$OBW10"
+chk "[태스크 형식] 환경의 KERNEL_TASK_REGEX 가 파일보다 앞선다 (맞지 않는 형식이면 인정하지 않는다)" \
+    "$(ob_jget "$OBW10/obs_1.json" "d['milestone']") $(ob_jget "$OBW10/07_logs/memdump_scan_1.json" "d['task_regex']['pattern']")" 'kernel_entry \{nomatch=([a-z]+)\}'
+OBW11=$(ob_rx_ws e2e_rx_bad); printf '(\n' > "$OBW11/kernel_task_regex.txt"
+KERNEL_TASK_REGEX= ob_rx_round "$OBW11"
+chk "[태스크 형식] 깨진 정규식은 밝히고 기본 형식으로 돌아간다 (회차는 정상, 인정은 없다)" \
+    "$(grep -c 'kernel_task_regex.txt 에 올바른 정규식이 없어' "$OBW11/err_1.txt") $(ob_jget "$OBW11/obs_1.json" "d['run_ok'], d['milestone']") $(ob_jget "$OBW11/07_logs/memdump_scan_1.json" "d['task_regex']['custom']")" \
+    "1 True kernel_entry False"
+
+# 14. 계획의 영역 → 머신의 보호 영역 문자열, 태스크 형식 파일 읽기, ERE → Python
+printf '{"channel":"memdump","region_base":"0x50100000","region_size":"256K","console_size":4096}\n' > "$OB/plan_k.json"
+printf '{"channel":"memdump","region_base":"0xffffffffffffff00","region_size":256}\n' > "$OB/plan_wrap.json"
+printf '{"channel":"memdump","region_base":"0xfffffffffffffe00","region_size":256}\n' > "$OB/plan_edge.json"
+chk "region: 계획의 영역을 <base>:<size> (0x 16진) 로" "$(python3 "$MO" region "$OB_PLAN" 2>/dev/null)" "0x50100000:0x4000"
+chk "region: K/M 접미사도 16진 숫자로 풀어 준다 (머신 쪽은 C 정수만 읽는다)" "$(python3 "$MO" region "$OB/plan_k.json" 2>/dev/null)" "0x50100000:0x40000"
+chk "region: 계획이 없거나 깨졌으면 실패하고 아무것도 출력하지 않는다" \
+    "$(python3 "$MO" region "$OB/nope.json" 2>/dev/null; echo "rc=$?") $(python3 "$MO" region "$OB/bad_plan.json" 2>/dev/null; echo "rc=$?")" "rc=1 rc=1"
+chk "region: 64비트를 넘는 영역은 머신이 거부하므로 먼저 거부 (넘기 직전은 받는다)" \
+    "$(python3 "$MO" region "$OB/plan_wrap.json" >/dev/null 2>&1; echo "rc=$?") $(python3 "$MO" region "$OB/plan_edge.json" 2>/dev/null)" "rc=1 0xfffffffffffffe00:0x100"
+
+printf '\xef\xbb\xbf\r\n   \r\n\\{comm=([a-z]+)\\}  \r\nsecond line\r\n' > "$OB/rx_crlf.txt"
+chk "task-regex: BOM · 빈 줄 · 공백뿐인 줄을 건너뛰고 첫 줄을 쓴 그대로 (줄 끝 CR 만 뗀다)" \
+    "$(python3 "$MO" task-regex --file "$OB/rx_crlf.txt" 2>/dev/null | od -An -c | tr -s ' ' | tr -d '\n')" \
+    "$(printf '\\{comm=([a-z]+)\\}  ' | od -An -c | tr -s ' ' | tr -d '\n')"
+: > "$OB/rx_empty.txt"; printf '  \n\r\n' > "$OB/rx_blank.txt"; printf '(unclosed\n' > "$OB/rx_bad.txt"
+chk "task-regex: 비었거나 공백뿐이거나 컴파일되지 않거나 파일이 없으면 실패" \
+    "$(for f in rx_empty rx_blank rx_bad rx_nofile; do python3 "$MO" task-regex --file "$OB/$f.txt" >/dev/null 2>&1; printf '%s ' "$?"; done)" "1 1 1 1 "
+chk "task-regex: --value 도 같은 검사 (올바르면 그대로 출력)" \
+    "$(python3 "$MO" task-regex --value '<[[:digit:]]+\|([[:alpha:]_]+)>' 2>/dev/null) $(python3 "$MO" task-regex --value '(' >/dev/null 2>&1; echo "rc=$?")" \
+    '<[[:digit:]]+\|([[:alpha:]_]+)> rc=1'
+
+OB_R=$(PYTHONPATH="$S" python3 - <<'PY'
+import re
+import memdump_observe as m
+conv = m.ere_to_python
+print(conv(r"[[:digit:]]+"), conv(r"[^]a]"), conv(r"[[:alpha:][:digit:]_]"), conv(r"[[]x"), conv(r"\[[[:space:]]*"))
+print(re.search(conv(r"<[[:digit:]]+\|([[:alpha:]_]+)>"), "<12|worker_x>").group(1))
+print(bool(re.search(conv(r"[[:punct:]]"), "a")), bool(re.search(conv(r"[[:punct:]]"), "a_")), bool(re.search(conv(r"^[[:xdigit:]]+$"), "09afAF")))
+PY
+)
+chk "ERE → Python: POSIX 클래스만 바꾸고 나머지는 그대로 ([[:digit:]] 가 '[:digit' 집합으로 잘못 읽히지 않는다)" \
+    "$(echo "$OB_R" | sed -n 1p)" '[0-9]+ [^\]a] [a-zA-Z0-9_] [\[]x \[[ \t\n\r\f\v]*'
+chk "ERE → Python: 바뀐 식이 실제로 맞는다 (클래스 · 구두점 · 16진)" "$(echo "$OB_R" | sed -n 2,3p | tr '\n' ' ')" "worker_x False True True "
+
+OB_R=$(cd "$S" && KERNEL_TASK_REGEX= python3 - <<'PY'
+import memdump_observe as m
+print(m.task_of("<0>.(0)[1:swapper/0]x"), m.task_of("<0>.(0){comm=init}x"), m.TASK_REGEX_CUSTOM)
+PY
+)
+chk "태스크 형식: 환경변수가 없으면 기본 [pid:comm] 형식 (회귀)" "$OB_R" "swapper/0 None False"
+OB_R=$(cd "$S" && KERNEL_TASK_REGEX='\{comm=([a-z]+)\}' python3 - <<'PY'
+import memdump_observe as m
+print(m.task_of("<0>.(0)[1:swapper/0]x"), m.task_of("<0>.(0){comm=init}x"), m.TASK_REGEX_CUSTOM)
+PY
+)
+chk "태스크 형식: KERNEL_TASK_REGEX 로 바꾸면 그 형식만 본다" "$OB_R" "None init True"
+OB_R=$(cd "$S" && KERNEL_TASK_REGEX='<[[:digit:]]+\|([[:alpha:]_]+)>' python3 - <<'PY' 2>/dev/null
+import memdump_observe as m
+print(m.task_of("<0>.(0)<12|worker_x>x"), m.task_of("<0>.(0)<12|1234>x"), m.TASK_REGEX_CUSTOM)
+PY
+)
+chk "태스크 형식: ERE 로 쓴 POSIX 클래스가 환경변수로도 파일로도 같은 뜻으로 읽힌다" "$OB_R" "worker_x None True"
+OB_R=$(cd "$S" && KERNEL_TASK_REGEX='(' python3 - <<'PY' 2>"$OB/rx_import.err"
+import memdump_observe as m
+print(m.task_of("<0>.(0)[1:swapper/0]x"), m.TASK_REGEX_CUSTOM)
+PY
+)
+chk "태스크 형식: 깨진 KERNEL_TASK_REGEX 는 어느 하위 명령도 죽이지 않고, 밝히고, 기본 형식을 쓴다" \
+    "$OB_R $(grep -c 'KERNEL_TASK_REGEX 정규식이 올바르지 않음' "$OB/rx_import.err")" "swapper/0 False 1"
+KERNEL_TASK_REGEX='\{comm=([a-z]+)\}' python3 "$MO" scan --tokens "$OB/tok.txt" --log "$OB/k_ok.log" > "$OB/scan_rx.json"
+chk "scan: 보고에 판정에 쓴 형식 (기본이면 custom=False, 바꿨으면 True)" \
+    "$(ob_jget "$OB/scan_ok.json" "d['task_regex']['custom']") $(ob_jget "$OB/scan_rx.json" "d['task_regex']['custom'], 'kernel_alive' in d['reached']")" "False True False"
+
+# 15. RESUME.md: 마지막 회차의 커널 로그 · 호스트 로그 경로 (있을 때만)
+OBR="$OB/resume"; mkdir -p "$OBR/with" "$OBR/null" "$OBR/old"
+printf '{"round":3,"goal":"kernel_alive","stop":true,"stop_reason":"EXHAUSTED","console":"/w/07_logs/console_3.txt","kernel_log":"/w/07_logs/kernel_3.log","host_log":"/w/07_logs/host_3.txt","channels":{"uart_bytes":10,"kernel_lines":42,"host_lines":7}}\n' > "$OBR/with/observation.json"
+printf '{"round":3,"goal":"kernel_alive","stop":true,"stop_reason":"EXHAUSTED","kernel_log":null,"host_log":null}\n' > "$OBR/null/observation.json"
+printf '{"round":3,"goal":"kernel_alive","stop":true,"stop_reason":"EXHAUSTED"}\n' > "$OBR/old/observation.json"
+for d in with null old; do python3 "$S/make_resume.py" "$OBR/$d" >/dev/null 2>&1; done
+chk "RESUME: 커널 로그 · 호스트 로그 경로와 줄 수를 근거 로그에 적는다" \
+    "$(grep -c '^- 커널 로그 .*42 줄.*`/w/07_logs/kernel_3.log`$' "$OBR/with/RESUME.md") $(grep -c '^- 호스트 로그 .*게스트 증거 아님, 7 줄.*`/w/07_logs/host_3.txt`$' "$OBR/with/RESUME.md")" "1 1"
+chk "RESUME: 경로가 null 이거나 키가 없으면 줄을 만들지 않는다 (없는 파일을 가리키지 않는다)" \
+    "$(grep -c '커널 로그\|호스트 로그' "$OBR/null/RESUME.md") $(grep -c '커널 로그\|호스트 로그' "$OBR/old/RESUME.md")" "0 0"
+chk "RESUME: 런북 단계 칸을 만들지 않는다 (가이드가 없는 기록을 주장하지 않게)" "$(grep -ci 'runbook\|런북' "$OBR/with/RESUME.md")" "0"
+
+# 16. run_round.sh 의 계약: 지문이 가리키는 로그 파일이 실제로 있을 때만 경로로 싣는다
+OBS_STUB="$OB/stub_scripts"; mkdir -p "$OBS_STUB"; cp -R "$S"/. "$OBS_STUB"/
+cat > "$OBS_STUB/run_full.sh" <<'STUBEOF'
+#!/usr/bin/env bash
+wd="$1"; printf 'x\n' > "$wd/07_logs/host_9.txt"
+printf '{"round":9,"console_bytes":1,"kernel_log":"%s/07_logs/kernel_9.log","host_log":"%s/07_logs/host_9.txt"}\n' "$wd" "$wd" > "$wd/fingerprint.json"
+STUBEOF
+OBW12=$(ob_ws e2e_stub)
+bash "$OBS_STUB/run_round.sh" "$OBW12" m 9 kernel_entry kernel_entry "$OBW12/bl.bin" help shell > "$OBW12/obs_9.json" 2>/dev/null
+chk "run_round: 지문이 가리키는 파일이 없으면 null (없는 파일로 보내지 않는다), 있으면 그 경로" \
+    "$(ob_jget "$OBW12/obs_9.json" "d['kernel_log'], d['host_log'] == '$OBW12/07_logs/host_9.txt'")" "None True"
 
 # ── 13. (선택) 실제 이미지 ─────────────────────────────────────────────────
 # OBSERVE_REAL_DIR = 이전 실행 산출물 (ps/ 스냅샷, console.txt, kernel.log). 저장소 시험은 이것에 기대지 않는다.

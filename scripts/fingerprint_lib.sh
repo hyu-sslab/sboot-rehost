@@ -180,7 +180,8 @@ PY
 #                 <reset.json> <trace_stats.json> <input_summary.json> \
 #                 [probe_kernel_uniq] [plan_on 0|1] [host_lines_moved_out_of_console]
 #   Adds the channel facts to a fingerprint that was already written. Runs only when a
-#   channel is on, so a round without one leaves the fingerprint byte-for-byte as it was.
+#   channel is on (a round with none leaves the fingerprint without these keys; see
+#   fp_add_host for the one fact such a round can still carry).
 #
 #     channels            {uart_bytes, kernel_lines, host_lines}
 #     kernel              depth of the kernel channel + the evidence kernel_alive rests on
@@ -242,6 +243,35 @@ fp["guest_reset_signal"] = bool(reset.get("signal"))
 fp["guest_reset"] = reset or None
 fp["early_exit"] = trace.get("early_exit") or (
     {"reason": insum.get("early_exit")} if insum.get("early_exit") else None)
+with open(fp_path, "w", encoding="utf-8") as fh:
+    json.dump(fp, fh, ensure_ascii=False, indent=2)
+PY
+}
+
+# fp_add_host <fingerprint.json> <host_lines> [host_lines_moved_out_of_console]
+#   The round had no channel on but QEMU or the machine still spoke ("qemu-system-*: ..."
+#   lines, kept in host_<n>.txt). Adds only the count, as channels.host_lines, so the
+#   observation can say the file is worth opening; the kernel, reset and early-exit keys
+#   stay absent because nothing measured them. fp_add_channels (channel on) writes the
+#   same `channels` object with every field.
+fp_add_host() {
+    python3 - "$@" <<'PY' 2>/dev/null || true
+import json, sys
+
+fp_path = sys.argv[1]
+host_lines = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
+host_moved = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
+try:
+    with open(fp_path, encoding="utf-8") as fh:
+        fp = json.load(fh)
+except Exception:
+    sys.exit(0)
+fp["channels"] = {
+    "uart_bytes": fp.get("console_bytes", 0),
+    "kernel_lines": 0,
+    "host_lines": host_lines,
+    "host_lines_moved": host_moved,
+}
 with open(fp_path, "w", encoding="utf-8") as fh:
     json.dump(fp, fh, ensure_ascii=False, indent=2)
 PY

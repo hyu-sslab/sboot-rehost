@@ -107,6 +107,25 @@ def section_where(obs, ladder):
     return lines
 
 
+def channel_log_lines(obs):
+    """Where the last round's kernel and host logs are, when it had them.
+
+    The UART console alone cannot show a kernel that logs into RAM, and the machine's own
+    lines (what it modelled or refused) are not in the console either: a resumed session
+    that reads only the console would conclude there was nothing to see. A key that is
+    absent or null means the round had no such file, and nothing is printed for it.
+    """
+    chan = obs.get("channels") or {}
+    out = []
+    if obs.get("kernel_log"):
+        out.append(f"- 커널 로그 (메모리 덤프 채널, 게스트 증거, {esc(chan.get('kernel_lines', '?'))} 줄): "
+                   f"`{esc(obs.get('kernel_log'))}`")
+    if obs.get("host_log"):
+        out.append(f"- 호스트 로그 (머신이 한 말, 게스트 증거 아님, {esc(chan.get('host_lines', '?'))} 줄): "
+                   f"`{esc(obs.get('host_log'))}`")
+    return out
+
+
 def section_why(obs):
     lines = ["## 2. 왜 거기서 멈췄나 — 마지막 지문", ""]
     if not obs:
@@ -127,8 +146,8 @@ def section_why(obs):
         f"- 최초 예외 블록: `{esc(obs.get('origin_block'))}`",
         f"- 콘솔: `{esc(obs.get('console'))}`",
         f"- 트레이스: `{esc(obs.get('trace'))}`",
-        "",
     ]
+    lines += channel_log_lines(obs) + [""]
     if obs.get("far") not in (None, "none"):
         lines += ["> 마지막 FAR/ELR (`%s` / `%s`) 은 **재귀의 위치이지 원인이 아닙니다.**"
                   % (esc(obs.get("far")), esc(obs.get("elr"))),

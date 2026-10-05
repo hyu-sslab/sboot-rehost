@@ -25,6 +25,10 @@ Subcommands
   merge         snapshot directory -> merged kernel log (+ gap report)
   derive        region out of a bootloader UART log and/or kernel command line text
   check-plan    exit 0 when memdump_plan.json is usable
+  region        the plan's region as <base>:<size> (hex), the form the machine's
+                write guard reads from REHOST_MEMDUMP_REGION; exit 1 when unusable
+  task-regex    the kernel-task line shape: first non-empty line of a file (or a
+                value), checked to compile; prints it, exit 1 when absent/invalid
   scan          memdump-channel milestone tokens against the merged kernel log
   metrics       last kernel time / distinct lines of a merged kernel log
   reset-signal  did the guest reset right after kernel_entry (host-line patterns)
@@ -72,7 +76,14 @@ LINE = re.compile(rb"\[\s*(\d+\.\d+)\] ([\x20-\x7e]+)")
 # Hex dump continuation lines; the only text this tool is allowed to delete.
 HEXDUMP = re.compile(r": \[0x[0-9a-f]+\] = ")
 # The task a kernel line was printed from, as "[<pid>:<comm>]" near the start of the text.
-TASK_RE = re.compile(os.environ.get("KERNEL_TASK_REGEX", r"\[\s*\d+:([^\]\s]+)[^\]]*\]"))
+# This is the one shape confirmed on one kernel only; another kernel's ring may print its
+# task differently, and then the analyst writes the shape for THIS target into
+# <workdir>/kernel_task_regex.txt (run_full.sh hands its first non-empty line to this
+# process as KERNEL_TASK_REGEX; an explicit KERNEL_TASK_REGEX in the environment wins).
+# The text is an extended regular expression, searched in the first TASK_WINDOW characters
+# of a line. Its first group, when it has one, is the task name; without a group the whole
+# match is.
+DEFAULT_TASK_REGEX = r"\[\s*\d+:([^\]\s]+)[^\]]*\]"
 TASK_WINDOW = 64
 # A kernel running prints more than one line; one stray line is not continuity.
 ALIVE_MIN_LINES = int(os.environ.get("KERNEL_ALIVE_MIN_LINES", "2"))
@@ -91,6 +102,82 @@ DEFAULT_RESET_WINDOW_S = 10.0
 
 def log(msg):
     print(msg, file=sys.stderr)
+
+
+# POSIX bracket classes, which an extended regular expression has and Python's `re` does
+# not: `[[:digit:]]` would silently read as the set `[:digit` followed by a literal `]`.
+_POSIX_CLASSES = {
+    "alpha": "a-zA-Z", "digit": "0-9", "alnum": "a-zA-Z0-9", "upper": "A-Z",
+    "lower": "a-z", "xdigit": "0-9A-Fa-f", "space": " \\t\\n\\r\\f\\v", "blank": " \\t",
+    "punct": "!-/:-@\\[-`{-~", "cntrl": "\\x00-\\x1f\\x7f", "print": "\\x20-\\x7e",
+    "graph": "\\x21-\\x7e",
+}
+
+
+def ere_to_python(pattern):
+    """An extended regular expression as a Python pattern.
+
+    Only the bracket classes are rewritten; everything else is already the same
+    language (a backslash keeps its Python meaning, also inside a set).
+    """
+    out, i, n, inside = [], 0, len(pattern), False
+    while i < n:
+        c = pattern[i]
+        if c == "\\" and i + 1 < n:
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if not inside:
+            out.append(c)
+            i += 1
+            if c == "[":
+                inside = True
+                if i < n and pattern[i] == "^":
+                    out.append("^")
+                    i += 1
+                if i < n and pattern[i] == "]":      # a ] first in the set is a literal
+                    out.append("\\]")
+                    i += 1
+            continue
+        if c == "[" and pattern.startswith("[:", i):
+            end = pattern.find(":]", i + 2)
+            if end > 0 and pattern[i + 2:end] in _POSIX_CLASSES:
+                out.append(_POSIX_CLASSES[pattern[i + 2:end]])
+                i = end + 2
+                continue
+        if c == "]":
+            inside = False
+        elif c == "[":
+            out.append("\\[")                         # a literal [ in a set
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def compile_task_regex(text):
+    """(compiled, "") or (None, why) for a task-line shape written as an ERE."""
+    try:
+        return re.compile(ere_to_python(text)), ""
+    except re.error as exc:
+        return None, "정규식이 올바르지 않음: %s" % exc
+
+
+def _pick_task_regex():
+    """(compiled, text, custom). An unusable KERNEL_TASK_REGEX is said so and not used:
+    the shape decides what counts as a running kernel, so a broken one must not crash
+    every subcommand, and must not pass for a decision either."""
+    raw = os.environ.get("KERNEL_TASK_REGEX")
+    if raw:
+        rx, why = compile_task_regex(raw)
+        if rx:
+            return rx, raw, True
+        log("memdump: KERNEL_TASK_REGEX %s — 기본 형식을 씁니다" % why)
+    return re.compile(DEFAULT_TASK_REGEX), DEFAULT_TASK_REGEX, False
+
+
+TASK_RE, TASK_REGEX_TEXT, TASK_REGEX_CUSTOM = _pick_task_regex()
 
 
 # ---------------------------------------------------------------------------
@@ -708,6 +795,57 @@ def cmd_check_plan(args):
     return 0
 
 
+def cmd_region(args):
+    """The plan's region as the machine's guard wants it: <base>:<size>, 0x-prefixed hex.
+
+    The same plan the observer reads, so the range the machine refuses to write is the
+    range the host reads. A range the machine's 64-bit parser would refuse is refused here
+    first (the machine stops on a malformed value, and a stop there is a round lost).
+    """
+    plan, why = read_plan(args.plan)
+    if not plan:
+        log("memdump: " + why)
+        return 1
+    if plan["base"] + plan["size"] >= 1 << 64:
+        log("memdump: 영역이 64비트 주소 공간을 넘습니다")
+        return 1
+    print("0x%x:0x%x" % (plan["base"], plan["size"]))
+    return 0
+
+
+def read_task_regex_file(path):
+    """(text, why): the first non-empty line, as written (only the line end is removed)."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            body = fh.read()
+    except OSError as exc:
+        return None, "%s 를 읽지 못함: %s" % (path, exc)
+    for line in body.split("\n"):
+        line = line.rstrip("\r")
+        if line.strip():
+            return line, ""
+    return None, "%s 에 정규식이 없음 (비어 있음)" % path
+
+
+def cmd_task_regex(args):
+    if args.file is not None:
+        text, why = read_task_regex_file(args.file)
+        if text is None:
+            log("memdump: " + why)
+            return 1
+    else:
+        text = args.value or ""
+        if not text.strip():
+            log("memdump: 정규식이 비어 있음")
+            return 1
+    rx, why = compile_task_regex(text)
+    if rx is None:
+        log("memdump: " + why)
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # milestone tokens on the memdump channel
 # ---------------------------------------------------------------------------
@@ -753,7 +891,10 @@ def scan_memdump(tokens, entries, src_texts=()):
     result = {"tokens": sum(1 for _, _, ch in tokens if ch == "memdump"),
               "reached": [], "injected": False, "injected_token": "",
               "hits": {}, "alive_evidence": None, "banner_seen": False,
-              "task_lines": sum(1 for _, x in entries if task_of(x))}
+              "task_lines": sum(1 for _, x in entries if task_of(x)),
+              # which task-line shape judged the entries: a non-default one was chosen for
+              # this target (kernel_task_regex.txt), and the report should say so
+              "task_regex": {"pattern": TASK_REGEX_TEXT, "custom": TASK_REGEX_CUSTOM}}
     for t, text in entries:
         if BANNER in text and task_of(text):
             result["banner_seen"] = True
@@ -1018,6 +1159,16 @@ def main():
     c = sub.add_parser("check-plan")
     c.add_argument("plan")
     c.set_defaults(fn=cmd_check_plan)
+
+    r = sub.add_parser("region", help="the plan's region as <base>:<size> for the machine's guard")
+    r.add_argument("plan")
+    r.set_defaults(fn=cmd_region)
+
+    t = sub.add_parser("task-regex", help="check the kernel-task line shape and print it")
+    tg = t.add_mutually_exclusive_group(required=True)
+    tg.add_argument("--file", default=None, help="its first non-empty line is the regex")
+    tg.add_argument("--value", default=None, help="the regex itself")
+    t.set_defaults(fn=cmd_task_regex)
 
     s = sub.add_parser("scan", help="memdump-channel tokens against the kernel log")
     s.add_argument("--tokens", required=True)

@@ -15,6 +15,22 @@
 # Output:
 #   <workdir>/observation.json   (also printed to stdout)
 #
+# The keys that point at this round's channel logs (workflows/pipeline.js RUN_SCHEMA and the
+# agent prompts name them; every path is absolute and belongs to THIS round):
+#   console          07_logs/console_<N>.txt   the guest's UART, guest lines only
+#   kernel_log       07_logs/kernel_<N>.log    the kernel log the host read out of RAM, one
+#                                              "<kernel_s> <text>" line per entry (GUEST
+#                                              evidence). A path only when memdump_plan.json was
+#                                              valid and the observer produced the file; null
+#                                              otherwise - null means "no such channel this
+#                                              round", never "the kernel said nothing".
+#   host_log         07_logs/host_<N>.txt      QEMU's and the machine's own lines ("qemu-system-*:
+#                                              ...": ACCESSED / UNMODELLED / POLL / ...), never
+#                                              guest evidence. A path whenever the round produced
+#                                              such a line (no plan needed) or a channel was on;
+#                                              null when the machine said nothing.
+#   channels         {uart_bytes, kernel_lines, host_lines}   the line counts behind the paths
+#
 # Steps: journal try-start -> change snapshot -> run -> stop conditions -> merge.
 
 set -u
@@ -54,6 +70,11 @@ def load(path, default):
             return json.load(fh)
     except (OSError, ValueError):
         return default
+
+def path_or_none(value):
+    """A log path the fingerprint named, only while the file is there: a path to a file
+    that does not exist would send the reader to nothing and read as "the channel was silent"."""
+    return value if isinstance(value, str) and value and os.path.isfile(value) else None
 
 fp = load(os.path.join(wd, "fingerprint.json"), {})
 stop = load(stop_path, {})
@@ -148,6 +169,9 @@ observation = {
     },
     # null: no evidence. An object: which line, from which channel, at which kernel time.
     "kernel_alive_evidence": alive_evidence,
+    # Where this round's kernel and host logs are (null = the file does not exist).
+    "kernel_log": path_or_none(fp.get("kernel_log")),
+    "host_log": path_or_none(fp.get("host_log")),
     # The guest touched its reset/watchdog block right after the jump (host-line
     # patterns, see memdump_observe.py reset-signal). False also when nothing was configured.
     "guest_reset_signal": bool(fp.get("guest_reset_signal", False)),

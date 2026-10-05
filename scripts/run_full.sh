@@ -15,12 +15,30 @@
 #   <workdir>/fingerprint.json                 this round's fingerprint
 #   ~/rehost/_traces/run_<run_n>.log           full trace       (WSL ext4)
 #
-# Only when <workdir>/memdump_plan.json exists (the kernel log lives in RAM, the UART
-# is silent) or reset patterns are configured; without them none of these appear:
+# Whenever the round produced host lines ("qemu-system-*: ..." - the machine and QEMU
+# speaking, never guest evidence), with or without a plan:
+#   <workdir>/07_logs/host_<run_n>.txt         those lines (stderr ones with a wall-clock epoch in
+#                                              front), the leaked ones moved off the console. It
+#                                              exists when there was at least one such line, or
+#                                              when the plan / reset patterns turned a channel on
+#                                              (then an empty file means "on, and silent").
+#                                              The same lines are also in qemu_<run_n>.stderr.txt.
+# Only when <workdir>/memdump_plan.json is valid (the kernel log lives in RAM, the UART is
+# silent); without it none of these appear:
 #   <workdir>/07_logs/kernel_<run_n>.log       merged memory-dump kernel log, "<kernel_s> <text>"
-#   <workdir>/07_logs/host_<run_n>.txt         QEMU host diagnostic lines (never guest evidence)
 #   <workdir>/07_logs/memdump_<run_n>.json     snapshot count, gaps, kernel depth
 #   ~/rehost/_traces/memdump_<run_n>/          the raw snapshots
+# With the plan the QEMU process also gets REHOST_MEMDUMP_REGION=<base>:<size> (hex), the
+# range the machine must never write because the host reads it. Without a valid plan the
+# variable is NOT set - whatever the caller's environment held.
+#
+# Workspace files read (all optional):
+#   memdump_plan.json       where the kernel log lives in RAM (static-analyzer derives it)
+#   kernel_task_regex.txt   the first non-empty line is the shape of a kernel line's task
+#                           prefix, an ERE (memdump_observe.py: used when the default
+#                           "[pid:comm]" shape is not what this target's kernel prints). It is
+#                           handed to the memdump scan as KERNEL_TASK_REGEX; a KERNEL_TASK_REGEX
+#                           already in the environment wins.
 #
 # Environment (all optional; unset = the behaviour before they existed):
 #   MAX_EXCEPTIONS          end the round once the trace holds this many exceptions (0 = never)
@@ -28,9 +46,11 @@
 #   REHOST_RESET_PATTERNS   host-line patterns (JSON list or one per line) that mean the guest
 #                           touched its reset/watchdog block; REHOST_RESET_WINDOW_S bounds
 #                           "right after kernel_entry" (default 10 s). The plan may carry both.
+#   KERNEL_TASK_REGEX       overrides kernel_task_regex.txt (see above)
 #
 # stdout: console= summary= trace= exceptions= console_size= far= elr= milestone=
-#         injected= origin_far= origin_elr= console_uniq= run_failed= run_fault=
+#         injected= origin_far= origin_elr= console_uniq= run_failed= run_fault= ... host_lines=
+#         (and memdump_region= kernel_log= kernel_lines= ... when a channel is on)
 #
 # run_full.sh - one round of the unified chain, from the first stage onward.
 #
@@ -152,9 +172,11 @@ rm -f "$OUT" "$SUM" "$LOG" "$ORIGIN" "$ERRF" "$INLOG" "$INSUM"
 # The guest's console is the UART. Firmware that sends the kernel's log to a RAM ring
 # and keeps the UART silent is invisible to it, so memdump_plan.json (static-analyzer
 # derives where, C4) switches on a second channel: the HOST reads that ring through
-# the QEMU monitor while the guest runs. QEMU's own diagnostics are then kept out of
-# the console file, so the console is the guest's voice and nothing else (C1).
-# Without the plan none of this runs and a round is exactly what it was before.
+# the QEMU monitor while the guest runs. QEMU's own diagnostics are always kept out of
+# the console file, so the console is the guest's voice and nothing else (C1), and they
+# are always recorded in host_<n>.txt: the first stage's machine facts (ACCESSED,
+# UNMODELLED, POLL) are read from there long before any plan can exist.
+# Without the plan there is no monitor, no kernel log and no write guard.
 MEMDUMP_PLAN="$WORKDIR/memdump_plan.json"
 KLOG="$WORKDIR/07_logs/kernel_${RUN_N}.log"
 HOSTF="$WORKDIR/07_logs/host_${RUN_N}.txt"
@@ -164,15 +186,55 @@ STOPF="$WORKDIR/07_logs/stop_${RUN_N}.flag"
 rm -f "$KLOG" "$HOSTF" "$KSTAT" "$STOPF" "$WORKDIR/07_logs/memdump_scan_${RUN_N}.json"
 rm -rf "$SNAP_DIR"
 MEMDUMP=0
+MEMDUMP_REGION=""
 if [ -s "$MEMDUMP_PLAN" ]; then
-    if python3 "$HERE/memdump_observe.py" check-plan "$MEMDUMP_PLAN" 2>/dev/null; then
+    if MEMDUMP_REGION=$(python3 "$HERE/memdump_observe.py" region "$MEMDUMP_PLAN" 2>/dev/null) \
+       && [ -n "$MEMDUMP_REGION" ]; then
         MEMDUMP=1
     else
+        MEMDUMP_REGION=""
         echo "run_full: memdump_plan.json 을 쓸 수 없어 메모리 덤프 채널을 켜지 않습니다 — UART 만 관측합니다" >&2
     fi
 fi
-# Host lines get their own file and a clock when the channel is on, or when reset
-# patterns were configured (the guest-reset signal is a statement about timing).
+# The machine must never write the range the host reads, and only the plan knows it. The
+# value comes from the plan alone: a stale one in the caller's environment would guard a
+# range nobody reads (or, with no plan, guard one for a channel that is off).
+if [ "$MEMDUMP" = "1" ]; then
+    export REHOST_MEMDUMP_REGION="$MEMDUMP_REGION"
+    echo "run_full: 머신의 쓰기 보호 영역 REHOST_MEMDUMP_REGION=$MEMDUMP_REGION (호스트가 읽는 영역)" >&2
+else
+    if [ -n "${REHOST_MEMDUMP_REGION:-}" ]; then
+        echo "run_full: memdump_plan.json 이 없어 환경의 REHOST_MEMDUMP_REGION 을 무시합니다" >&2
+    fi
+    unset REHOST_MEMDUMP_REGION
+fi
+# The shape of a kernel line's task prefix is a property of the target's kernel, so the
+# analyst writes it into the workspace (kernel_task_regex.txt); only an explicit
+# KERNEL_TASK_REGEX in the environment outranks that. A shape that does not compile is
+# said so and dropped - the default shape then applies, and the scan report names the
+# pattern that judged the round (task_regex).
+if [ "$MEMDUMP" = "1" ]; then
+    TASK_RX_FILE="$WORKDIR/kernel_task_regex.txt"
+    if [ -n "${KERNEL_TASK_REGEX:-}" ]; then
+        if python3 "$HERE/memdump_observe.py" task-regex --value "$KERNEL_TASK_REGEX" >/dev/null 2>&1; then
+            echo "run_full: 커널 태스크 접두 형식: 환경의 KERNEL_TASK_REGEX" >&2
+        else
+            echo "run_full: 환경의 KERNEL_TASK_REGEX 가 올바른 정규식이 아니어서 쓰지 않습니다" >&2
+            unset KERNEL_TASK_REGEX
+        fi
+    fi
+    if [ -z "${KERNEL_TASK_REGEX:-}" ] && [ -s "$TASK_RX_FILE" ]; then
+        if TASK_RX=$(python3 "$HERE/memdump_observe.py" task-regex --file "$TASK_RX_FILE" 2>/dev/null); then
+            export KERNEL_TASK_REGEX="$TASK_RX"
+            echo "run_full: 커널 태스크 접두 형식: kernel_task_regex.txt ($TASK_RX)" >&2
+        else
+            echo "run_full: kernel_task_regex.txt 에 올바른 정규식이 없어 기본 형식(\"[pid:comm]\")으로 판정합니다" >&2
+        fi
+    fi
+fi
+# The host clock (marks, the guest-reset signal) is a statement about timing, so it is on
+# only when the plan is, or when reset patterns were configured. The host LINES themselves
+# are recorded every round.
 HOST_CHANNEL=0
 { [ "$MEMDUMP" = "1" ] || [ -n "${REHOST_RESET_PATTERNS:-}" ]; } && HOST_CHANNEL=1
 # Leave an exception storm early. Off by default: the old behaviour is a round that
@@ -221,9 +283,8 @@ if [ -s "$WORKDIR/milestone_tokens.txt" ]; then
     KENTRY_TOKEN=$(awk -F'\t' '{ gsub(/\r/, "") } NF>1 && $1=="kernel_entry" && ($3=="" || $3=="uart") {print $2; exit}' \
                    "$WORKDIR/milestone_tokens.txt")
 fi
-CHAN_ARGS=()
+CHAN_ARGS=(--host-log "$HOSTF")
 if [ "$HOST_CHANNEL" = "1" ]; then
-    CHAN_ARGS=(--host-log "$HOSTF")
     [ -n "$KENTRY_TOKEN" ] && CHAN_ARGS+=(--mark "kernel_entry=$KENTRY_TOKEN")
 fi
 # Dump start and pacing for the memory-dump observer. Floor and ceiling bound the
@@ -324,10 +385,12 @@ tail -3 "$ERRF" 2>/dev/null || true
 stop_observer
 rm -f "$MON_SOCK" "$STOPF" 2>/dev/null || true    # the flag's fact lives in the fingerprint
 HOST_LINES=0; HOST_MOVED=0
+HOST_MOVED=$(python3 "$HERE/memdump_observe.py" split-host --console "$OUT" --host "$HOSTF" 2>/dev/null) || HOST_MOVED=0
+[ -f "$HOSTF" ] && HOST_LINES=$(wc -l < "$HOSTF" | tr -d ' ')
 if [ "$HOST_CHANNEL" = "1" ]; then
-    HOST_MOVED=$(python3 "$HERE/memdump_observe.py" split-host --console "$OUT" --host "$HOSTF" 2>/dev/null) || HOST_MOVED=0
-    [ -f "$HOSTF" ] || : > "$HOSTF"
-    HOST_LINES=$(wc -l < "$HOSTF" | tr -d ' ')
+    [ -f "$HOSTF" ] || : > "$HOSTF"             # on and silent: an empty file says so
+elif [ "$HOST_LINES" -eq 0 ]; then
+    rm -f "$HOSTF"                              # nothing was said and no channel asked: no file
 fi
 FP_KLINES=null; FP_KUNIQ=null; FP_KLAST=null
 [ "$MEMDUMP" = "1" ] && fp_kernel_metrics "$KLOG"
@@ -721,6 +784,11 @@ if [ "$HOST_CHANNEL" = "1" ]; then
         --plan "$MEMDUMP_PLAN" > "$RESET_JSON_F" 2>/dev/null || { rm -f "$RESET_JSON_F"; RESET_JSON_F=""; }
 fi
 
+# Where this round's channel logs are, for observation.json (null = the file does not exist).
+KLOG_JSON=null; HOST_JSON=null
+[ "$MEMDUMP" = "1" ] && [ -f "$KLOG" ] && KLOG_JSON="\"$(fp_json_escape "$KLOG")\""
+[ -f "$HOSTF" ] && HOST_JSON="\"$(fp_json_escape "$HOSTF")\""
+
 INJECTED_TOKEN_JSON="$(fp_json_escape "$INJECTED_TOKEN")"
 RUN_ERROR_JSON="$(fp_json_escape "$FP_RUN_ERROR")"
 ORIGIN_TYPE_JSON="$(fp_json_escape "$FP_ORIGIN_TYPE")"
@@ -771,15 +839,20 @@ cat > "$WORKDIR/fingerprint.json" <<JSON
   "probe_console_bytes": ${PROBE_BYTES},
   "console": "${OUT}",
   "summary": "${SUM}",
-  "trace": "${LOG}"
+  "trace": "${LOG}",
+  "kernel_log": ${KLOG_JSON},
+  "host_log": ${HOST_JSON}
 }
 JSON
 
 # The channel facts go in afterwards and only when a channel is on, so a round without
-# one writes the fingerprint exactly as before.
+# one writes the fingerprint as before. A round with no channel that still heard the
+# machine (host lines) carries just that count.
 if [ "$HOST_CHANNEL" = "1" ] || [ "$MAX_EXC" -gt 0 ] 2>/dev/null; then
     fp_add_channels "$WORKDIR/fingerprint.json" "$KSTAT" "${MEMSCAN:-}" "$HOST_LINES" \
         "${RESET_JSON_F:-}" "$TRACE_STATS" "$INSUM" "$PROBE_KUNIQ" "$MEMDUMP" "${HOST_MOVED:-0}"
+elif [ "$HOST_LINES" -gt 0 ]; then
+    fp_add_host "$WORKDIR/fingerprint.json" "$HOST_LINES" "${HOST_MOVED:-0}"
 fi
 
 python3 "$HERE/record.py" "$WORKDIR" metric \
@@ -835,10 +908,12 @@ echo "rx_reported=$FP_RX_REPORTED"
 echo "rx_served=$FP_RX_SERVED"
 echo "rx_polls=$FP_RX_POLLS"
 echo "waiting_for_input=$FP_WAITING"
+echo "host_lines=$HOST_LINES"
+[ -f "$HOSTF" ] && echo "host_log=$HOSTF"
+[ "$MEMDUMP" = "1" ] && echo "memdump_region=$MEMDUMP_REGION"
 if [ "$HOST_CHANNEL" = "1" ]; then
     echo "kernel_log=$KLOG"
     echo "kernel_lines=$FP_KLINES"
     echo "kernel_uniq=$FP_KUNIQ"
     echo "kernel_last_time=$FP_KLAST"
-    echo "host_lines=$HOST_LINES"
 fi
