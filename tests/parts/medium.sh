@@ -159,6 +159,7 @@ GJ=$(python3 "$BLU" "$GW" --out "$GW/fw/a.img" 2>/dev/null)
 chk "kind 없는 매니페스트: v0.27.0 과 동일 이미지" "$(python3 "$MD/sha.py" "$GW/fw/a.img")" "$GOLD4096"
 chk "  medium 기본값 ufs (4096)"       "$(echo "$GJ" | md_get '(d["medium"], d["medium_source"], d["block_size"])')" "('ufs', 'default', 4096)"
 chk "  기존 출력 키 유지"              "$(echo "$GJ" | md_get 'all(k in d for k in ("ok","image","block_size","total_bytes","names_derived","manifest","partitions","missing_sources","cmdline_written","cmdline","cmdline_source"))')" "True"
+chk "  이름 없는 plan 은 예전 동작이되 추측이라 밝힘" "$(echo "$GJ" | md_get '(d["cmdline_target"]["basis"], "warning_cmdline_target" in d, "warning_medium" in d)')" "('legacy_default', True, True)"
 chk "  전부 firmware 로 기록"          "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["partitions"])' "$GW/fw/lu_provenance.json")" \
     "{'boot': 'firmware', 'vbmeta': 'firmware', 'param': 'firmware'}"
 chk "  커맨드라인 주입을 기록"         "$(python3 -c '
@@ -249,6 +250,166 @@ W="$MD/pin"; mkdir -p "$W/fw"; python3 "$MD/mkfix.py" "$W"
 printf '{"medium":"emmc","total_bytes":1,"partitions":[{"name":"boot","source":"fw/boot.img"}]}\n' > "$W/lu_manifest.json"
 J=$(python3 "$BLU" "$W" --out "$W/fw/lu0.img" 2>/dev/null)
 chk "총 크기 변화 경고 유지"             "$(echo "$J" | md_get '"warning_size" in d')" "True"
+
+# =============================================================================
+# 5. 매체 종류를 정하지 않았을 때 (M1): 키를 빼는 것이 안내된 경로이므로 경고가 같아야 한다
+W="$MD/nomedium"; mkdir -p "$W/fw"; python3 "$MD/mkfix.py" "$W"
+printf '{"partitions":[{"name":"boot","source":"fw/boot.img"}]}\n' > "$W/lu_manifest.json"
+J=$(python3 "$BLU" "$W" --out "$W/fw/lu0.img" 2>/dev/null)
+chk "medium 키가 없으면: 기본값으로 가되 경고"   "$(echo "$J" | md_get '(d["ok"], d["medium"], d["medium_source"], d["block_size"], "warning_medium" in d)')" "(True, 'ufs', 'default', 4096, True)"
+chk "  경고가 무엇이 정하는지 말함"             "$(echo "$J" | md_get '("detect_medium.py" in d["warning_medium"], "첫 부트로더 로그" in d["warning_medium"], "medium 이 없" in d["warning_medium"])')" "(True, True, True)"
+rm -f "$W/lu_manifest.json"
+J=$(python3 "$BLU" "$W" --out "$W/fw/lu0.img" 2>/dev/null)
+chk "매니페스트가 없어도 같은 경고"             "$(echo "$J" | md_get '(d["medium_source"], "warning_medium" in d)')" "('default', True)"
+printf '{"medium":"emmc","partitions":[{"name":"boot","source":"fw/boot.img"}]}\n' > "$W/lu_manifest.json"
+J=$(python3 "$BLU" "$W" --out "$W/fw/lu0.img" 2>/dev/null)
+chk "medium 이 정해지면 경고 없음 (대조군)"     "$(echo "$J" | md_get '(d["medium_source"], "warning_medium" in d)')" "('manifest', False)"
+printf '{"partitions":[{"name":"boot","source":"fw/boot.img"}]}\n' > "$W/lu_manifest.json"
+J=$(python3 "$BLU" "$W" --out "$W/fw/lu0.img" --medium emmc 2>/dev/null)
+chk "키가 없어도 --medium 을 주면 경고 없음"    "$(echo "$J" | md_get '(d["medium"], d["medium_source"], "warning_medium" in d)')" "('emmc', 'cli', False)"
+printf '{"medium":"unknown","partitions":[{"name":"boot","source":"fw/boot.img"}]}\n' > "$W/lu_manifest.json"
+J=$(python3 "$BLU" "$W" --out "$W/fw/lu0.img" 2>/dev/null)
+chk "unknown 도 같은 안내를 함"                 "$(echo "$J" | md_get '("detect_medium.py" in d["warning_medium"], "unknown" in d["warning_medium"])')" "(True, True)"
+
+# =============================================================================
+# 6. 커맨드라인이 가는 파티션은 plan 이 말한다 (M2)
+# 한 매체에 "param" 과 다른 이름의 파티션이 함께 있다: 어느 쪽에 쓰는가가 plan 의 진술로
+# 갈리는지 본다. 쓰이지 않은 파티션은 원본 바이트 그대로여야 한다.
+cat > "$MD/cstr.py" <<'PY'
+# cstr.py <img> <offset> -> the NUL-terminated string at that offset
+import sys
+d = open(sys.argv[1], "rb").read()[int(sys.argv[2]):][:200]
+print(d.split(b"\0")[0].decode("latin-1"))
+PY
+cat > "$MD/same.py" <<'PY'
+# same.py <img> <img_offset> <length> <src> <src_offset> -> same | diff
+import sys
+img, off, ln, src, so = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+a = open(img, "rb").read()[off:off + ln]
+b = open(src, "rb").read()[so:so + ln]
+print("same" if a == b and len(a) == ln else "diff")
+PY
+CMD='console=ttyX0,115200n8 earlycon=synth'
+UL='"uart":"'"$CMD"'"'
+CLP='[{"name":"boot","source":"fw/boot.img"},{"name":"bootargs_a","source":"fw/chain.bin"},{"name":"param","source":"fw/mod.img"}]'
+cl_run() {   # $1=이름 $2=plan 본문 ("-" 이면 파일 없음) [$3=매니페스트 추가 조각] [$4=partitions JSON] -> CJ CIMG CPV CG
+  local w="$MD/cl_$1"; rm -rf "$w"; mkdir -p "$w"; python3 "$MD/mkfix.py" "$w"
+  printf '{"medium":"emmc"%s,"partitions":%s}\n' "${3:-}" "${4:-$CLP}" > "$w/lu_manifest.json"
+  if [ "$2" != "-" ]; then printf '%s\n' "$2" > "$w/cmdline_plan.json"; fi
+  CJ=$(python3 "$BLU" "$w" --out "$w/fw/lu0.img" 2>/dev/null)
+  CIMG="$w/fw/lu0.img"; CPV="$w/fw/lu_provenance.json"; CW="$w"
+  CG=$(gpt "$CIMG" 512 2>/dev/null || echo '{"parts":[]}')
+}
+cl_start() { echo "$CG" | md_get "[p['start'] for p in d['parts'] if p['name']=='$1'][0]*512"; }
+cl_intact() {   # $1=파티션 $2=원본 $3=길이(블록 단위로 올린 크기) -> src+pad0 | mismatch
+  python3 "$MD/region.py" "$CIMG" "$(cl_start "$1")" "$3" "$CW/fw/$2"; }
+cl_inj() { python3 -c '
+import json,sys
+print([(x["partition"], x["what"], x["basis"]) for x in json.load(open(sys.argv[1]))["injected"]])' "$CPV"; }
+cl_json() { echo "$CJ" | md_get "$1"; }
+
+# 6-1. plan 이 partition 으로 적은 곳에 쓴다 — 이름이 param 이 아니어도
+cl_run t1 "{$UL,\"partition\":\"bootargs_a\"}"
+chk "plan.partition 이 가리킨 파티션에 씀"     "$(cl_json '(d["cmdline_written"], d["cmdline_target"]["partition"], d["cmdline_target"]["basis"], d["cmdline_target"]["offset"])')" "(True, 'bootargs_a', 'plan.partition', 0)"
+chk "  그 자리에 실제로 있음"                  "$(python3 "$MD/cstr.py" "$CIMG" "$(cl_start bootargs_a)")" "$CMD"
+chk "  param 은 원본 그대로"                   "$(cl_intact param mod.img 1536)" "src+pad0"
+chk "  boot 도 원본 그대로"                    "$(cl_intact boot boot.img 10240)" "src+pad0"
+chk "  출처 기록에 파티션 이름과 근거"         "$(cl_inj)" "[('bootargs_a', 'cmdline', 'plan.partition')]"
+chk "  기록된 오프셋이 이미지와 일치"          "$(python3 -c '
+import json,sys
+print(json.load(open(sys.argv[1]))["injected"][0]["offset"])' "$CPV")" "$(cl_start bootargs_a)"
+chk "  추측 경고가 없음"                       "$(cl_json '("warning_cmdline_target" in d, "warning_cmdline" in d)')" "(False, False)"
+
+# 6-2. source 가 파티션을 가리키면 (현행 가이드의 "PARAM partition")
+cl_run t2 '{'"$UL"',"source":"PARAM partition"}'
+chk "source=\"PARAM partition\" 은 param 에 씀"  "$(cl_json '(d["cmdline_written"], d["cmdline_target"]["partition"], d["cmdline_target"]["basis"])')" "(True, 'param', 'plan.source')"
+chk "  bootargs_a 는 원본 그대로"              "$(cl_intact bootargs_a chain.bin 2048)" "src+pad0"
+chk "  근거가 plan 이라 추측 경고 없음"        "$(cl_json '"warning_cmdline_target" in d')" "False"
+cl_run t2b '{'"$UL"',"source":"partition: bootargs_a"}'
+chk "source 가 다른 파티션 이름이면 그쪽에 씀"   "$(cl_json '(d["cmdline_target"]["partition"], d["cmdline_target"]["basis"])')" "('bootargs_a', 'plan.source')"
+chk "  param 은 원본 그대로"                   "$(cl_intact param mod.img 1536)" "src+pad0"
+
+# 6-3. source 가 파티션이 아니면 아무것도 쓰지 않는다 — 매니페스트에 param 이 있어도 (감사 지적)
+cl_run t3 '{'"$UL"',"source":"lk built-in command line"}'
+chk "파티션이 아닌 source: 쓰지 않음"          "$(cl_json '(d["ok"], d["cmdline_written"], d["cmdline"], d["cmdline_target"])')" "(True, False, None, None)"
+chk "  param 은 원본 그대로 (덮어쓰지 않음)"   "$(cl_intact param mod.img 1536)" "src+pad0"
+chk "  bootargs_a 도 원본 그대로"              "$(cl_intact bootargs_a chain.bin 2048)" "src+pad0"
+chk "  이유를 밝힘 (source 문구 포함)"         "$(cl_json '("warning_cmdline" in d and "lk built-in command line" in d["warning_cmdline"])')" "True"
+chk "  출처 기록에 주입 없음"                  "$(cl_inj)" "[]"
+cl_run t3b '{'"$UL"',"source":"boot image header"}'
+chk "source 에 파티션 이름이 낱말로 끼어 있어도 안 씀" "$(cl_json '(d["cmdline_written"], "warning_cmdline" in d)')" "(False, True)"
+chk "  boot 는 원본 그대로"                    "$(cl_intact boot boot.img 10240)" "src+pad0"
+
+# 6-4. plan 이 아무것도 말하지 않으면: 예전 동작(param)은 남기되 추측이라고 밝힌다
+cl_run t4 "{$UL}"
+chk "이름 없는 plan: param 에 쓰되 근거를 legacy 로"  "$(cl_json '(d["cmdline_written"], d["cmdline_target"]["partition"], d["cmdline_target"]["basis"])')" "(True, 'param', 'legacy_default')"
+chk "  추측이라는 경고가 따로 있음"            "$(cl_json '("warning_cmdline_target" in d and "도출한 것이 아닙니다" in d["warning_cmdline_target"])')" "True"
+chk "  출처 기록에도 근거가 남음"              "$(cl_inj)" "[('param', 'cmdline', 'legacy_default')]"
+cl_run t5 "{$UL}" "" '[{"name":"boot","source":"fw/boot.img"},{"name":"bootargs_a","source":"fw/chain.bin"}]'
+chk "이름 없는 plan + param 없음: 못 쓰고 경고"  "$(cl_json '(d["ok"], d["cmdline_written"], "warning_cmdline" in d, "warning_cmdline_target" in d)')" "(True, False, True, False)"
+chk "  다른 파티션을 짐작해 쓰지 않음"          "$(cl_intact bootargs_a chain.bin 2048)$(cl_intact boot boot.img 10240)" "src+pad0src+pad0"
+chk "  경고가 찾은 이름을 밝힘"                "$(cl_json '"param" in d["warning_cmdline"]')" "True"
+
+# 6-5. 쓸 수 없는 plan 은 이유와 함께 건너뛴다
+cl_run t6 "{$UL,\"partition\":\"nvram\"}"
+chk "plan 이 말한 파티션이 매체에 없음: 경고"   "$(cl_json '(d["cmdline_written"], "nvram" in d["warning_cmdline"])')" "(False, True)"
+chk "  param 으로 바꿔 쓰지 않음"              "$(cl_intact param mod.img 1536)" "src+pad0"
+cl_run t7 "{$UL,\"partition\":\"\"}"
+chk "빈 partition 은 거부"                     "$(cl_json '(d["cmdline_written"], "partition" in d["warning_cmdline"])')" "(False, True)"
+cl_run t8 "{$UL,\"partition\":\"PARAM\"}"
+chk "partition 은 대소문자를 가리지 않음"       "$(cl_json '(d["cmdline_written"], d["cmdline_target"]["partition"])')" "(True, 'param')"
+cl_run t9 '{"default":"console=ram"}'
+chk "uart 줄이 없는 plan: 쓰지 않고 밝힘"       "$(cl_json '(d["ok"], d["cmdline_written"], "uart" in d["warning_cmdline"])')" "(True, False, True)"
+cl_run t10 '{not json'
+chk "읽지 못한 plan: 경고 (조용히 넘기지 않음)"  "$(cl_json '(d["ok"], d["cmdline_written"], "읽지 못" in d["warning_cmdline"])')" "(True, False, True)"
+cl_run t11 '[1,2]'
+chk "객체가 아닌 plan: 경고"                   "$(cl_json '(d["ok"], "객체" in d["warning_cmdline"])')" "(True, True)"
+cl_run t12 "{$UL,\"partition\":\"bootargs_a\"}" "" '[{"name":"boot","source":"fw/boot.img"},{"name":"bootargs_a","kind":"zero","size":4096}]'
+chk "zero 파티션에도 쓸 수 있음"               "$(python3 "$MD/cstr.py" "$CIMG" "$(cl_start bootargs_a)")" "$CMD"
+chk "  zero 로 기록되어 있어도 주입을 밝힘"     "$(cl_inj)" "[('bootargs_a', 'cmdline', 'plan.partition')]"
+
+# 6-6. offset: 파티션 처음이 아니라 plan 이 말한 곳에
+cl_run t13 "{$UL,\"partition\":\"bootargs_a\",\"offset\":512}"
+chk "offset 에 씀"                              "$(python3 "$MD/cstr.py" "$CIMG" "$(( $(cl_start bootargs_a) + 512 ))")" "$CMD"
+chk "  앞 512 B 는 원본 그대로"                 "$(python3 "$MD/same.py" "$CIMG" "$(cl_start bootargs_a)" 512 "$CW/fw/chain.bin" 0)" "same"
+chk "  기록된 오프셋 = 시작 + offset"           "$(python3 -c '
+import json,sys
+print(json.load(open(sys.argv[1]))["injected"][0]["offset"])' "$CPV")" "$(( $(cl_start bootargs_a) + 512 ))"
+chk "  결과의 target 에 offset"                 "$(cl_json 'd["cmdline_target"]["offset"]')" "512"
+cl_run t14 "{$UL,\"partition\":\"bootargs_a\",\"offset\":4096}"
+chk "파티션 밖으로 나가는 offset 은 쓰지 않음"   "$(cl_json '(d["cmdline_written"], "크지 않습니다" in d["warning_cmdline"])')" "(False, True)"
+chk "  원본 그대로"                            "$(cl_intact bootargs_a chain.bin 2048)" "src+pad0"
+cl_run t15 "{$UL,\"partition\":\"bootargs_a\",\"offset\":\"abc\"}"
+chk "정수가 아닌 offset 은 거부"                "$(cl_json '(d["cmdline_written"], "offset" in d["warning_cmdline"])')" "(False, True)"
+cl_run t15b "{$UL,\"partition\":\"bootargs_a\",\"offset\":-1}"
+chk "음수 offset 은 거부"                      "$(cl_json 'd["cmdline_written"]')" "False"
+
+# 6-7. 우선순위: partition > source > 매니페스트 cmdline_partition > (예전 동작)
+cl_run t16 '{'"$UL"',"partition":"bootargs_a","source":"PARAM partition"}'
+chk "partition 이 source 보다 앞"               "$(cl_json '(d["cmdline_target"]["partition"], d["cmdline_target"]["basis"])')" "('bootargs_a', 'plan.partition')"
+cl_run t17 "{$UL}" ',"cmdline_partition":"bootargs_a"'
+chk "plan 이 침묵하면 매니페스트 cmdline_partition"  "$(cl_json '(d["cmdline_target"]["partition"], d["cmdline_target"]["basis"], "warning_cmdline_target" in d)')" "('bootargs_a', 'manifest.cmdline_partition', False)"
+chk "  param 은 원본 그대로"                   "$(cl_intact param mod.img 1536)" "src+pad0"
+cl_run t18 '{'"$UL"',"source":"lk built-in command line"}' ',"cmdline_partition":"bootargs_a"'
+chk "plan 이 파티션 아님이라 했으면 매니페스트가 못 뒤집음" "$(cl_json '(d["cmdline_written"], "warning_cmdline" in d)')" "(False, True)"
+
+# 6-8. 이름 풀이의 경계 (함수 단위)
+PN=$(python3 - "$S" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import build_lu as b
+print([b.partition_named_by(t, n) for t, n in (
+    ("PARAM partition", ["boot", "param"]),
+    ("partition: up_param", ["param", "up_param"]),
+    ("param", ["Param"]),
+    ("the param partition", ["param"]),
+    ("boot image header", ["boot"]),
+    ("", ["param"]),
+    ("partition", ["partition"]),
+)])
+PY
+)
+chk "source 풀이: 전체 일치만 인정"             "$PN" "['param', 'up_param', 'Param', None, None, None, None]"
 
 # =============================================================================
 hdr "매체 종류 판정 — detect_medium.py"
