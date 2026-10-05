@@ -111,7 +111,7 @@ LK 텍스트 패치 11개는 **LK 가 실행되기 전**에 적용된다. 인증
 | # | 규칙 |
 |---|---|
 | 1 | 펌웨어가 읽는 퓨즈·수명주기·잠금 값은 `security_effect: true` 로 기록한다 ([machine](machine.md) §6-5) |
-| 2 | 펌웨어 자신의 로그 상태 토큰(`sbc_en`, `NS-CHIP`, `lock_state`, `verifiedbootstate`)을 검증 보고에 **자동으로** 싣는다 ([verification](verification.md) §7) |
+| 2 | 펌웨어 자신의 로그 상태 문자열(이 기기에서는 `sbc_en`, `NS-CHIP`, `lock_state`, `verifiedbootstate`)을 검증 보고에 싣는다 ([verification](verification.md) §7). **어떤 문자열인지는 static-analyzer 가 도출한 `status_tokens.txt` 에서 오고 스크립트에는 없다** (벤더 문자열을 코드에 넣지 않는 규칙). 도출하지 못하면 보고는 찾지 않았다고 말한다 |
 | 3 | 값을 바꿔 검증 경로를 켜 보는 시험(퓨즈 `sbc_en=1`)은 별도 실험이다 |
 
 ## 4. 우회 기록
@@ -165,6 +165,8 @@ LK 텍스트 패치 11개는 **LK 가 실행되기 전**에 적용된다. 인증
 F2 까지는 TEE 를 요구하지 않는다. TEE 의존(사용자 공간의 TEE 속성 대기, 이미지 변조)은 F3 이후이므로 **이번 범위 밖**이다 ([goals-observation](goals-observation.md) D5). 현행 `BLOCKED_TEE` 는 수동 기록뿐이고 자동 감지 코드가 없다 (`stop_conditions.py` 는 `blockers.jsonl` 을 읽을 뿐).
 
 ## 8. 정본 영향 (고치면 버전 상승)
+
+**0.28.0 에서 반영했다.** 반영 위치: `CLAUDE.md` §7 · §11, `agents/fixer-secureboot.md`, `knowledge/faults_unified.md`, `scripts/check_change.sh`(와 `scripts/verify_gates.py` 의 장부 파서). **`pipeline.js:678-684` 는 미결**이다 ([status](status.md) §11-A A12). 구현에서 정한 것: 기록 검사는 이번 회차에 새로 쓰거나 고친 기록에만 적용하고, `근거` 는 `메타` 줄의 자유 서술이다 ([verification](verification.md) §11).
 
 | 위치 | 변경 |
 |---|---|

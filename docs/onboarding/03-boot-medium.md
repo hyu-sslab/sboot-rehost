@@ -71,6 +71,19 @@ bash scripts/py.sh build_lu.py <workdir> --out <workdir>/fw/lu0.img
 simg2img system.img system.raw
 ```
 
+### 매체 종류 (eMMC · UFS)와 항목의 출처 종류
+
+- 매체 종류는 `detect_medium.py` 가 판정한다. **부트로더 로그의 초기화 줄**이 1순위이고 DTB 노드가
+  2순위이며, 못 정하면 `unknown` 이다 (DTB 에 UFS 호스트 노드가 있다는 사실만으로는 정하지 않는다).
+  `build_lu.py --medium emmc` 는 512 바이트 블록을 쓴다
+- 매니페스트 항목은 출처 종류 `kind`(`firmware` · `zero` · `synthesized` · `forged` · `modified`)를
+  적을 수 있고, 결과 옆의 `lu_provenance.json` 에 파티션별로 남는다. **우리가 만든 바이트(`synthesized` ·
+  `forged`)는 검증의 참조 집합에서 빠진다.** 우리가 쓴 바이트가 "펌웨어에 있는 문자열"의 근거가 되면
+  출력 출처 게이트가 자기 자신을 확인하게 된다
+- 펌웨어 바이트를 고쳤으면(`modified`) 우회 기록에 이미지 수정(종류 `I`)으로 적는다
+- 벤더 고유 구조(파티션 표, 부트 파라미터, 위조한 체인 파티션)는 `build_lu.py` 가 만들지 않는다.
+  에이전트가 펌웨어별로 도출해 만든 파일을 `synthesized` · `forged` 로 넘긴다
+
 ### 커맨드라인은 PARAM 파티션에
 
 - 부트로더가 `console=ram` 을 고르면 커널 로그가 RAM 버퍼로 간다

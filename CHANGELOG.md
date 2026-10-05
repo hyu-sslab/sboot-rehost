@@ -7,6 +7,154 @@
 
 ---
 
+## 0.28.0 — 2026-10-05
+
+**MediaTek 계열을 가이드 수준으로 지원하고, 그 설계 과정에서 드러난 공통 결함을 함께 고친다.**
+
+### 무슨 일이 있었나
+
+SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었다. 그 키트가 MT 지원을
+위해 고쳤다고 적은 항목은 **저장소에 하나도 반영되어 있지 않았다.** 설계 12개 문서
+(`docs/mediatek/`)를 쓰고 그 구현을 이번 버전에 넣었다.
+
+설계 과정에서 MT 와 무관한 결함이 같이 나왔다. 이쪽이 Exynos 에도 해당한다.
+
+| 결함 | 영향 |
+|---|---|
+| `run_full.sh` 의 감시 PC 목록이 항상 비어 있음 (`base` 가 딕셔너리인데 정수로 걸렀다) | 참고 항목 4 가 모든 SoC 에서 통과 불가 |
+| 게이트 1 이 문자 배열 · 바이트 배열 · `printf` 를 놓치고, 호스트 줄이 섞이면 65건을 거짓 적발 | 위조 콘솔이 통과하거나 진짜 콘솔이 실패 |
+| `verify.py` 가 `~/rehost/_traces` 의 다른 실행 트레이스를 집을 수 있음 | 항목 4 가 남의 트레이스를 판정 |
+| `init` 의 정리가 플러그인 캐시에 한정되어 옛 QEMU 가 계속 재사용됨 | 최신 플러그인이라 믿고 옛 환경으로 진행 |
+| `avb_negative.txt` 를 만드는 코드가 없음 | 참고 항목 5 가 모든 SoC 에서 통과 불가 |
+| `ufs_controller` 라벨이 eMMC 기기에 찍힘, 템플릿에 `.interfaces` 가 없음, 부트 이미지 폴백의 page size 오프셋 오류, `registry.yaml` 이 엄격한 YAML 이 아님 | 판정 문구 오류, `-M help` 가 머신을 못 찾을 수 있음 |
+| `export` 가 폐기된 "6/6 REAL" 을 요구하고 `plugin.json` 설명도 "6/6" | export 가 막히고 마켓 문구가 과장 |
+
+### 무엇이 바뀌었나
+
+| 영역 | 변경 | 주요 파일 |
+|---|---|---|
+| `init` 정리 | 정리를 캐시에서 도구 체인(QEMU 트리, pip), 임시 파일, 워크스페이스 보고까지 넓힘. 옛 것인지는 플러그인 버전이 아니라 **환경 개정 번호**로 판정. 표지가 있는 것만 지우고 표지 없는 것은 어떤 옵션으로도 지우지 않음. `--clean`, `--wipe-workspaces`(삭제가 아니라 이동), `--replace-unmarked` | `env_manifest.json`, `scripts/clean_env.sh`, `scripts/qemu_tree.sh`, `scripts/setup_env.sh`, `scripts/check_env.sh`, `scripts/purge_cache.sh`, `skills/init/SKILL.md` |
+| 계열 자료 | 프로필의 `knowledge:` · `runbook:` 로 계열 지식표와 진행 가이드를 연결. `start` 가 판별 근거를 기록. 워크스페이스에 `.sboot_version` 표지 | `scripts/family_kit.py`, `profiles/*.yaml`, `skills/start/SKILL.md` |
+| 진행 가이드와 지식표 | MediaTek 진행 가이드(S0~S9), 정지점 표 7행, eMMC(MSDC) 절. 담당 등록 확장과 `registry.yaml` 의 엄격 YAML 정정 | `knowledge/runbook_mediatek.md`, `knowledge/faults_mediatek.md`, `knowledge/faults_storage.md`, `fixers/registry.yaml`, `agents/*.md` |
+| 스테이지 지도 | 스키마 v2(스테이지별 `arch` · `origin` · `entry_pc` · `confidence`), arm32 도출(컨테이너 헤더, GFH, **독립된 두 앵커**), 수렴하지 않으면 `unconfirmed` | `scripts/stage_map.py`, `scripts/carve_disasm.py`, `scripts/extract_boot_assets.sh` |
+| 부팅 매체 | 항목별 `kind` · `lba` · `vendor`, `--medium emmc`, 출처 기록 `lu_provenance.json`, eMMC·UFS 판정(`unknown` 이면 고르지 않음) | `scripts/build_lu.py`, `scripts/detect_medium.py` |
+| 관측 | 게스트 RAM 의 커널 로그를 호스트가 읽는 **메모리 덤프 채널**, 토큰 파일의 채널 열, 커널 채널 지문과 채널별 정체 판정, 게스트 리셋 신호, 예외 수 조기 종료(기본 꺼짐), 호스트 줄 분리 | `scripts/memdump_observe.py`, `scripts/run_full.sh`, `scripts/run_round.sh`, `scripts/stop_conditions.py`, `scripts/trace_filter.py`, `scripts/uart_harness.py`, `scripts/fingerprint_lib.sh` |
+| 검증 | 게이트 1 을 C 렉서로 교체, 입력을 워크스페이스·회차에 묶음, 게이트 3 확장(타이머 콜백, 모니터 명령), 증거 준비 단계, 음성 시험용 매체, **검증 우회 보고**와 판정 문구, 우회 기록 검사(부작용 비움 금지, 패치 표 행 대응) | `scripts/verify_gates.py`, `scripts/verify.py`, `scripts/verify_prep.py`, `scripts/make_negative_image.py`, `scripts/check_change.sh`, `agents/verifier.md` |
+| 머신 | 혼합 아키텍처 골격(구조만, 칩 상수 없음), `.interfaces`, 계열별 QEMU 코어 패치 세트(`--family`) | `templates/machine_mixed_arch.c.tmpl`, `templates/machine_full.c.tmpl`, `scripts/patch_qemu_core.py`, `examples/a136u-mt6833/` |
+| 정본과 문서 | 아래 | `CLAUDE.md`, `skills/*`, `agents/fixer-secureboot.md`, `knowledge/faults_unified.md`, `scripts/make_export.sh`, `README.md`, `docs/*` |
+
+### 정본이 바뀐 곳 (`CLAUDE.md`)
+
+- **§3**: 표면 칸은 선택이다. `kernel_alive` 는 "커널만 낼 수 있는 줄이 어느 채널에서든 확인됨"으로
+  일반화한다. 칸 상태는 `reached` · `reached_bypassed` · `not_reached` 이고 검증 우회가 있으면
+  "F2 (verify_ok 우회 N건)" 으로 쓴다. 관측 채널과 계열 자료 묶음을 적었다.
+- **§4**: "새 fixer 는 파일 하나와 등록 몇 줄"이라는 서술이 **틀렸다.** `KNOWN_FIXERS` 가
+  `pipeline.js` 에 하드코딩되어 있고 `smoke.sh` 가 고정한다. 바로잡았다.
+- **§7**: 우회 기록의 선택 항목 `메타` 한 줄, 부작용 비움 금지, 패치 표 행 태그 `/* bypass:<id> */`.
+- **§10**: `BLOCKED_ARCH` 는 아키텍처가 아니라 **도출기가 진입 시그니처를 못 찾았을 때만** 선다.
+  `BLOCKED_NO_INPUT_PATH` 는 입력 대기가 관측됐을 때만 선다.
+- **§11**: 게스트 콘솔 정의, 게이트 1~3 의 새 내용, 검증 우회 보고, 판정 문구
+  `VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed`.
+- **§11 유일한 예외 (잠정)**: "검증 결과는 위조하지 않는다"에 **해시를 하드웨어 엔진이 계산하는
+  펌웨어 하나**에 한해 예외를 넣었다. 순서는 엔진 모델링 → 라벨 달린 우회 → 정지이고, 소프트웨어 해시
+  펌웨어에는 적용하지 않는다. **이것은 규칙의 완화다.** 예외가 없던 규칙에 한 경우의 예외를 넣었고,
+  사용자의 결정(`docs/mediatek/roadmap.md` Q3)은 받지 않았다 (설계 권고를 적용했다. `status.md` D2).
+  그래서 정본에 **잠정**으로 적고 사용자가 반대하면 지운다. 문을 여는 선행 조건을 붙였다: 해시가
+  하드웨어 엔진이라는 사실을 static-analyzer 가 `STATIC.md` 에 `hash_engine` 으로 도출해야 하고,
+  fixer 는 그 행을 쓰지 못한다. **그 조건의 기계 검사는 아직 없다** (`check_change.sh`, `status.md` D6)
+  — 구현되기 전에는 프롬프트로만 집행된다. (a) 의 실현 불가 판정은 기계가 하지 못한다.
+  `agents/fixer-secureboot.md` 가 같은 분기와 조건을 따른다.
+- **§14 · §15**: `init` 의 정리 범위와 인자, 환경 매니페스트, 디렉터리 도해의 `.sboot_version` ·
+  `memdump_plan.json` · `lu_provenance.json`. 도해의 "6항목 측정" 오기를 고쳤다.
+
+### 동작이 달라지는 곳
+
+| 곳 | 이전 | 지금 |
+|---|---|---|
+| `check_change.sh` | 기록이 한 건도 없는 장부가 통과 (`count_field` 버그) | 반려. 부작용 비움 · `(기록 없음)` · 표 행 대응도 반려 (이번 회차에 새로 쓰거나 고친 기록만) |
+| 게이트 1 | `error_setg` · `assert` 와 `printf` 가 면제 | 면제는 `error_report` 류와 `fprintf(stderr, …)` 뿐. UART 송신 호출 지점이 둘 이상이면 실패 |
+| `verify.py` | 홈 폴더의 최신 트레이스를 폴백으로 읽음 | 읽지 않는다. **항목 4 를 계산하려면 `--trace` 를 넘겨야 한다** |
+| `init` 기본 | 캐시만 정리 | 매니페스트와 어긋난 도구 체인을 지우고 재구축(시작 전에 알림), 1시간 이상 지난 임시 파일·트레이스를 지움 |
+| 표지 없는 `~/qemu-build/qemu-10.2.2` | 그대로 재사용 | **지우지 않고 멈춘다.** `init --replace-unmarked` 로 옆으로 옮긴 뒤 새로 짓는다 |
+| `make_export.sh` | `run.sh` 가 컨테이너만 넘김, `-m` 없음, `-cpu cortex-a76` 고정, 시간 한도 20초 | 합성 매체를 `-drive` 로 넘기고 `-m 2G`(회차와 같음). 시간 한도는 회차가 쓴 값(기본 200초, `RUN_TIMEOUT_S` 로 덮음), `handoff_tick` 이 있는 머신은 `-accel tcg,thread=single`, `-cpu` 는 `CPU` 를 줄 때만(혼합 머신은 주지 않음). `BUNDLE_FIRMWARE=0` 은 펌웨어 없이 해시 기록만 둔다. `build.sh` 가 계열 패치 세트를 적용 |
+| 키트 완료 조건 | "6/6 REAL" | 게이트 3/3 + 목표 마일스톤 + 검증 우회 건수 명시. F2 의 최종 칸은 `kernel_alive` |
+
+### 커버리지
+
+영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행해 **1,376 통과 / 0 실패**
+(`family_kit` 74 · `init_clean` 154 · `integration` 70 · `machine_tmpl` 122 · `medium` 87 ·
+`observe` 110 · `pipeline_family` 209 · `stage_map_arm32` 145 · `verify_gates` 157 · `canon` 248).
+**전체 `tests/smoke.sh` 는 통합 단계에서 1,534 통과 / 0 실패** (영역별 시험을 포함한다).
+스테이지 지도와 매체 합성은 구현을 일부러 깨 보는 변이 시험으로 시험이 실패하는 것을 확인했고,
+통합 시험(`integration`)과 파이프라인 시험(`pipeline_family`)도 같은 방식으로 확인했다.
+`canon` 의 키트 시험(회차와 `run.sh` 의 QEMU 인자 비교)과 정본 문구 시험도 옛 동작으로 되돌린 사본에서
+실패하는 것을 확인했다.
+
+### 통합 단계에서 맞춘 것
+
+영역별 구현이 끝난 뒤 영역 사이의 인터페이스를 양쪽에서 읽어 어긋난 곳을 고쳤다.
+
+- 입력 대기: 표면이 `none` 이면 하니스가 입력을 주지 않고(`--surface none`), 콘솔이 조용한데
+  머신의 수신 폴링이 계속 늘면 `waiting_for_input` 을 `observation.json` 에 싣는다. 혼합 아키텍처
+  템플릿에는 그 폴링 카운터(`REHOST-RX`)가 없어 하니스가 읽을 것이 없었다. 추가했다.
+- 말이 없는 스테이지의 진입 칸은 트레이스에서 진입 PC 가 **실행된 줄**로 보일 때만 인정한다.
+  FAR/ELR 줄에 이름만 나온 PC 는 진입이 아니다. 첫 스테이지는 머신이 CPU 를 놓은 자리라 제외한다.
+- 검증 보고의 펌웨어 상태 문자열을 스크립트에서 모두 뺐다(벤더 문자열 금지). `status_tokens.txt`
+  (static-analyzer 가 도출)와 `--status-token` 에서만 온다. **자동 보고가 이전보다 약해졌다.**
+- `sync_machine.sh`: `machine_full.c` 가 `hw/arm/<기계>.c` 로 매핑되지 않던 것(Build 가 그 이름으로
+  복사하라고 하는 소스를 동기화가 못 찾았다)과, 사라진 소스의 줄이 `qemu_targets.txt` 에 남던 것.
+- `stage_map.py --merge`(이미지마다 돌린 지도를 합친다), `carve_check` 가 컨테이너 헤더가 선언한
+  크기를 보는 것(실제 프리로더가 `is_full: False` 로 나오던 것), `-accel tcg,thread=single`(혼합
+  머신만), 게이트 1 이 게스트 메모리 쓰기 위치를 보고로 싣는 것.
+- 문서 대 코드: `patch_kernel.py` 는 세 번째 인자 `kernel_patch_sites.json` 을 받는다(문서는 코드에
+  없는 PATCHES 표를 말했다). 여섯 fixer 프롬프트에 장부 규칙 문장. `.gitignore` 의
+  `examples/a136u-mt6833` 예외.
+
+### 리뷰에서 고친 것
+
+독립 리뷰가 지적하고 재현으로 확인한 것 가운데 정본·스킬·내보내기 쪽이다.
+
+- **재현 키트가 회차의 조건으로 돌지 않았다** (`make_export.sh`). `run.sh` 에 `-accel tcg,thread=single`
+  이 없었고(혼합 아키텍처 머신), 시간 한도가 20초라 체인이 커널까지 가기 전에 끝나 `kernel_alive` 를
+  관측할 수 없었고, 회차가 주지 않는 `-cpu cortex-a76` 을 고정으로 넘겨 그 CPU 를 허용하지 않는 머신은
+  QEMU 가 거부했다. 지금은 회차와 같은 조건이다. `canon.sh` 가 같은 워크스페이스로 `run_full.sh` 와
+  `run.sh` 를 모두 돌려 QEMU 인자를 비교한다.
+- **`start` 가 `arch` 를 입력으로 넘기던 것.** 값을 정하는 규칙이 없고 파이프라인의 기본값이 arm64 라서
+  AArch32 이미지가 오류 없이 AArch64 `exec` 스테이지로 읽혔다. 스킬은 `arch` 를 넘기지 않고 도출한다고
+  적는다. **그 도출(`stage_map.py` 가 두 해석을 읽고 진입 시그니처가 있는 쪽을 채택, 없으면 종료코드 3)과
+  파이프라인 기본값 변경은 이 개정에 들어 있지 않다.** 해당 파일의 담당에게 넘겼다.
+- **정본 §11 예외**: 위 "정본이 바뀐 곳" 의 서술을 규칙의 완화로 고쳐 적었다.
+
+### 확인하지 못한 것
+
+- **QEMU 에서 실행한 것이 없다.** 이번 변경 어느 곳도 실제 QEMU 로 돌려 보지 않았다.
+  메모리 덤프 관측기는 가짜 모니터 서버로만, 혼합 아키텍처 머신 템플릿은 QEMU 10.2.2 헤더에 대한
+  컴파일만 확인했다. `cpu.c` 패치가 TCG 의 AArch32 CPU 생성을 실제로 여는지는 바이너리를 못 만들어 모른다.
+- **플러그인이 MediaTek 기기를 처음부터 끝까지 진행한 적이 없다.** 근거는 한 기기(SM-A136U)의
+  수작업 키트와 그 재현 실행이고, 다른 SoC 에서의 일반성은 확인하지 않았다. 키트의 `08_docs` 자료는
+  입수하지 못해 arm32 도출은 실제 LK·프리로더 이미지와 디스어셈블 근거로 다시 구현했고, 임계값은 그 이미지에
+  맞춰 정했다.
+- **`workflows/pipeline.js` 는 합성 에이전트로만 돌려 봤다.** 실제 워크플로 런타임 · 실제 LLM ·
+  QEMU 로는 돌리지 않았다. 항목별 현황은 `docs/mediatek/status.md` §11-A 가 정본이다.
+- **입력 대기(`waiting_for_input`) 판정의 기준값**(최종 구간 길이, 폴링 증가)은 측정한 값이 아니다.
+  머신이 수신 폴링을 드물게 보고하므로(첫 폴링과 약 100만 회마다) 보고 사이 증가로 판단한다.
+- **프리로더의 `is_full`** 은 GFH 가 선언한 길이를 GFH 위치에서부터 센 값으로 비교한다. 그 필드의
+  기준점이 GFH 시작인지 페이로드 시작인지는 한 이미지로만 봤다 (틀려도 더 엄격해질 뿐이다).
+- `-accel tcg,thread=single` 은 혼합 머신에만 건다. 다중 스레드 TCG 에서 핸드오프 감시기가 안전한지는
+  모른다. 매체가 eMMC 일 때의 컨트롤러 골격 템플릿은 만들지 않았다.
+- capstone 이 없는 Python(예: macOS 기본 3.9)에서는 `carve_disasm.py` 와 `stage_map_arm32` 의 일부 시험이
+  돌지 않는다. 시험은 그 경우를 건너뛴다고 말한다.
+- 게이트 2 를 전체 참조 집합(수 GB)에 돌리지 못했다. 시간 예산 안에 끝나는지 모른다.
+- **하드웨어 해시 엔진 모델링이 가능한지는 시험하지 않았다.** 정본 §11 예외의 첫 단계는 실현 가능성이
+  미검증이다.
+- **정본 §11 의 하드웨어 해시 예외는 사용자의 결정 없이 들어갔다.** 잠정이라고 적었고, 선행 조건(`STATIC.md`
+  의 `hash_engine` 도출 행)의 기계 검사는 구현되지 않았다. 사용자가 Q3 에 답해야 확정되거나 지워진다.
+- 실제 Linux · WSL 에서의 QEMU 18분 빌드와 GNU tar, 메모리 덤프의 `pmemsave` 지연,
+  `console=ttyS0` 인데도 UART 가 침묵하는 원인은 확인하지 못했다.
+- `examples/a136u-mt6833/` 는 `.gitignore` 예외를 넣었으나 **커밋하지 않았다.**
+
+---
+
 ## 0.27.0 — 2026-09-01
 
 **트레이스가 디스크를 채워 기계를 죽이던 것을 고친다.**

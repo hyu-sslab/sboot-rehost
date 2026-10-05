@@ -15,7 +15,7 @@
 | 2 | 정지점을 **지식표로 분류**한다. 분류가 `unknown` 이면 추측하지 않고 static-analyzer 가 재도출한다 (`CLAUDE.md` §4). 재도출에서도 새 사실이 없고 담당 fixer 가 전원 "시도할 변경 없음"이면 `EXHAUSTED` |
 | 3 | 같은 지문에서 변경이 효과 없이 반복되면 **계층을 의심**한다 (loop 가 아니라 build: CPU 타입, 진입 PC, 로드 주소, CPU 생성 순서) |
 | 4 | **회차당 변경 1건.** 각 변경에 사유와 우회 기록 4항목을 남긴다 |
-| 5 | 이 가이드에 없는 정지점은 `fixer-general` 로 가고, 해결하면 `fixer_candidates.md` 에 남겨 다음 가이드 개정의 입력으로 삼는다 (`agents/fixer-general.md`) |
+| 5 | 이 가이드와 지식표에 없는 정지점(`unknown`)은 **먼저 static-analyzer 가 재도출한다.** `fixer-general` 은 전문가 fixer 가 전부 반려한 뒤에만 도달하고(`registry.yaml` 의 `reached_by: decline_only`), 해결하면 `fixer_candidates.md` 에 남겨 다음 가이드 개정의 입력으로 삼는다 (`agents/fixer-general.md`) |
 | 6 | **재도출을 요청할 때는 초점을 함께 넘긴다.** (a) 정지점의 최초 예외 주소(ELR/FAR)와 그 주변 디스어셈블 범위, (b) 해당 채널의 마지막 로그 구간(UART 또는 메모리 덤프의 마지막 수십 줄), (c) 직전 단계가 `STATIC.md` 에 남긴 도출 표의 줄. 초점 없이 "다시 분석하라"고만 하면 같은 사실을 반복하고 "새 사실 0" 판정으로 `EXHAUSTED` 에 일찍 도달한다 (설계 제안, 시험 전) |
 
 ## 2. 공통 함정 (키트에서 실제로 시간을 잃은 것)

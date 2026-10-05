@@ -55,9 +55,12 @@ QEMU 는 부트로더 컨테이너만 올리고 리셋 PC 를 **첫 실행 가�
    플러그인이 최신이 아니면 `BLOCKED_VERSION` 으로 **정지**하고 갱신·재시작을 안내한다.
    옛 버전으로 돌면 회차·로그·판정이 모두 옛 규칙을 따른다.
 2. **환경**: `bash ${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh` — QEMU·ninja·capstone·
-   `dtc`·`lz4`·`simg2img`. 문제가 있으면 **`BLOCKED_ENV` 로 정지**하고
-   `/sboot-rehost:init` 을 안내한다. **여기서 설치를 시작하지 않는다** — QEMU 빌드는
-   18 분이라, 리호스팅을 시작한 줄 아는 사용자를 그만큼 기다리게 만든다.
+   `dtc`·`lz4`·`simg2img`, 그리고 **환경 매니페스트 비교**(`~/.sboot/env.json` 대
+   `env_manifest.json` — 옛 QEMU 나 출처 불명의 트리로 진행하지 않게). 문제가 있으면
+   **`BLOCKED_ENV` 로 정지**하고 `/sboot-rehost:init` 을 안내한다. **여기서 설치를 시작하지
+   않는다** — QEMU 빌드는 18 분이라, 리호스팅을 시작한 줄 아는 사용자를 그만큼 기다리게
+   만든다. 보고의 `env_manifest.status` 가 `skipped` 이면 QEMU 를 환경변수로 직접 지정해
+   비교를 건너뛴 것이므로, 그 사실을 `journal.sh decision` 에 남긴다.
 3. **작업 루트**: `WORKROOT = <cwd>/rehost_workspaces`. 없으면 그것도 `init` 의 일이므로
    같이 안내한다. 있으면 덮어쓰지 않는다.
 
@@ -82,6 +85,13 @@ QEMU 는 부트로더 컨테이너만 올리고 리셋 PC 를 **첫 실행 가�
 - `_inbox/` 스캔. 여러 개면 가장 최근(mtime) 을 쓰고 **어느 것을 썼는지 보고**한다.
 - 워크스페이스 이름은 펌웨어에서 `<model>_<build>` 로 도출한다. 이미 있으면 재개.
 - 폴더: `01_firmware 02_unpacked 03_bootloader 04_static-analysis 06_machine 07_logs 08_docs fw`
+- **새로 만든 워크스페이스에만** 루트에 `.sboot_version` 을 쓴다. 내용은 플러그인 버전 한 줄:
+  ```bash
+  python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' \
+      "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json" > <WS>/.sboot_version
+  ```
+  **이미 있는 워크스페이스(재개)에는 쓰지도 덮어쓰지도 않는다.** 표지가 없는 옛 워크스페이스는
+  `init` 이 옛 버전이 만든 것으로 보고하는 근거이므로, 재개 때 임의로 채우면 안 된다.
 - `journal.sh <WS> session-start "/sboot-rehost:start" "<등급>"`
 - **사용자 입력 원문을 기록한다** — `invoked_with` 로 파이프라인에 넘기면
   `prompts.jsonl` 과 `JOURNAL.md` 에 원문이 남는다. 요약하지 않는다.
@@ -89,15 +99,40 @@ QEMU 는 부트로더 컨테이너만 올리고 리셋 PC 를 **첫 실행 가�
   채워 워크스페이스에 쓴다. 회차 루프는 여기에 한 줄씩 **추가만** 하므로, 머리말이
   없으면 나중에 그 이력이 어느 펌웨어·어느 등급의 것인지 알 수 없다.
 
-**SoC 계열은 추측하지 말고 매직으로 판별한다.** 결과는 탐색 힌트(`profiles/`)를 고르는
-데만 쓰이고, 값 자체는 static-analyzer 가 대상에서 도출한다.
+**SoC 계열은 추측하지 말고 매직으로 판별한다.** 판별은 이 단계(`start`)의 일이다 — `init`
+은 펌웨어를 모르므로 하지 않는다. 결과는 탐색 힌트(`profiles/`)와 계열 자료 묶음을 고르는
+데 쓰이고, 값 자체는 static-analyzer 가 대상에서 도출한다. **스테이지별 아키텍처는 판별이
+아니라 도출이다** (`stage_map.json` 의 `arch`).
 
 | 관찰 | 판정 |
 |---|---|
 | `sboot.bin` + `S-BOOT`/`Following commands` | `exynos` / S-Boot |
-| `lk.bin` · MTK 헤더 매직 `0x58881688` · `preloader_*` | `mediatek` / LK |
+| `lk.bin` · MTK 헤더 매직 `0x58881688` · `preloader_*` · `EMMC_BOOT` | `mediatek` / LK |
 | `aboot` · `emmc_appsboot.mbn` | `qualcomm` / aboot |
 | 위 어디에도 안 맞음 | `generic` |
+
+**판별 결과와 근거를 기록한다.** 근거 없는 판별은 `generic` 이다.
+
+| 어디에 | 무엇을 |
+|---|---|
+| `INPUT.md` | `soc_family` 와 `soc_family_evidence` (어떤 파일 이름·매직·구성품을 보고 골랐나) |
+| `STATIC.md` | 판별 근거 한 줄 (추가 전용 — 응답에만 있는 사실은 전달되지 않는다) |
+| `journal.sh <WS> decision` | `계열 <값> — <근거>` |
+
+판별이 틀려도 값이 틀어지지는 않지만(값은 도출) 힌트와 가이드가 틀린 계열의 것이 된다.
+그래서 **결과와 근거를 사용자에게 보고**한다.
+
+**계열 자료 묶음**(진행 가이드 · 계열 지식표)은 프로필의 `knowledge:` · `runbook:` 이 가리키며,
+파이프라인이 `scripts/family_kit.py` 로 읽어 위임 프롬프트에 주입한다. 판별 직후 한 번
+확인해 두면 프로필이 없어 `generic` 으로 대체됐는지(`note`)나 가리키는 파일이 없는지
+(`missing`)를 알 수 있다.
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/py.sh" family_kit.py <soc_family>
+```
+
+`note` 나 `missing` 이 있으면 `journal.sh decision` 에 남기고 진행한다 (중단하지 않는다).
+**계열 자료에는 값이 없다.** 예로 적힌 주소·번호를 차용하지 않는다.
 
 ## Step 3 — 언팩
 
@@ -110,7 +145,7 @@ raw 로 착각해 그대로 복사하면 파일구조가 깨지고, 그 결함�
 ```
 pipeline.js({
   workdir, model, target: 'F1'|'F2'|'F3',
-  bootloader_path, soc_family, arch, bl_surface, has_super,
+  bootloader_path, soc_family, bl_surface, has_super,
   invoked_with,             // 사용자 입력 원문 — 요약하지 말고 그대로
   plugin_dir: '${CLAUDE_PLUGIN_ROOT}',
 })
@@ -118,6 +153,26 @@ pipeline.js({
 
 파이프라인이 **정적 도출 → 매체 합성 → 머신 생성 → ninja → 회차 루프 → 검증 →
 재현 키트**를 끝까지 자율 진행한다. 중간에 멈추지 않는다.
+
+**`arch` 는 넘기지 않는다.** 아키텍처는 입력이 아니라 **도출값**이다 — 스테이지마다 다를 수 있고
+(첫 스테이지가 AArch32 이고 뒤가 AArch64 인 체인이 있다), 이 스킬이 추측할 근거도 없다. 파이프라인의
+static-analyzer 가 `stage_map.py` 로 컨테이너의 첫 이미지를 AArch64 · AArch32 **두 해석으로 읽고
+진입 시그니처가 확인되는 쪽**을 채택하며, 그 결과가 `stage_map.json` 의 스테이지별 `arch` 다.
+기본값(arm64)으로 대신하지 않는다: 잘못 고르면 AArch32 이미지에서도 오류 없이 `exec` 스테이지가
+나오고(`entry_pc` 가 null, 기점은 명령어 워드), 머신은 AArch64 전용 템플릿으로 만들어진다.
+어느 해석에서도 시그니처가 없으면 `BLOCKED_ARCH` 다. 사람이 도출을 덮어써야 할 때만 `arch:
+'arm64'|'arm32'` 를 명시하고, 그 사실과 이유를 `journal.sh decision` 에 남긴다.
+
+인자 보충. `bl_surface` 는 `shell` · `fastboot` · `none` 이다 (`none` 은 정지가 아니다).
+선택 인자는 `runtime_round_cap`(기본 120, 런타임 한계), `max_exceptions`(기본 0 = 끔, 예외가 이만큼
+쌓이면 그 회차를 끊는다), `negative_test`(기본 `true`, 검증 통과 뒤 한 비트를 훼손한 매체로 회차를
+한 번 더 돈다 — 비용은 회차 1회 + 매체 복사 + `verify.py` 재측정이다. `false` 이면 보고가 "펌웨어의
+검증은 증명되지 않음"이라고 말한다), `input_wait_rounds` · `input_wait_min_polls`(표면이 없을 때
+`BLOCKED_NO_INPUT_PATH` 를 세우는 관측 기준).
+
+**사용자에게 끝 보고를 할 때** 결과의 `grade`(예: `F2 (verify_ok 우회 N건)`), `verify_bypass`
+(`count` · `unproven`), `negative_test`, 그리고 `reached_goals` 와 `passed_over` 를 **따로** 적는다.
+루프가 관측 없이 건너뛴 칸은 도달이 아니다.
 
 ---
 
@@ -128,13 +183,21 @@ pipeline.js({
 
 | 등급 | 목표 | 뜻 |
 |---|---|---|
-| **F1** | 스테이지 진입 × N + `<표면>` | 부트로더 체인이 진짜로 돈다 |
+| **F1** | 스테이지 진입 × N + `<표면>` (있으면) | 부트로더 체인이 진짜로 돈다 |
 | **F2** (기본) | F1 + `medium_up` · `partitions` · `verify_ok` · `kernel_entry` · **`kernel_alive`** | **커널이 실제로 실행됨** |
 | **F3** | F2 + `userspace` · `partitions_up` (+ `super_mounted`) | rootfs 완주 |
 
 **`kernel_entry` 와 `kernel_alive` 는 다르다.** 앞은 부트로더가 `Starting kernel...` 을
-찍은 것이고, 뒤는 커널이 자기 배너(`Linux version`)를 찍은 것이다. **부트로더의 점프
-선언만으로 도달로 세지 않는다.**
+찍은 것이고, 뒤는 **커널만 낼 수 있는 줄이 어느 관측 채널에서든 확인된 것**이다 (배너
+`Linux version` 이 우선이고, 대체 토큰으로 판정하면 "배너 미관측"을 기록한다). **부트로더의
+점프 선언만으로 도달로 세지 않는다.**
+
+**표면은 선택 칸이다.** 도출값이 `none` 이면 사다리에서 빼고 `autoboot` 로 기록한다. 입력 없이
+커널까지 가는 부트로더가 있기 때문이다. `BLOCKED_NO_INPUT_PATH` 는 회차가 입력을 기다리며
+멈춘 것이 **관측됐을 때만** 선다.
+
+**칸 상태**는 `reached` · `reached_bypassed` · `not_reached` 셋이다. `verify_ok` 가 검증
+우회에 걸려 있으면 "F2 도달"이 아니라 **"F2 (verify_ok 우회 N건)"** 으로 보고한다.
 
 **F1 은 매체 모델 없이 도달 가능하다.** 첫 스테이지는 핸드오프 슬롯으로 블록을 읽으므로
 스토리지 모델이 아직 없어도 걸어간다.
@@ -145,6 +208,8 @@ pipeline.js({
 나온다.** 이때 침묵은 실패의 증거가 아니다. static-analyzer 가 `cmdline_plan.json` 에
 후보를 도출하고, `build_lu.py` 가 **PARAM 파티션에 UART 조합을 기록**한다.
 이건 우회가 아니라 부트로더의 정상 경로(`setup_param_info` → `sbl_set_bootargs`)다.
+커맨드라인이 UART 를 요청하는데도 침묵하는 경우는 UART 가 아니라 **메모리 덤프 채널**
+(`memdump_plan.json` 이 있을 때)로 판정한다. UART 침묵은 정지의 증거가 아니다.
 
 ---
 
@@ -153,11 +218,13 @@ pipeline.js({
 | 코드 | 조건 |
 |---|---|
 | `BLOCKED_VERSION` | 세션이 로드한 플러그인이 최신이 아님 (첫 게이트) |
-| `BLOCKED_ENV` | 실행 환경 미비 |
-| `BLOCKED_ARCH` | 그 아키텍처의 진입 스텁 시그니처가 아직 없음 (현재 arm32) |
+| `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치 |
+| `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 못 찾음. **아키텍처가 arm32 라는 이유로는 서지 않는다** |
 | `BLOCKED_CARVE` | 컨테이너가 부분 추출 |
-| `BLOCKED_NO_INPUT_PATH` | 어느 표면에도 입력 경로가 없음 |
+| `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로가 없음 (정적 도출만으로는 서지 않는다) |
 | `BLOCKED_ASSET` | F2 이상인데 커널 자산 없음 (F1 로 낮추면 진행 가능) |
+| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 |
+| `BLOCKED_BUILD` | ninja 실패 |
 | `BLOCKED_TEE` | 시큐어월드 — 설계상 범위 밖 |
 | `EXHAUSTED` | 시도 소진. **회차 수와 소요 시간은 정지 사유가 아니다** |
 
@@ -169,18 +236,26 @@ pipeline.js({
 ## 검증 — 게이트 3항
 
 판정을 막는 것은 셋뿐이다. 목적은 하나 — **머신이나 에이전트가 만들어 낸 콘솔이 진짜
-부팅으로 읽히지 않게 하는 것.**
+부팅으로 읽히지 않게 하는 것.** 검증이 읽는 게스트 콘솔은 **UART 콘솔 + 메모리 덤프 커널
+로그**이고, QEMU 호스트 진단 줄은 증거가 아니다.
 
 | # | 게이트 | 무엇을 막는가 |
 |---|---|---|
-| 1 | 소스 negative | 머신이 출력하는 문자열이 콘솔에 나타나면 실패 |
+| 1 | 소스 negative | 빌드된 머신 소스가 출력하는 문자열이 콘솔에 나타나면 실패 |
 | 2 | 출력 출처 | 콘솔의 **고정 문자열**이 펌웨어 이미지 안에 있어야 한다 |
-| 3 | 입력 출처 | 머신이 자기 수신 버퍼를 채우면 실패 |
+| 3 | 입력 출처 | 머신이 자기 수신 버퍼를 채우면 실패 (`pmemsave` 외의 모니터 명령도) |
 
 체인 PC 트레이스 · 검증 양방향 · 스토리지 이중 구동 · 우회 기록은 **측정해서 보고만**
 하고 도달을 막지 않는다.
 
 판정: **`VERIFIED`(출처 검증 통과)** / **`UNVERIFIED`(출처 검증 실패)**.
+
+**검증 우회 보고는 게이트가 아니지만 판정 문구에 반드시 병기한다.** 펌웨어의 검증 결과를 바꾸는
+우회(표지 F)·위조한 매체·이미지 수정이 있으면:
+
+```
+VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed
+```
 
 ### 그래도 지키는 것
 
@@ -190,6 +265,11 @@ pipeline.js({
   부작용 항목은 이후 실행이 정체될 때 가장 먼저 참조된다.
 - **도달하지 못한 지점은 그렇게 기록**한다.
 - **검증 결과 자체는 위조하지 않는다** — 상태 워드는 바꿔도 반환값과 실패 출력은 둔다.
+  **예외는 하나뿐이고 사용자가 아직 승인하지 않은 잠정 예외다:** 해시를 하드웨어 엔진이 계산하는
+  펌웨어(static-analyzer 가 `STATIC.md` 에 `hash_engine` 으로 도출한 것)에서 엔진 모델링이 안 될 때의
+  비교 패치. 표지 F · 검증 우회 장부 · `reached_bypassed` · 음성 시험을 모두 갖출 때만이고,
+  소프트웨어 해시 펌웨어에는 적용하지 않는다 (`CLAUDE.md` §11).
+- **우회 기록의 부작용은 비우지 않는다.** `(기록 없음)` 도 무효다.
 
 ---
 

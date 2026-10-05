@@ -220,3 +220,21 @@ D1 의 이유: 정적으로 "입력 경로 없음"을 도출해 정지하면 MT 
 | `run_full.sh:326-329`, `:313` | 토큰 형식에 채널 열, 판정을 단일 파일에서 채널별로 |
 | `uart_harness.py:166-185` | stderr 를 곁채널로 파싱하는 선례 (`REHOST-RX`) |
 | `fingerprint_lib.sh`, `stop_conditions.py` | 커널 채널 지표 추가 |
+
+## 14. 구현에서 정해진 것 (0.28.0)
+
+설계와 다르게 정했거나 설계에 없던 것이다. 파일은 [status](status.md) §10 의 P5 에 있다.
+
+| 항목 | 구현 |
+|---|---|
+| 계획 파일 | `memdump_plan.json` 은 `region_base` · `region_size` · `console_size` 가 **셋 다 도출된 때만** 쓴다. 선택 키 **`reset_patterns`**(호스트 줄 정규식 목록)와 **`reset_window_s`** 를 더 읽는다 (리셋 신호용). 파일이 없으면 채널은 꺼지고 회차는 이전과 같다 |
+| 도출 | `memdump_observe.py derive` 가 부트로더 로그의 pstore·ramoops 줄과 커맨드라인 `ramoops.*` 토큰에서 영역을 정한다. **서로 어긋나면 만들지 않는다.** DTB `reserved-memory` 노드에서의 도출은 구현하지 않았다 (계획의 `source` 에 `dtb` 를 받을 수는 있다) |
+| 간격 | `0.5 ×` 링 용량 ÷ 최근 최대 로그 생성 속도, 바닥 2초 · 천장 12초(조절 가능). `kernel_entry` 토큰이 콘솔에 나온 뒤 시작하고 시한 직전에 마지막 덤프를 찍는다. 원본 스냅샷은 워크스페이스가 아니라 `$TRACE_DIR/memdump_N` 에 둔다 (`TRACE_KEEP` 로 정리) |
+| 병합 | 삭제만 한다 (헥스 줄, 덤프 끝에 잘린 줄). **링이 한 바퀴 돌 때 잘리는 한 줄은 복구하지 못하고** 유실 검출(1.5초 초과 간격)에도 잡히지 않는다 |
+| `kernel_alive` | `uart` 토큰은 문자열 일치(이전과 같음). `memdump` 토큰은 **커널 시각과 태스크 접두(`[pid:comm]`)가 붙은 줄이 있고 로그에 그런 줄이 둘 이상**이어야 인정한다. 접두 형식은 한 커널의 로그로만 확인했고 `KERNEL_TASK_REGEX` 로 바꾼다. 대체 토큰으로만 맞으면 증거에 "배너 미관측" |
+| `kernel_alive_evidence` | 객체 또는 null (`channel` · `token` · `kernel_time` · `task` · `line` · `banner` · `via` · `note`). UART 만이면 `{channel: "uart", note}` |
+| 게스트 리셋 신호 | **내장 패턴이 없다.** 계획의 `reset_patterns` 나 `REHOST_RESET_PATTERNS` 에 든 정규식이 타임스탬프가 붙은 호스트 줄에 맞고, 그것이 하니스가 기록한 `kernel_entry` 시각으로부터 창 안일 때만 선다 |
+| 지문·정체 | 커널 채널이 켜져 있을 때만 `fingerprint.json` 에 `channels` · `kernel` · `guest_reset` 이 들어간다. 정체는 **마지막 커널 시각 또는 고유 줄 수가 이전 최고치보다 약 10% 이상 늘 때** 풀리고, 최고치 근처의 흔들림은 풀지 않는다. `timeout_bound` 프로브도 커널 채널의 고유 줄 수를 본다 |
+| 조기 종료 | `MAX_EXCEPTIONS`(기본 0 = 꺼짐)가 켜지면 `trace_filter.py` 가 정지 파일을 세우고 하니스가 따른다. 그 회차는 마지막 스냅샷이 없다 |
+| 호스트 줄 | 계획이 있거나 `REHOST_RESET_PATTERNS` 가 설정되면 QEMU 호스트 줄은 `07_logs/host_N.txt` 로 나뉘고 `console_N.txt` 는 게스트 줄만 남는다 |
+| 미확인 | 실제 QEMU 모니터와의 대화(배너·프롬프트·에코, `pmemsave` 지연, `-serial stdio` 와의 공존)는 가짜 HMP 서버로만 시험했다. 설계 §12-1 의 가설은 그대로 미검증이다 |

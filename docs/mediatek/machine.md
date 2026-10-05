@@ -36,7 +36,7 @@
 |---|---|---|---|
 | `interrupt_handler` SMC 훅 (`cpu.h`, `helper.c`, `op_helper.c`) | 있음 (3패치) | **불필요** (진짜 BL31 이 SMC 를 처리) | 키트도 훅은 있으나 쓰지 않는다 |
 | `cpu.c`: `aarch64=false` 제한을 KVM 에만 적용 (TCG 는 허용) | **없음** | **필요** | 키트 run 1 이 정확히 이 제한(`'aarch64' feature cannot be disabled unless KVM is enabled`)에서 `run_ok:false` 로 죽었다 |
-| 머신 등록 (`hw/arm/Kconfig`, `meson.build`) | 현행 방식 확인 안 함 | 필요 | **미확인** |
+| 머신 등록 (`hw/arm/Kconfig`, `meson.build`) | 현행 방식 확인 안 함 | 필요 | 구현 메모: 스크래치 트리에서 `hw/arm/meson.build` 에 `files()` 를 더하는 것만으로 컴파일은 됐다 (Kconfig 항목은 쓰지 않음). **최종 링크는 확인하지 못했다** ([status](status.md) §11-E) |
 
 → MT 용 코어 패치 확장은 **한 건**이다. 이 한 건이 없으면 AArch32 CPU 를 만들 수 없다. 패치는 `init` 이 아니라 **Build 에서 계열별로** 적용한다 ([init-clean](init-clean.md) §5).
 
@@ -67,7 +67,7 @@
 | 이름 | `machine_mixed_arch.c.tmpl` (AArch32 와 AArch64 가 섞인 체인용) |
 | 골격 | CPU 생성 순서, GIC, 핸드오프 감시, 타이머, 메모리·예약 영역, MMIO 층(§6), 전용 모델 훅, 매체 모델 연결, 런타임 패치 엔진, UART **단일 출력 경로**, 진단 환경변수 |
 | 칩 상수 | 템플릿에 두지 않는다. `STATIC.md` 에서 **도출한 값만** 쓴다 (규칙 3) |
-| `.interfaces` | 필수 (QEMU 10.2.2 에서 없으면 `-M help` 가 타입을 못 찾는다). 현행 템플릿 결함은 [status](status.md) §2 |
+| `.interfaces` | 필수 (QEMU 10.2.2 에서 없으면 `-M help` 가 타입을 못 찾는다). 현행 템플릿 결함은 [status](status.md) §2. 구현 메모: `machine_full.c.tmpl` 은 `arm_aarch64_machine_interfaces`, `machine_mixed_arch.c.tmpl` 은 키트가 이 머신 종류에서 쓴 `aarch64_machine_interfaces` 를 쓴다. 두 배열의 차이는 `-M help` 로 비교하지 않았다 |
 | 핸드오프 전후 | `g_post_handoff` 를 1급 개념으로 둔다 |
 | 파이프라인 | `BLOCKED_ARCH` 의 의미 변경은 [family](family.md) §6 |
 
@@ -180,13 +180,13 @@ LK 가 출력하는 `mblock_reserve-R` 표에서 도출한 값이다 (재현 실
 | 지문 (관측) | 원인 | 담당 | 비고 |
 |---|---|---|---|
 | `sec_check_download: 7` / 다운로드 모드 | `boot_para` 위치, oem digest 비교, 쓰기 상태 미정리 | `fixer-bootflow` | 이름 `download_mode_entry` 는 이미 등록됨 |
-| 커널 tick 없음, idle 영구 | GIC redistributor 프레임 불일치 (CPU 생성 순서) | `fixer-el3` | 계층은 **build** (머신 재생성) |
+| 커널 tick 없음, idle 영구 | GIC redistributor 프레임 불일치 (CPU 생성 순서) | **담당 fixer 없음** (build 계층, 이름 `gic_redistributor_order`) | supervisor 가 머신 재생성으로 라우팅. 정본 관례(build 계층 행은 fixer 를 두지 않는다)와 `registry.yaml` 의 `build_layer` 에 맞췄다 |
 | `kernel BUG at sspm_ipi_timeout_cb` | 코프로세서(SSPM) 펌웨어 없음 | `fixer-kernel` | **패치 전에 AP tar 에 코프로세서 이미지가 있는지 확인** (키트는 있는데 "없다"고 오판) |
 | `Attempted to kill init` + `partition(s) not found` | mmc 파티션 열거 실패 | `fixer-storage` | |
 | `mmcblk0 … 0 B`, `not write group aligned`, `PIO Data Timeout` | §8 | `fixer-storage` | `handles` 에 `msdc_dma_rerun`, `msdc_basic_len`, `msdc_write_lost`, `emmc_36bit_addr`, `emmc_wp_group` 추가 |
 | 무작위 Oops (해제된 메모리를 덮음) | DMA 중복 실행 | `fixer-storage` | 증상 패치 금지 |
 | `Software Watchdog Timer expired` | softdog (사용자 공간 ping 주체 없음) | `fixer-kernel` | |
-| 점프 직후 리셋 (`0x10007514` 접근 후 정지) | **가설**, 원인 미확정 | 미정 | [goals-observation](goals-observation.md) §12-1 |
+| 점프 직후 리셋 (`0x10007514` 접근 후 정지) | **가설**, 원인 미확정 | 미정 (이름 `guest_reset_after_jump`, `registry.yaml` 에 등록하지 않음) | [goals-observation](goals-observation.md) §12-1 |
 
 F3 이후(second-stage init, TEE 서비스)의 정지점은 이번 범위 밖이다 ([goals-observation](goals-observation.md) D5).
 

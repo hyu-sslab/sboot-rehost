@@ -21,6 +21,8 @@ eMMC 부팅 매체를 어떻게 판정하고 합성하는가. 현행 `build_lu.p
 | 2 | DTB `msdc@… bus-width`, 부트로더가 읽는 파티션 표 | 정적 근거 |
 | 3 | DTB `ufshci` 노드 | **단독 근거가 될 수 없다.** SoC 공용 노드일 뿐 호스트가 생성되지 않을 수 있다. 커널 로그 `Null ufs_mtk_hba` |
 
+구현 메모: 순위 2 의 DTB 근거는 `mmc`/`msdc` 노드에 `bus-width` 만 있다고 eMMC 로 세지 않는다. **eMMC 표지**(`bus-width` 8, `non-removable` 또는 `no-sd`)가 있고 비활성이 아닐 때만 센다. 실제 LK DTB 의 `msdc1`(`bus-width` 4, `cd-gpios`, `mmc-hs200` 속성)은 SD 슬롯 후보라 아무 근거도 아니다. UFS 노드는 `status = okay` 가 명시되고 eMMC 표지 노드가 없을 때만 낮은 신뢰의 근거다 (실제 DTB 의 `ufshci` 에는 `status` 가 없어 아무것도 정하지 못했다). 순위 1 아래에 부트로더의 부트 장치 줄(`androidboot.boot_devices=…mmc|ufs`)을 중간 신뢰로 더했다. 모두 `scripts/detect_medium.py` 이고 못 정하면 `unknown` 이다.
+
 키트는 `ufshci` 노드를 보고 UFS HCI 를 먼저 만들었다가 정지점이 바뀌지 않아 되돌렸다. 프로필의 `hci_kind: ufs` 고정(`mediatek.yaml:82` 근처)을 판정 규칙으로 바꾼다 ([stage-map](stage-map.md) §4).
 
 ## 3. 매니페스트 확장
@@ -33,6 +35,7 @@ eMMC 부팅 매체를 어떻게 판정하고 합성하는가. 현행 `build_lu.p
 | `zero` | 0 채움 | `misc`, `metadata`, `persistent`, `efs`, `seccfg`, `proinfo`, `nvram`, `frp` 등 LK 가 이름만 확인하는 파티션 | 아니오 |
 | `synthesized` | 우리가 만든 구조 | GPT, PIT, `boot_para`, 포맷된 userdata(ext4) | **아니오** |
 | `forged` | 위조 | `prism`/`optics` 의 AVB 체인 푸터 | **아니오** |
+| `modified` | 펌웨어 바이트를 우리가 고쳤다 (§5 규칙 3) | F3 이상의 vendor 이미지 수정 | **예** (우회 장부에 종류 `I`, 검증 우회 보고의 신호) |
 
 - 참조 집합에서 `synthesized`/`forged` 를 빼는 이유: 우리가 만든 바이트가 "펌웨어에 있는 문자열"의 근거가 되면 게이트 2 가 자기 자신을 확인한다. 합성 매체가 128 MB 미만이면 현행 `firmware_images()` 가 참조 집합에 넣는다 ([verification](verification.md) §4).
 - 추가 필드: `lba`(고정 위치. `boot_para` 가 필요), `size`, `vendor`(예: `samsung` — PIT 는 Samsung 의 Odin 표다).
@@ -98,3 +101,18 @@ eMMC 부팅 매체를 어떻게 판정하고 합성하는가. 현행 `build_lu.p
 | `sparse_super_gpt` | sparse super 를 GPT 로 오인 | 이미 있음 (`fixer-storage`) |
 
 eMMC 컨트롤러(MSDC) 모델의 정지점은 [machine](machine.md) §5 에 있다.
+
+## 9. 구현에서 정해진 것 (0.28.0)
+
+파일은 `scripts/build_lu.py` · `scripts/detect_medium.py` 이고 현황은 [status](status.md) §10 의 P7 이다.
+
+| 항목 | 구현 |
+|---|---|
+| 출력 이름 | 모든 매체에서 `fw/lu0.img` 를 유지한다. `run_full.sh` · 머신 템플릿 · `make_export.sh` 가 그 이름을 찾기 때문이다. "UFS 전용 이름 없음"은 Exynos 기본 이름(`keystorage` · `param` · `up_param`)을 eMMC 에서 빼고 결과에 `medium` 을 적는 것으로만 충족했다 |
+| `--medium emmc` | 512 바이트 블록(다른 크기는 거부). 매니페스트가 없으면 위 기본 이름도 쓰지 않으므로 `cmdline_plan.json` 은 `param` 파티션을 가리키는 매니페스트가 있을 때만 기록된다 |
+| 항목 필드 | `kind`(없으면 `firmware`) · `lba`(고정 시작 블록, 뒤로 가면 겹침 오류) · `vendor`(라벨만) · `size`(작은 소스는 0 으로 채우고, 소스가 더 크면 오류 — 펌웨어 바이트는 자르지 않는다). `zero` 는 소스가 필요 없고 `size` 가 없으면 한 블록이며 그 사실을 알린다 |
+| 출처 기록 | 이미지 옆 `lu_provenance.json`: 파티션 이름 → `kind`, 위치와 소스 바이트 수, 우리가 PARAM 에 쓴 커맨드라인의 위치. 같은 이름이 두 번이면 가장 덜 믿는 `kind` 가 이긴다. 같은 폴더에 두 매체를 만들면 마지막 것이 덮는다 |
+| 벤더 구조 | PIT · `boot_para` · 위조 체인은 **만들지 않는다** (훅만 있다). 에이전트가 펌웨어별로 도출해 `synthesized` · `forged` 로 넘긴다. 키트의 `mkemmc.py` 는 재현하지 않았다 |
+| 판정 | `detect_medium.py` 는 로그와 DTB 가 어긋나면(둘 다 초기화) 고르지 않고 `unknown`. QEMU 호스트 줄, 여러 종류를 한꺼번에 적은 줄, 실패·건너뜀 줄, Android `init:` 줄은 세지 않는다 |
+| 연결 | 파이프라인이 Build 전에 DTB 로, 첫 회차 뒤 부트로더 로그로 `detect_medium.py` 를 돌려 `STATIC.md` 에 적고 `build_lu.py --medium` 에 넘긴다. `stage_map.json` 에는 `boot_medium` 블록을 쓰지 않는다 (매체 종류의 자리는 `lu_manifest.json` 의 `medium` 과 `lu_provenance.json`) |
+| 열린 것 | eMMC 컨트롤러 골격 템플릿(`storage_hci.c.tmpl` 은 UFS 전용이라 에이전트가 지식표와 방법만으로 MSDC 모델을 쓴다) ([status](status.md) §11) |

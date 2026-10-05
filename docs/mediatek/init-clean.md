@@ -43,7 +43,7 @@ L4 를 기본 보존하는 이유: 수 시간~수 일 진행한 작업 기록이
 
 | 비교 결과 | 처리 |
 |---|---|
-| 현재 파일 없음 + `~/qemu-build` 있음 | 표지가 없으므로 **지우지 않는다.** "출처 불명의 QEMU 트리가 있습니다" 보고, 새 위치에 재구축 (또는 사용자 확인 후 대체) |
+| 현재 파일 없음 + `~/qemu-build` 있음 | 표지가 없으므로 **지우지 않는다.** "출처 불명의 QEMU 트리가 있습니다" 보고. 구현은 새 위치에 짓지 않고 멈춘다 (§11) |
 | `env_revision` 이 요구보다 낮음 | L2 삭제 → 재구축 |
 | QEMU 버전 불일치 | L2 삭제 → 재구축 |
 | pip 최소 버전 미달 | 해당 모듈만 재설치 |
@@ -118,3 +118,20 @@ L4 를 기본 보존하는 이유: 수 시간~수 일 진행한 작업 기록이
 - Windows 쪽 플러그인 캐시와 `installed_plugins.json` 의 구조가 모든 설치 경로에서 같은지 (macOS 와 Linux 네이티브에서의 `init` 동작)
 - `~/rehost/_traces` 외에 플러그인이 만드는 임시 경로가 더 있는지 전수 조사
 - 이 세션에서 만든 Docker 이미지·볼륨은 플러그인이 만든 환경이 아니므로 이 설계의 대상이 아니다. 현행 `init` 은 Docker 를 모른다 (macOS/컨테이너 지원은 별도 설계)
+
+## 11. 구현에서 정해진 것 (0.28.0)
+
+설계와 다르게 정했거나 설계에 없던 것이다. 파일은 [status](status.md) §10 의 P1 에 있다.
+
+| 항목 | 구현 |
+|---|---|
+| 단계 순서 | §4 는 L2 재구축 뒤에 L3 · L4 를 둔다. 구현은 `clean_env.sh` 한 번으로 L2 삭제 · L3 · L4 를 **먼저** 끝내고 `setup_env.sh`(백그라운드)를 그 뒤에 돌린다. 진행 중인 빌드의 로그(`/tmp/sboot_setup.log`)를 L3 가 지우지 않게 하려는 순서다 |
+| 표지 없는 트리 | 새 위치에 짓지 않는다. `pipeline.js` · `run_full.sh` · `sync_machine.sh` · `patch_qemu_core.py` 가 `~/qemu-build/qemu-10.2.2` 를 하드코딩하고 있어 새 위치로 가면 소비자가 모두 깨지기 때문이다. 기본은 `setup_env.sh` 가 종료코드 4 로 멈춘다. `init --replace-unmarked` 를 주면 그 트리를 **삭제가 아니라** `qemu-10.2.2.unmarked.<시각>` 으로 옮기고 표준 경로에 새로 만든다. 옛 `setup_env.sh` 로 설치한 기존 사용자는 업그레이드 뒤 한 번 이 안내를 본다 |
+| L3 | 기본은 **마지막 수정이 1시간 이전**(`CLEAN_MIN_AGE_SEC`)인 것만 지운다 (실행 중일 수 있는 임시 파일·트레이스 보호). `--clean` 은 나이와 무관하다. QEMU 트리의 머신 복사본은 기본에서 되돌리지 않고 보고만 한다 (되돌리면 이미 빌드된 워크스페이스의 머신이 코어 패치를 잃는다). 되돌림은 Build 시작의 `qemu_tree.sh reset` 의 일이다 |
+| 판정 | `env_revision` 이 요구보다 **높으면** 일치로 본다 (notes 에 기록). QEMU 버전은 정확히 같아야 한다. pip 모듈은 `capstone` 만 필수이고 `meson` · `lz4` · `keystone-engine` 은 optional 이다 (설치돼 있는데 최소 버전 미만이면 문제로 본다). `init` 이 지우는 pip 모듈은 `env.json` 의 `pip_installed`(init 이 설치하기 전에는 없던 것)뿐이다 |
+| 표지 | tarball 의 표지는 트리의 `.sboot_created` 와 별개인 `<tarball>.sboot_created` 이고, `setup_env.sh` 가 직접 내려받았을 때만 만든다 (미리 놓아 둔 tarball 은 지우지 않는다) |
+| `qemu_tree.sh` | `reset` 은 장부가 비어 있으면 tarball 없이도 성공(무동작)한다. 장부에 항목이 있는데 tarball 이 없으면 아무것도 바꾸지 않고 종료코드 2 다. 보조 서브커맨드 `record` 를 더했다 (원본 QEMU 파일이 아니라 Build 가 복사한 파일만 덮는 경로에서 `M`/`A` 를 가르기 위해) |
+| `check_env.sh` | `QEMU` 환경변수로 바이너리를 직접 지정하면 매니페스트 비교를 건너뛰고 `env_manifest.status: skipped` 로 밝힌다. 이 예외를 유지하기로 했다 ([status](status.md) §11-B) |
+| `setup_env.sh` 보강 | 끊긴 빌드를 이어 짓는다(표지 `state=building`), tarball 은 `.part` 로 받아 옮기고, 추출은 임시 폴더에 풀어 이름을 바꾼다. pip 설치 뒤 실제 버전을 다시 읽어 최소 버전을 강제하고 미달이면 종료코드 5, 빌드한 QEMU 가 요구 버전이 아니면 6 으로 멈추며 `env.json` 을 쓰지 않는다 |
+| 보조 인터페이스 | `clean_env.sh --status` · `--layers`, `setup_env.sh --dry-run`. 판정 로직이 세 곳에 복제되지 않게 `check_env.sh` · `setup_env.sh` 가 `clean_env.sh --status` 의 판정을 가져온다 |
+| 열린 것 | Build 시작의 `qemu_tree.sh reset` 호출은 파이프라인 배선이다 ([status](status.md) §11-A A1). 실제 Linux·WSL 의 18분 빌드, GNU tar 는 확인하지 못했다 ([status](status.md) §11-E) |

@@ -107,7 +107,7 @@ MT 부트 체인(AArch32 + AArch64 혼합, 컨테이너 밖 스테이지)을 `st
 | `chain` | "TWO executable stages" | 5단(프리로더 → BL31 → TEEGRIS → LK → 커널)의 **종류**와 `origin` 만 |
 | `container_format` | `vendor_header`, `0x58881688`, 0x200 | + GFH 위치(페이로드 오프셋), `EMMC_BOOT`, 형식 판정은 도출 |
 | `entry_stub.arm32` | "NOT DEFINED" | 벡터 테이블, CP15 `mcr p15,0,rX,c12,c0,0`(VBAR), 모니터 모드 이탈 |
-| `boot_medium.hci_kind` | `ufs` | 판정 규칙: DTB `msdc@… bus-width`, `ufshci` 의 `status`, 부트로더 로그 `[SD0] Initialized, eMMC45` ([boot-medium](boot-medium.md)) |
+| `boot_medium.hci_kind` | `ufs` | 판정 규칙: DTB `msdc@… bus-width`, `ufshci` 의 `status`, 부트로더 로그 `[SD0] Initialized, eMMC45` ([boot-medium](boot-medium.md)). **구현에서는 `stage_map.json` 에 이 블록을 쓰지 않는다.** 판정은 `detect_medium.py` 가 하고 그 결과는 `STATIC.md` 와 `lu_manifest.json` 의 `medium` 에 적히며 `build_lu.py` 가 `lu_provenance.json` 에 옮긴다. 프로필의 `hci_kind` 는 `unknown` 이거나 힌트일 뿐이다 |
 | `surface` | LK 셸/fastboot 도달이 목표 | `none` 허용. 마일스톤 사다리 ([goals-observation](goals-observation.md)) |
 | `package` (신설) | `image_names` | AP/BL 구성품 이름 목록과 용도 (`preloader`, `lk`, `tee`, `dpm`, `param`, `up_param`, `efuse`, `sspm`, `scp`, `mcupm`, `spmfw`, `tzar`, `gz`, `pi_img`) |
 
@@ -127,4 +127,22 @@ MT 부트 체인(AArch32 + AArch64 혼합, 컨테이너 밖 스테이지)을 `st
 |---|---|---|
 | `extract_boot_assets.sh` 폴백이 page size 를 `0x28` 에서 읽음 (규격은 `0x24`) | `:27` | 별도 수정 후보 |
 | `static-analyzer.md` 의 carve 기준(4 MB + S-BOOT 등)이 arm32 기준(512 KB + LK 문자열)과 다름 | `static-analyzer.md:127-134` ↔ `carve_disasm.py:96-109` | 프롬프트가 `--arch arm32` 를 쓰도록 |
-| 프리로더 컨테이너(2 MB)가 arm32 carve 기준을 통과하는지 | — | **미확인** |
+| 프리로더 컨테이너(2 MB)가 arm32 carve 기준을 통과하는지 | — | **문자열 기준으로는 통과하지 못했다.** 실제 4 MiB 프리로더에서 `--arch arm32` 의 LK 토큰 중 `preloader` 하나만 일치해 `is_full: False` 가 나왔다. 통합 단계에서 `carve_check` 가 **이미지 자신의 컨테이너 헤더**(페이로드 크기 필드, 또는 GFH 가 선언한 길이)도 읽도록 했다: 헤더가 확인되고 파일이 선언한 만큼 있으면 `is_full: True`(근거 `컨테이너 헤더`), 헤더가 파일보다 크면 carve 의심 그대로다. 실제 프리로더는 이제 통과한다 |
+
+## 7. 구현에서 정해진 것 (0.28.0)
+
+설계와 다르게 정했거나 설계에 없던 것이다. 파일은 `scripts/stage_map.py` 이고 현황은 [status](status.md) §10 의 P6 이다.
+
+| 항목 | 구현 |
+|---|---|
+| 상태 어휘 | arm32 스테이지의 앵커가 수렴하지 않으면 `state: "unconfirmed"` (`load_base` · `entry_pc` 는 null, 후보 `base.candidates` 와 반려된 앵커 `base.rejected_anchors` 를 사유와 함께 남긴다). `state` 로 거르는 소비자는 이 스테이지를 건너뛴다. **arm64 는 v1 호환을 위해** 후보만 있거나 베이스가 없어도 `state: "exec"` 이고 `confidence: "unconfirmed"` 다 |
+| 종료코드 | 3 은 **진입 시그니처를 하나도 못 찾았을 때만**이다 (GFH 가 선언한 점프, 페이로드 선두의 벡터 테이블, crt0). 시그니처는 찾았으나 앵커가 수렴하지 않으면 0 이다 |
+| 앵커 세기 | §3-3 의 자기재배치 리터럴과 복사 끝 검사는 **한 앵커**다 (복사 끝 − 헤더 페이로드 크기가 192 바이트 이내이고 스텁의 `sub #imm` 이 자기 오프셋 + 8 과 같을 때만 인정). `cross_checked` 는 이것과 다른 앵커(리터럴 풀 착지 또는 GFH 적재 주소 − GFH 페이로드 오프셋)가 같은 값을 가리키고 어긋나는 유효 앵커가 없을 때다. §3-2 예시의 `anchors` 두 문자열은 구현에서는 한 앵커의 두 증거다 |
+| 앵커 약함 | 프리로더의 두 번째 앵커는 crt0 가 점프하는 리터럴이 함수 프롤로그를 가리키는 **`jump_literal` 한 경로**로만 통과한다 (`strength` 에 그렇게 기록). 설계 §3-3 의 `*0x251078 == 0xc00` 값 검사는 이 펌웨어에만 맞아 구현하지 않았다 |
+| 프리로더 진입 | GFH 가 선언한 PC(적재 주소 + 점프 오프셋)는 `0x201000` 이고 그 워드가 0(ARM `andeq`, 사실상 nop)이라, 구현은 앞의 0 워드를 최대 4개 건너뛰어 설계값 `0x201004` 에 맞춘다 (`declared_pc` · `skipped_zero_words` 를 남긴다). 건너뜀은 PC 만 바꾸고 `state` 는 바꾸지 않는다 |
+| 컨테이너 | MTK 헤더(`0x58881688` + 확장 헤더 `0x58891689`), `EMMC_BOOT`(BRLYT 로 페이로드 시작 확인), GFH(`FILE_INFO` 를 페이로드 기준으로 스캔). 인식하지 못하면 `format: "unknown"`, `confidence: "unconfirmed"`. **페이로드 오프셋은 `0x200` 로 가정해 채우지 않는다** — 확정하지 못하면 null |
+| 이름 | 컨테이너 헤더의 이미지 이름(LK 는 `lk`)이 프로필 힌트보다 앞선다. 키워드 적중이 2 미만인 힌트 이름은 버린다 |
+| 호출 단위 | **이미지 하나당 한 번 실행한다.** 첫 이미지는 `--origin container`, 이후는 `--origin medium --partition <이름>`. 각 실행이 스테이지를 0 부터 매기므로 **`stage_map.py --merge <지도>... --out stage_map.json`** 으로 체인 순서에 맞춰 합친다 (번호를 0 부터 다시 매기고 스테이지마다 `image` 를 적을 뿐 다시 도출하지 않는다). BL31 · TEE · 커널(`origin: handoff`)은 도출하지 않는다 |
+| 추가 출력 | 최상위 `schema_version` · `arch_supported` · `container`, 스테이지별 `entry_kind` · `entry_isa` · `partition`, `base.load_base_hex` · `anchor_kinds`. 최상위 `arch` 는 v1 어휘(`arm64` · `arm32`), 스테이지별 `arch` 는 `aarch64` · `aarch32` |
+| 범위 | arm32 스테이지 범위는 페이로드 시작부터 파일 끝까지다 (0xFF·0 꼬리를 자르지 않음). 한 컨테이너 안의 여러 arm32 스테이지, arm32 의 엔트로피 분할(gzip ≠ 암호화 한계), §3-3 g 의 진입 CPU 모드는 **구현하지 않았다** |
+| 확인 범위 | **한 기기의 이미지 둘(LK, 프리로더)** 과 합성 입력. 실제 이미지의 값(LK `0x48200000` · 파일 오프셋 `0x274` 의 리터럴, 프리로더 `0x200910`)은 §5 의 기대값과 일치했다. 헤더 레이아웃은 참조 이미지에서 읽은 것이다 |

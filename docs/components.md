@@ -26,6 +26,10 @@
 | 정지 판정 우선 | `stop=true` 인데 계속 지시가 오면 강제 정지 + 모순 기록 |
 | 정지는 인계 | 정지 직후 `make_resume.py` 호출 |
 | 지시 맥락 보존 | 시작 시 사용자 입력 원문 기록 |
+| 계열 자료 전달 | `family_kit.py` 로 읽어 위임 프롬프트에 `Family knowledge:` · `Runbook:` 주입 |
+| 계열 간 오염 방지 | Build 시작에서 `qemu_tree.sh reset` |
+
+마지막 두 행이 파이프라인에 실제로 배선됐는지는 [MediaTek 구현 현황](mediatek/status.md)의 미결 목록이 정본이다.
 
 ---
 
@@ -33,7 +37,10 @@
 
 | 파일 | 역할 |
 |---|---|
-| `setup_env.sh` | 의존성 설치와 QEMU 10.2.2 빌드. 약 18분이 걸리므로 `init` 이 배경으로 실행한다 |
+| `env_manifest.json` | **요구 환경.** `env_revision` · QEMU 버전 · pip 최소 버전 · 필수 도구. 환경 요구가 바뀔 때만 개정 번호를 올린다 |
+| `setup_env.sh` | 의존성 설치와 **패치 없는 기준(pristine)** QEMU 10.2.2 빌드. 약 18분이 걸리므로 `init` 이 배경으로 실행한다. 만든 트리에 표지를 남기고 `~/.sboot/env.json`(현재 환경)을 쓴다 |
+| `clean_env.sh` | `init` 의 층별 정리(L1 플러그인 · L2 도구 체인 · L3 임시 · L4 워크스페이스). 표지가 있는 것만 지우고, 지운 것의 경로·크기를 JSON 으로 보고한다. `--status` 는 매니페스트 비교만 한다 |
+| `qemu_tree.sh` | QEMU 트리를 pristine 으로 되돌린다 (`reset` · `status` · `record`). 건드린 파일을 `$QEMU_SRC/.sboot_touched` 에 적은 장부(`M` 수정 · `A` 추가)로 원본 tarball 에서 복원한다 |
 | `extract_boot_assets.sh` | 펌웨어 패키지에서 부팅 자산을 꺼낸다 |
 | `wsl_bridge.sh` | 셸이 Windows 면 WSL 로 전환한다 |
 | `py.sh` | 파이썬 스크립트를 일관된 인터프리터로 실행한다 |
@@ -50,7 +57,7 @@
 | `fixer-memory` | 메모리 맵과 주변장치 창 | 가능 |
 | `fixer-el3` | EL3·SMC·PSCI·FP 트랩 | 가능 |
 | `fixer-bootflow` | 체인 제어 흐름, 핸드오프 슬롯, 콘솔 경로 | 가능 |
-| `fixer-secureboot` | 부트로더 자체 서명 검증 (AVB·롤백 인덱스·키 저장소) | 가능 |
+| `fixer-secureboot` | 부트로더 자체 서명 검증 (AVB·롤백 인덱스·키 저장소). 해시가 하드웨어 엔진이면 엔진 모델링 → 라벨 달린 우회 → 정지 순 | 가능 |
 | `fixer-storage` | 스토리지 컨트롤러 모델, UPIU, 매체 구성 | 가능 |
 | `fixer-kernel` | 커널 `.text` 패치, GIC 배선, rootfs 경로 | 가능 |
 | `fixer-general` | 담당이 없을 때만. 범위 무제한 | 가능 |
@@ -69,8 +76,10 @@
 
 | 스크립트 | 역할 |
 |---|---|
-| `stage_map.py` | 스테이지 지도 도출 → `stage_map.json` |
-| `carve_disasm.py` | capstone 래퍼 (디스어셈블·교차참조·엔트리 점수) |
+| `stage_map.py` | 스테이지 지도 도출 → `stage_map.json` (스키마 v2). 이미지마다 한 번 돌리고 `--merge` 로 사슬 순서에 합친다 |
+| `carve_disasm.py` | capstone 래퍼 (디스어셈블·교차참조·엔트리 점수). `--arch arm32` 는 ARM 모드 진입 점수도 낸다. `carve_check` 는 문자열 기준에 더해 컨테이너 헤더가 선언한 크기도 본다 |
+| `detect_medium.py` | 부팅 매체 종류(eMMC · UFS) 판정. 부트로더 로그의 초기화 줄 → DTB 노드 순이고, 못 정하면 `unknown` |
+| `family_kit.py` | 프로필의 `knowledge:` · `runbook:` 을 읽어 계열 자료 목록을 JSON 으로 낸다. PyYAML 없이 정규식으로 읽는다 |
 | `derived_facts.py` | 도출표에 늘어난 줄 수 측정 (자기 신고 방지) |
 | `static_rotate.py` | 도출 기록이 커지면 근거는 보관하고 표는 유지 |
 
@@ -86,8 +95,11 @@
 - **4단계 교차 검증은 생략 불가.** 포인터 포함률만으로 고른 후보는 실측에서 틀렸다
 - BSS 포인터를 파일 오프셋으로 환산해 **제로 패딩 시작 지점에 착지**해야 확정값이다
 - 앵커가 없으면 `candidate` 로 표기하고 확정값으로 쓰지 않는다
-- 아키텍처 시그니처가 없으면 종료코드 3. **"스테이지 없음"이 아니라 "도구 없음"** 이며
-  파이프라인은 `BLOCKED_ARCH` 로 정지한다
+- 진입 시그니처(AArch64 리셋 스텁, arm32 의 GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를
+  못 찾으면 종료코드 3. **"스테이지 없음"이 아니라 "도구가 못 찾음"** 이며 파이프라인은
+  `BLOCKED_ARCH` 로 정지한다
+- 시그니처는 찾았으나 로드 베이스가 독립된 앵커 둘로 수렴하지 않으면 종료코드 0 이고 그
+  스테이지는 `state: unconfirmed` (실행 불가, 후보와 반려된 앵커가 사유와 함께 남는다)
 
 ---
 
@@ -97,22 +109,26 @@
 |---|---|---|
 | `run_round.sh` | 회차 1회 → 관측 문서 1개 | 에이전트가 정지 판정을 조립하지 못하게 |
 | `run_full.sh` | QEMU 실행 → 지문 추출 · 출력 출처 검증 · 실행 실패 판정 | 규칙 7 (매 회차) |
-| `uart_harness.py` | QEMU 외부에서 콘솔 입력 주입 | 입력은 외부에서만 |
-| `trace_filter.py` | QEMU 트레이스를 스트리밍으로 걸러 필요한 부분만 남긴다 (회차당 10 GB → 수 MB) |
+| `uart_harness.py` | QEMU 외부에서 콘솔 입력 주입. `--surface none` 이면 입력 없음, 입력 대기는 `waiting_for_input` 으로 보고 | 입력은 외부에서만 |
+| `memdump_observe.py` | 게스트 RAM 의 커널 로그 링을 모니터 `pmemsave` 로 읽어 병합 (`memdump` 채널). 영역 도출 · 유실 검출 · 리셋 신호 | 모니터는 `pmemsave` 만 |
+| `trace_filter.py` | QEMU 트레이스를 스트리밍으로 걸러 필요한 부분만 남긴다 (회차당 10 GB → 수 MB). 감시 PC 는 스테이지의 `entry_pc` 이고, 명령 줄로 실행된 것과 FAR/ELR 줄에 이름만 나온 것을 따로 센다 |
 | `fingerprint_lib.sh` | 최초 예외 추출 · 콘솔 고유 줄 수 | 재귀 말미가 아니라 원인을 지문으로 |
-| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션) | 파티션 이름은 도출값 |
+| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션). 항목별 `kind`(firmware · zero · synthesized · forged · modified) · `lba` · `vendor`, `--medium emmc\|ufs`. 결과 옆에 `lu_provenance.json` | 파티션 이름은 도출값, 우리가 만든 바이트는 검증 참조에서 제외 |
 
 ### `run_full.sh` 가 하는 일
 
 ```
-① uart_harness.py 로 QEMU 실행 (종료코드 보존)
+① uart_harness.py 로 QEMU 실행 (종료코드 보존). memdump_plan.json 이 있으면 관측기를 함께 띄운다
 ② 실행 성공 판정
 ③ 최초 예외 블록 추출
 ④ 요약 로그 생성
-⑤ 지문 추출 (콘솔 고유 줄 수 포함)
-⑥ 마일스톤 판정 + 출력 출처 검증
+⑤ 지문 추출 (콘솔 고유 줄 수 포함, 커널 채널이 켜져 있으면 커널 지표도)
+⑥ 마일스톤 판정 (토큰의 채널별) + 출력 출처 검증
 ⑦ 타임아웃 프로브 (정체된 정지 상태일 때만 1회)
 ```
+
+계획이 있으면 `console_N.txt` 는 게스트 UART 줄만, QEMU 호스트 줄은 `host_N.txt`, 병합한 커널 로그는
+`kernel_N.log` 로 나뉜다. 호스트 줄은 게스트 증거가 아니다.
 
 QEMU 에 **커널·DTB·initrd 를 넘기지 않는다.** 부트로더 컨테이너와 합성 매체만 붙인다.
 
@@ -122,17 +138,17 @@ QEMU 에 **커널·DTB·initrd 를 넘기지 않는다.** 부트로더 컨테이
 
 | 스크립트 | 역할 |
 |---|---|
-| `purge_cache.sh` | 옛 버전 캐시를 지운다. `init` 의 첫 단계이며, 세션이 옛 버전을 로드 중이면 종료코드 1 로 막는다 |
+| `purge_cache.sh` | 옛 버전 캐시를 지운다. `init` 의 첫 단계(L1)이며, 세션이 옛 버전을 로드 중이면 종료코드 1 로 막는다 |
 | `check_version.sh` | 로드된 플러그인 버전 확인 (첫 게이트) |
-| `check_env.sh` | QEMU, ninja, capstone, dtc, lz4, simg2img, WSL 확인 |
-| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록) + 회차별 스냅샷 |
+| `check_env.sh` | QEMU, ninja, capstone, dtc, lz4, simg2img, WSL 확인 + **환경 매니페스트 비교** (`~/.sboot/env.json` 대 `env_manifest.json`). QEMU 를 환경변수로 직접 지정하면 비교를 건너뛰고 `skipped` 로 보고한다 |
+| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록 4항목) + 회차별 스냅샷. 이번 회차에 새로 쓰거나 고친 기록에 대해 부작용 비움·`(기록 없음)`·메타 어휘·패치 표 행(`/* bypass:<id> */`)과 기록의 일대일 대응을 검사한다 |
 | `revert_change.sh` | 반증된 우회를 해당 회차 변경만 역패치 |
-| `sync_machine.sh` | 워크스페이스 소스를 QEMU 트리에 반영 |
+| `sync_machine.sh` | 워크스페이스 소스를 QEMU 트리에 반영하고, 건드린 경로를 트리 장부(`.sboot_touched`)에 적는다. 사라진 소스는 `qemu_targets.txt` 에서 뺀다 |
 | `check_release.sh` | 버전을 올리지 않은 배포를 막는다. `pre-push` 훅이 호출한다 |
 | `install_git_hooks.sh` | `pre-push` 릴리스 검문을 켠다 |
 | `stop_conditions.py` | 정지 조건 계산 |
 | `patch_kernel.py` | 커널 패치 (사전 이미지 불일치면 적용 거부) |
-| `patch_qemu_core.py` | QEMU 코어 SMC 패치 (멱등) |
+| `patch_qemu_core.py` | QEMU 코어 패치 (멱등). `--family exynos`(SMC 훅 3패치, 기본) · `mediatek`(`cpu.c` 의 `aarch64=false` 거부를 KVM 에만 적용해 TCG 가 AArch32 CPU 를 만들게 함) · `all`. 건드린 파일은 트리 장부에 적는다 |
 
 - `sync_machine.sh` 가 없으면 검문을 통과하고 빌드도 성공하는데 **이전 바이너리를 측정**하게 된다
 - 회차 적용·재생성·general fixer 모두 ninja 앞에 이것을 호출한다
@@ -143,20 +159,30 @@ QEMU 에 **커널·DTB·initrd 를 넘기지 않는다.** 부트로더 컨테이
 
 | 스크립트 | 역할 |
 |---|---|
-| `verify.py` | 게이트 3항 + 참고 지표 측정 → `verdict_script.json` |
+| `verify.py` | 게이트 3항 + 참고 지표 + 검증 우회 보고 측정 → `verdict_script.json` |
+| `verify_gates.py` | 게이트 논리 (C 렉서, 콘솔 읽기, 참조 이미지 집합, 장부 파서). 단위 시험이 가능하도록 `verify.py` 에서 분리 |
+| `verify_prep.py` | 증거 준비: 압축된 커널·램디스크 해제, 큰 파일 조각화, 콘솔 정규화(삭제·치환만, 원본 보존) |
+| `make_negative_image.py` | 음성 시험용 매체 사본 (vbmeta 1비트 훼손). 원본 매체는 건드리지 않는다 |
 | `verify_byte_match.py` | 콘솔 토큰의 파일 오프셋 대조 |
 
-| # | 항목 |
-|---|---|
-| 1 | 체인 실행 트레이스 (스테이지 진입 PC 가 순서대로 + 커널 진입) |
-| 2 | 출력 바이트 대조 |
-| 3 | 소스 반증 |
-| 4 | 검증 양방향 (정상 통과 + 훼손 실패) |
-| 5 | 스토리지 이중 구동 |
-| 6 | 우회 기록 |
+검증이 읽는 **게스트 콘솔 = UART 콘솔 + 메모리 덤프 커널 로그**이고, QEMU 호스트 줄은 걸러 낸다.
+입력은 워크스페이스와 회차에 묶는다.
 
-**게이트 3항을 모두 통과해야 `VERIFIED`.** 2단계에서 verifier 가 재검증하며, 낮추는 것은 자유롭고 올리는 것은
-바이트 수준 증거가 있을 때만이다.
+| # | 구분 | 항목 |
+|---|---|---|
+| 1 | **게이트** | 소스 negative: 실제로 빌드된 머신 소스가 낸 문자열이 게스트 콘솔에 없다 (렉서 기반, UART 송신 한 곳, stdout 쓰기 없음, pstore 영역 참조 없음) |
+| 2 | **게이트** | 출력 출처: 콘솔의 고정 문자열이 펌웨어 이미지 안에 있다 (우리가 만든 파티션·매체는 참조에서 제외, 줄 형태 미발견 목록 보고) |
+| 3 | **게이트** | 입력 출처: 머신이 자기 수신 버퍼를 채우지 않는다 (chardev 콜백 밖 쓰기, 자기 콜백 직접 호출, `pmemsave` 외 모니터 명령 포함) |
+| 4 | 참고 | 체인 PC 트레이스: 스테이지 `entry_pc` 가 순서대로 나타남 + 커널 진입 |
+| 5 | 참고 | 검증 양방향: 정상 통과 + 훼손 매체에서 실패 (`avb_negative.txt`) |
+| 6 | 참고 | 스토리지 이중 구동 (`sda` · `mmcblk` 패턴) |
+| 7 | 참고 | 우회 기록: 4항목 · 부작용 · 패치 표 행 대응 |
+| 보고 | **보고** | **검증 우회 보고** `verify_bypass {count, signals[], status}`. 판정 문구에 병기 |
+
+**게이트 3항을 모두 통과해야 `VERIFIED`.** 검증 우회가 있으면 `VERIFIED (출처 검증 통과) · 검증 우회 N건 ·
+verify_ok: reached_bypassed` 로 쓴다. 2단계에서 verifier 가 재검증하며, 낮추는 것은 자유롭고 올리는 것은
+바이트 수준 증거가 있을 때만이다. `kernel_alive` 가 `memdump` 채널이면 커널 시각과 태스크 접두가 붙은 줄이
+둘 이상 있어야 인정한다.
 
 ---
 
@@ -168,7 +194,7 @@ QEMU 에 **커널·DTB·initrd 를 넘기지 않는다.** 부트로더 컨테이
 | `record.py` | `metrics` · `rounds` · `blockers` · `prompts` · `resolutions` (JSONL) |
 | `make_resume.py` | 정지했을 때 인계 문서인 `RESUME.md` 를 만든다 |
 | `analyze_run.py` | 소요, 비용, 정체 구간, 해결 경위를 `ANALYSIS.md` 와 `analysis.json` 으로 낸다 |
-| `make_export.sh` | 재현 키트 |
+| `make_export.sh` | 재현 키트. `run.sh` 가 합성 매체를 넘기고, `BUNDLE_FIRMWARE=0` 이면 펌웨어 없이 해시 기록(`SHA256SUMS`)만 둔다. `FAMILY` 로 키트 `build.sh` 의 코어 패치 세트를 정한다. `run.sh` 는 회차와 같은 조건(`-accel tcg,thread=single`(혼합 머신), 시간 한도, `-cpu` 없음)으로 돈다 |
 
 - 시각은 반드시 실제 `date` 출력을 쓴다.
 - 사용자 입력은 요약하지 않고 원문 그대로 남긴다.
@@ -182,13 +208,22 @@ QEMU 에 **커널·DTB·initrd 를 넘기지 않는다.** 부트로더 컨테이
 |---|---|
 | `fixers/registry.yaml` | 정지점 → 담당 fixer. `not_firmware` 와 `build_layer` 목록 포함 |
 | `knowledge/faults_unified.md` | 정지점 분류표 (체인 위치별) |
-| `knowledge/faults_storage.md` | 스토리지 컨트롤러 상세 |
+| `knowledge/faults_storage.md` | 스토리지 컨트롤러 상세 (UFS, eMMC(MSDC) 절 포함) |
+| `knowledge/faults_mediatek.md` | MediaTek 계열 정지점 표 |
+| `knowledge/runbook_mediatek.md` | MediaTek 진행 가이드 (단계 순서 · 막힘과 다음 행동 · 금지) |
 | `knowledge/kernel_gates.md` | 커널 보안 게이트 패치 지점 도출 절차 |
-| `profiles/*.yaml` | SoC 탐색 힌트. **값이 아니라 어디를 볼지만 적는다** |
-| `templates/machine_full.c.tmpl` | 통합 머신 템플릿 |
-| `templates/storage_hci.c.tmpl` | 스토리지 컨트롤러 템플릿 |
+| `profiles/*.yaml` | SoC 탐색 힌트. **값이 아니라 어디를 볼지만 적는다.** 계열 자료를 가리키는 평면 키 `knowledge:` · `runbook:` 포함 |
+| `env_manifest.json` | 요구 환경 (`env_revision` · QEMU 버전 · pip 최소 버전) |
+| `templates/machine_full.c.tmpl` | 통합 머신 템플릿 (AArch64 단일 CPU) |
+| `templates/machine_mixed_arch.c.tmpl` | 혼합 아키텍처(AArch32 + AArch64) 체인용 머신 골격. **구조만** 담고 칩 상수는 없다. QEMU 10.2.2 헤더에 대한 컴파일만 확인했고 실행은 없다 |
+| `templates/storage_hci.c.tmpl` | 스토리지 컨트롤러 템플릿 (UFS) |
+| `examples/s921n-exynos2400/` | 폐기된 트랙 1 의 산출물인 Exynos 참조 예제 (**값 차용 금지**) |
+| `examples/a136u-mt6833/` | MediaTek 참조 예제 (수작업 키트의 머신 소스, **값 차용 금지**, 펌웨어 없음). `.gitignore` 의 `!examples/a136u-mt6833` 예외로 추적 대상이다 ([status](mediatek/status.md)) |
 
-**새 정지점은 분류표 한 줄, 새 fixer 는 파일 하나와 등록 몇 줄이다.** 프롬프트는 고치지 않는다.
+**새 정지점은 분류표 한 줄이다.** 계열 전용 표와 진행 가이드는 프로필의 `knowledge:` · `runbook:`
+한 줄로 연결하므로 프롬프트는 고치지 않는다. 담당이 이미 있는 fixer 의 `handles` 를 늘리는 것이면
+`registry.yaml` 만 고친다. **새 fixer 는 파일 하나와 등록 몇 줄이 아니다.** `workflows/pipeline.js` 의
+`KNOWN_FIXERS` 와 `tests/smoke.sh` 의 해당 단언도 함께 고쳐야 한다 (하드코딩).
 
 ### `registry.yaml` 의 세 분류
 
@@ -204,15 +239,19 @@ QEMU 에 **커널·DTB·initrd 를 넘기지 않는다.** 부트로더 컨테이
 
 | 파일 | 내용 |
 |---|---|
-| `INPUT.md` | 입력 슬롯 |
+| `.sboot_version` | 이 워크스페이스를 만든 플러그인 버전 (표지) |
+| `INPUT.md` | 입력 슬롯 (계열 판별 결과와 근거 포함) |
 | `STATIC.md` | 도출 기록 (추가 전용) |
-| `stage_map.json` | 스테이지 지도 |
-| `lu_manifest.json` | 매체 파티션 구성 |
-| `milestone_tokens.txt` | 목표 단계별 관측 문자열 |
+| `stage_map.json` | 스테이지 지도 (스키마 v2) |
+| `lu_manifest.json` | 매체 파티션 구성 (항목별 `kind` · `lba` · `vendor`) |
+| `fw/lu_provenance.json` | 합성 매체의 파티션별 출처 종류 (검증이 참조 집합을 가르는 근거) |
+| `memdump_plan.json` | 메모리 덤프 채널의 영역 (도출, 있을 때만 채널이 켜진다) |
+| `milestone_tokens.txt` | 목표 단계별 관측 문자열 + 채널(`uart` 기본 · `memdump`) |
 | `input_plan.json` | 입력 게이트 패턴 |
 | `fingerprint.json` | 마지막 회차 지문 |
 | `observation.json` | 마지막 회차 관측 문서 |
-| `verdict_script.json` | 게이트 3항 + 참고 지표 측정값 |
+| `07_logs/kernel_N.log` · `host_N.txt` | 병합한 커널 로그(게스트 증거) · QEMU 호스트 줄(증거 아님) |
+| `verdict_script.json` | 게이트 3항 + 참고 지표 + 검증 우회 보고 측정값 |
 | `VERIFICATION.md` | verifier 최종 판정 |
 | `06_machine/bypasses.md` | 우회 기록 |
 | `RESUME.md` | 정지 시 인계 문서 |
