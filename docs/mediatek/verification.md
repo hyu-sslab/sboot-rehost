@@ -56,7 +56,7 @@ MT 에서 `verify.py` 를 어떻게 바꾸는가. 현행 코드는 Exynos·UFS·
 |---|---|
 | 커널 gunzip, 램디스크 해제 | 커널 문자열이 압축되어 있어 raw 검색에 걸리지 않는다. 재현 실행에서 boot.img 의 gzip 커널을 풀어야 배너가 나왔다 |
 | super(LP)에서 system/vendor 추출, capex → 원본 APEX | 콘솔에 나오는 사용자 공간 문자열은 파일시스템 안에 있다 |
-| 큰 파일을 조각으로 평탄화 (키트: 1.2 GB 를 120 MB 조각 11개) | `firmware_images()` 가 최상위 파일, 128 MB 이하만 읽는다 (`verify.py:484-506`) |
+| 큰 파일을 조각으로 평탄화 (키트: 1.2 GB 를 120 MB 조각 11개) | `firmware_images()` 가 최상위 파일, 128 MB 이하만 읽는다 (설계 시점의 `verify.py:484-506`. 지금 한도 `IMAGE_MAX` 는 `verify_gates.py` 에, `firmware_images()` 는 `verify.py` 에 있다) |
 | 콘솔 정규화 R1~R3 | 삭제·치환만, 원본 보존 ([goals-observation](goals-observation.md) §8-3) |
 | 참조 집합에서 `synthesized`·`forged` 제외 | 우리가 만든 바이트가 근거가 되지 않게 ([boot-medium](boot-medium.md) §3) |
 
@@ -103,7 +103,7 @@ MT 에서 `verify.py` 를 어떻게 바꾸는가. 현행 코드는 Exynos·UFS·
 | 6 | 스토리지 이중 구동 | 정규식에 `mmcblk\d+: p\d+` 추가. 결과의 `ufs_controller` 라벨 제거. "같은 모델 위에서 두 드라이버가 구동"이라는 개념은 유효 |
 | 7 | 우회 기록 | 줄 수 외에 **표 행 ↔ 기록 1:1 대응**, "(기록 없음)" 반려 ([bypass-policy](bypass-policy.md) §4) |
 
-그 밖의 입력 결함: 파이프라인이 `--surface`, `--input-token` 을 넘기지만 통합 경로 `verify_full` 은 읽지 않고(읽는 곳은 레거시 `verify_track1`, `verify.py:292-311`), `--verify-ok-token` 은 아예 넘기지 않는다(`pipeline.js:1794-1796`). 그래서 항목 5 는 기본 토큰 `"verify"` 부분문자열에 의존한다.
+그 밖의 입력 결함(설계 시점): 파이프라인이 `--surface`, `--input-token` 을 넘기지만 통합 경로 `verify_full` 은 읽지 않았고(읽는 곳은 옛 `verify_track1`, `verify.py:292-311`), `--verify-ok-token` 은 아예 넘기지 않았다(`pipeline.js:1794-1796`). 그래서 항목 5 는 기본 토큰 `"verify"` 부분문자열에 의존했다. **지금은** `verify_full` 이 `--surface` · `--input-token` 을 게이트 3 에 읽고, 옛 `verify_track1` · `verify_track2` 는 0.29.0 에서 지웠다 ([status](status.md) §6 의 4행 · §10-3).
 
 ## 7. 검증 우회 보고 (신설)
 
@@ -171,7 +171,7 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
 | pstore 보호 | 보호 범위(`--protected-ranges` 또는 `memdump_plan.json`) 안의 **정수 상수가 하나라도 있으면** 실패 (참조일 뿐 쓰기를 입증한 것은 아니다). `base + offset` 처럼 계산된 주소는 못 본다 |
 | 게이트 2 | 통과 기준은 **단어 비율 그대로**다. 줄 형태 비교는 미발견 형태를 `runtime_assembled` · `format_plus_function` · `suspicious` 로 분류해 **보고만** 하고(의심은 ⚠ 표시, 게이트를 내리지 않음) 분류별 상한은 두지 않았다 (roadmap Q4 는 열려 있다). 시간 예산 120초(`--shape-budget`) 안에 비교하지 못한 형태는 `unchecked` 로 센다 |
 | 게이트 3 | 5개 함수 이름 외에 `qemu_chr_be_write`, chardev 콜백 밖(타이머 콜백 포함)의 수신 버퍼 쓰기, 자기 수신 콜백의 직접 호출, 하니스 소스의 `pmemsave` 외 모니터 명령(`stop` · `cont` · `quit` 포함)을 잡는다. `--input-token` 은 통합 경로에서도 읽고, 토큰이 리터럴 전체로 나올 때만 적발한다 |
-| 입력 | `find_console` · `find_trace` 는 mtime 이 아니라 **가장 큰 회차 번호**를 고른다. 레거시 트랙 1·2 도 `~/rehost/_traces` 를 읽지 않아 시험이 `--trace` 를 넘긴다. 읽는 소스는 `qemu_targets.txt` 가 말하는 빌드된 파일이고, 낡은 파일은 이름을 밝힌다 |
+| 입력 | `find_console` · `find_trace` 는 mtime 이 아니라 **가장 큰 회차 번호**를 고른다. `~/rehost/_traces` 를 읽지 않아 시험이 `--trace` 를 넘긴다. 읽는 소스는 `qemu_targets.txt` 가 말하는 빌드된 파일이고, 낡은 파일은 이름을 밝힌다 |
 | 참고 5 | `make_negative_image.py` 가 매체 사본의 vbmeta 파티션(또는 지정한 파티션)의 한 비트를 뒤집는다 (GPT 가 없으면 매니페스트의 `lba`). 돌린 적이 없으면 **"입증하지 못함"** 이고 우회로 세지 않는다 |
 | 참고 7 / `check_change.sh` | 부작용 비움 · `(기록 없음)` · 메타 어휘 · 표 행 대응을 **이번 회차에 새로 쓰거나 고친 기록**에만 적용한다 (스냅샷 때의 사본 `08_docs/.record/pre_ledger.md` 와 비교). 옛 이력 때문에 모든 회차가 반려되지 않게 하려는 것이다. 태그와 중복 `#id` 검사는 전체에 적용한다. **기록이 한 건도 없는 장부가 전에는 통과했다**(`count_field` 가 `0\n0` 을 냈다) — 이제 반려한다 |
 | 검증 우회 신호 | 장부 행은 `대상` · `이유` 의 `avb` · `digest` · `memcmp` · `unlock` · `verifiedboot` · `sbc` 도 본다 (키트 장부에서 5행). 펌웨어 보안 상태 토큰은 스크립트에 없다: static-analyzer 가 도출하는 `status_tokens.txt` 와 `--status-token` 에서만 오고, 파일이 없으면 찾지 않았다고 보고한다 ([status](status.md) §11-C C11). 건수와 신호는 `verdict_script.json` 의 `verify_bypass {count, signals[], status, hash_engine}` 이고 `verdict_label` 에 `verify_ok: reached_bypassed` 가 들어간다 |

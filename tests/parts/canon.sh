@@ -13,11 +13,25 @@
 cn_has() {   # cn_has <파일> <고정 문자열> -> yes|no
     if grep -qF -- "$2" "$1"; then echo yes; else echo no; fi
 }
+cn_flat_has() {   # cn_flat_has <파일> <고정 문자열> -> yes|no. 줄바꿈을 공백 하나로 접은 뒤 찾는다 (문서가 줄을 접는 자리에 시험이 묶이지 않는다)
+    if tr '\n' ' ' < "$1" | tr -s ' ' | grep -qF -- "$2"; then echo yes; else echo no; fi
+}
+
+# FIXER_RULES (workflows/pipeline.js): 모든 fixer 프롬프트가 받는 공통 규칙 본문. 그 상수만 tests/pipeline_sim/fixer_rules.js 가 잘라 평가해
+# 낸다 (fixer-*.md 에는 이제 그 문구가 없다). node 가 없으면 이 문구 시험은 건너뛴다 (시험 하나는 그대로 한 건으로 센다).
+cn_fixer_rules() {   # -> 한 줄로 합친 FIXER_RULES (없으면 빈 문자열)
+    command -v node >/dev/null 2>&1 || return 0
+    node "$REPO/tests/pipeline_sim/fixer_rules.js" "$REPO" 2>/dev/null | tr '\n' ' ' | tr -s ' '
+}
+cn_fr_chk() {   # cn_fr_chk <설명> <고정 문자열>   (FRT 는 cn_main 이 채운다)
+    if ! command -v node >/dev/null 2>&1; then ok "SKIP node 가 없어 건너뜀: $1"; return 0; fi
+    case "$FRT" in *"$2"*) chk "$1" "yes" "yes" ;; *) chk "$1" "no" "yes" ;; esac
+}
 
 cn_main() {
     # smoke.sh 가 이 파일을 source 하므로 변수를 지역으로 둔다 (다른 절의 변수를 덮지 않는다)
     local CN PV MV FIRST DESC MDESC C28 CM EX ST SS FS FU RM CP O2 O5 EMD NDOC MISS WS K0 K1 K2 RUN1 R_NONE RC_NONE R_OK R_BAD RC_BAD R_SKIP H1 H2 sk f b n sc v
-    local PJ SM SU PA CODE_HAS EXPECT_UNIMPL CN_DOC CN_ADD CN_TOTAL
+    local PJ SM SU PA CODE_HAS EXPECT_UNIMPL CN_DOC CN_ADD CN_TOTAL FRT C29 NEU_N O4 GS FCTX
     CN="$ROOT/canon_t"; rm -rf "$CN"; mkdir -p "$CN"
     export PYTHONDONTWRITEBYTECODE=1
 
@@ -279,6 +293,7 @@ chk "pipeline.js 를 부르는 스킬은 하나"       "$(grep -l 'pipeline.js' 
 hdr "canon 4. fixer-secureboot 와 지식표: 하드웨어 해시 분기"
 
 FS="$REPO/agents/fixer-secureboot.md"
+FRT=$(cn_fixer_rules)
 chk "fixer-secureboot: 해시 계산 위치를 먼저 도출"   "$(cn_has "$FS" '**First decide where the digest is computed.**')" "yes"
 chk "fixer-secureboot: 소프트웨어 해시는 무패치 통과" "$(cn_has "$FS" 'Software hash - the premise that holds')" "yes"
 chk "fixer-secureboot: 하드웨어 해시 절"              "$(cn_has "$FS" 'Hardware hash - the premise that does not hold')" "yes"
@@ -286,11 +301,11 @@ chk "fixer-secureboot: (a) 엔진 모델링"               "$(cn_has "$FS" '(a) 
 chk "fixer-secureboot: (b) 라벨 달린 우회"            "$(cn_has "$FS" '(b) Labelled bypass')" "yes"
 chk "fixer-secureboot: (c) 정지"                      "$(cn_has "$FS" '(c) Stop')" "yes"
 chk "fixer-secureboot: 라벨 규칙을 풀지 않는다"       "$(cn_has "$FS" 'loosen the labelling rule')" "yes"
-chk "fixer-secureboot: 부작용 비움 금지"              "$(cn_has "$FS" 'never `(기록 없음)`')" "yes"
-chk "fixer-secureboot: 패치 표 행 태그"               "$(cn_has "$FS" '/* bypass:<id> */')" "yes"
+cn_fr_chk "fixer-secureboot (공통 규칙 FIXER_RULES): 부작용 비움 금지"  'never `(기록 없음)`'
+cn_fr_chk "fixer-secureboot (공통 규칙 FIXER_RULES): 패치 표 행 태그"   '/* bypass:<id> */'
 chk "fixer-secureboot: 음성 시험은 건드리지 않는다"   "$(cn_has "$FS" 'the negative test stays possible')" "yes"
 chk "fixer-secureboot: 머신이 성공 문자열을 내는 것은 계속 금지" "$(cn_has "$FS" 'the machine printing a success string')" "yes"
-chk "fixer-secureboot: 계열 자료 줄을 읽는다"         "$(cn_has "$FS" 'Family knowledge:')" "yes"
+cn_fr_chk "fixer-secureboot (공통 규칙 FIXER_RULES): 계열 자료 줄을 읽는다" 'Family knowledge:'
 chk "fixer-secureboot: 소프트웨어 해시의 무패치 전제는 그대로 남아 있다" "$(cn_has "$FS" 'So verification is supposed to pass')" "yes"
 chk "fixer-secureboot: 하드웨어 해시 선언은 fixer 의 몫이 아니다" "$(cn_has "$FS" 'You do not get to declare it a hardware hash.')" "yes"
 chk "fixer-secureboot: STATIC.md 의 hash_engine 행을 먼저 읽는다" "$(cn_has "$FS" '**Read STATIC.md first.**')" "yes"
@@ -431,7 +446,7 @@ chk "CHANGELOG 0.28.0: 2차 작업 절" "$(printf '%s\n' "$C28" | grep -c '^### 
 chk "CHANGELOG 0.28.0: 'start 의 도출이 이 개정에 없다' 는 옛 서술이 없다" "$(printf '%s\n' "$C28" | grep -c '이 개정에 들어 있지 않다')" "0"
 chk "CHANGELOG 0.28.0: 전체 smoke 를 최종 점검에서 끝까지 돌렸다고 적고 옛 서술은 없다" "$(printf '%s\n' "$C28" | grep -c '전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다')/$(printf '%s\n' "$C28" | grep -c '2차 작업 뒤에 돌리지 않았다')" "1/0"
 chk "README: 전체 smoke 를 최종 점검에서 돌렸다고 적고 옛 서술은 없다" "$(cn_has "$RM" '전체 `tests/smoke.sh` 를 끝까지 돌려')/$(cn_has "$RM" '2차 작업 뒤에 돌리지 않았다')" "yes/no"
-chk "버전은 올리지 않았다 (0.28.0 미배포): CHANGELOG 의 두 번째 항목은 0.27.0" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 2p | awk '{print $2}')" "0.27.0"
+chk "0.28.0 은 배포되지 않았다: CHANGELOG 의 두 번째 항목은 0.28.0, 세 번째는 배포된 0.27.0" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 2,3p | awk '{print $2}' | tr '\n' ' ')" "0.28.0 0.27.0 "
 
 # 설계 폴더의 진행 가이드(docs/mediatek/runbook.md)는 플러그인에 들어가는 본문(knowledge/runbook_mediatek.md)과 같은 단계 번호와
 # 같은 칸을 말한다 (설계 시점에는 S4·S5, S8·S9 를 다르게 나눴다). 제목의 백틱 안 토큰(칸 이름)을 단계별로 비교한다.
@@ -922,6 +937,103 @@ chk "status.md: C16 이 회전이 hash_engine 행을 잃는 결함을 적는다"
 chk "CHANGELOG.md: 2차 작업이 닫지 못해 남긴 것에 C16 이 있다" \
     "$(awk '/2차 작업이 닫지 못해 남긴 것/{f=1} f&&/^$/{exit} f' "$REPO/CHANGELOG.md" | grep -c 'C16')" "1"
 rm -rf "$CN/rot" "$CN/rot.py"
+
+# =============================================================================
+hdr "canon 8c. 중립화와 정리 (0.29.0): 지운 것을 문서가 더 이상 가리키지 않고, 정본이 한 기기의 값을 일반 정의로 적지 않는다"
+
+# 0.28.0 은 배포되지 않았고 0.29.0 이 그 작업을 처음 담는다. 문서가 그렇게 말하고, 이 정리가 지운 것(옛 --track 흐름 ·
+# verify_byte_match.py · docs/bootchain-feasibility.md)을 아무 문서도 가리키지 않는다. 정본은 한 부트로더의 점프 문자열과
+# 한 벤더의 성분 이름을 일반 정의처럼 적지 않는다. 문서가 말하는 새 동작은 코드의 표식과 같이 본다.
+C29=$(awk '/^## 0\.29\.0 /{f=1;next} /^## /{f=0} f' "$REPO/CHANGELOG.md")
+chk "CHANGELOG 0.29.0: 0.28.0 은 배포되지 않았다고 적는다" "$(printf '%s\n' "$C29" | grep -c '0\.28\.0 은 배포되지 않았다')" "1"
+chk "CHANGELOG 0.29.0: 동작이 달라지는 곳 절" "$(printf '%s\n' "$C29" | grep -c '^### 동작이 달라지는 곳')" "1"
+chk "CHANGELOG 0.29.0: 열어 둔 것 절" "$(printf '%s\n' "$C29" | grep -c '^### 열어 둔 것')" "1"
+chk "CHANGELOG 0.29.0: 확인하지 못한 것 절" "$(printf '%s\n' "$C29" | grep -c '^### 확인하지 못한 것')" "1"
+chk "CHANGELOG 0.29.0: 실제 QEMU 종단 실행을 주장하지 않는다" "$(printf '%s\n' "$C29" | grep -c '종단 실행에 성공')" "0"
+chk "CHANGELOG 0.29.0: 전체 smoke 를 이 항목을 쓸 때 돌리지 않았다고 적는다" "$(printf '%s\n' "$C29" | grep -c '전체 `tests/smoke.sh` 는 이 항목을 쓸 때 돌리지 않았다')" "1"
+chk "docs/bootchain-feasibility.md 는 지웠다" "$([ -e "$REPO/docs/bootchain-feasibility.md" ] && echo present || echo absent)" "absent"
+NEU_N=$(cat "$REPO/README.md" "$REPO/docs/components.md" "$REPO"/docs/onboarding/*.md "$REPO"/docs/mediatek/*.md | grep -c 'bootchain-feasibility\.md)')
+chk "어느 문서도 지운 bootchain-feasibility.md 로 링크하지 않는다" "$NEU_N" "0"
+chk "components.md: 지운 verify_byte_match.py 행이 없다" "$(cn_has "$CP" 'verify_byte_match')" "no"
+chk "verify_byte_match.py 는 저장소에 없다" "$([ -e "$S/verify_byte_match.py" ] && echo present || echo absent)" "absent"
+chk "docs/mediatek 의 세 문서는 입력 위치로 analyze/ 경로를 적지 않는다 (수작업 키트는 저장소에 없다)" \
+    "$(cat "$REPO/docs/mediatek/README.md" "$REPO/docs/mediatek/family.md" "$REPO/docs/mediatek/roadmap.md" | grep -c 'analyze/')" "0"
+chk "docs/mediatek/README: 수작업 키트가 저장소에 포함되지 않는다고 적는다" "$(cn_has "$REPO/docs/mediatek/README.md" '수작업 키트 (저장소에 포함되지 않는다)')" "yes"
+# status.md 와 roadmap.md 가 이 정리를 적는다 (단일 출처는 status.md)
+chk "status.md: 10-3 절이 있다" "$(grep -c '^### 10-3\. 중립화와 정리 (0\.29\.0)' "$SM")" "1"
+chk "status.md: 0.28.0 은 배포되지 않았다고 적는다" "$(cn_has "$SM" '**0.28.0 은 배포되지 않았다**')" "yes"
+chk "status.md 10-3: 의도적으로 열어 둔 것 (매체 미정의 UFS 기본값)" "$(cn_has "$SM" '매체 종류를 정하지 못했을 때의 UFS 기본값')" "yes"
+chk "status.md 10-3: 의도적으로 열어 둔 것 (패치 세트 이름 exynos)" "$(cn_has "$SM" '`patch_qemu_core.py` 의 세트 이름이 `exynos`')" "yes"
+chk "status.md 10-3: 의도적으로 열어 둔 것 (정지와 회차 한계의 인계 중복)" "$(cn_has "$SM" '인계 블록이 `pipeline.js` 에 둘로 중복')" "yes"
+chk "status.md 10-3: 의도적으로 열어 둔 것 (닮았으나 시험이 고정한 분석가 프롬프트)" "$(cn_has "$SM" '분석가 프롬프트(초기 · 에스컬레이션 · 회전)가 서로 닮았으나')" "yes"
+chk "roadmap: 정리가 새 단계가 아니고 상태는 status 가 정본이라고 적는다" "$(cn_has "$REPO/docs/mediatek/roadmap.md" '[status](status.md) §10-3 이 정본이다')" "yes"
+# 정본: 한 기기의 값을 일반 정의로 적지 않는다
+chk "정본 §3: kernel_entry 는 부트로더가 자기 점프 줄을 낸 것 (한 부트로더의 문자열이 아니다)" "$(cn_has "$CM" '**자기 커널 점프 줄**')/$(cn_has "$CM" 'Starting kernel')" "yes/no"
+chk "정본: 한 벤더의 성분 이름(ldfw · tzsw · ACPM)이 없다" "$(grep -c -E 'ldfw|tzsw|ACPM' "$CM")" "0"
+chk "README · 온보딩 · start 스킬: kernel_entry 를 한 부트로더의 문자열로 적지 않는다" \
+    "$(cat "$RM" "$REPO/docs/onboarding/01-rehosting-overview.md" "$REPO/docs/onboarding/02-unified-chain.md" "$REPO/skills/start/SKILL.md" | grep -c 'Starting kernel')" "0"
+chk "정본 §3: param 폴백은 --family exynos 일 때만이고 옛 서술이 없다" "$(cn_has "$CM" '**`build_lu.py` 에 `--family exynos`')/$(cn_has "$CM" '거기에 쓰되 그 이름은 추측이라')" "yes/no"
+chk "정본 §3: 표면 칸의 내장 배너가 없고 surface_not_credited 가 이유를 말한다" "$(cn_has "$CM" '`surface_not_credited`')" "yes"
+chk "정본 §3: 도출된 입력 계획이 없으면 인터럽트 패턴도 없다 (기본 연타 수 없음)" "$(cn_has "$CM" '기본 연타 수는 없다')" "yes"
+chk "정본 §10: BLOCKED_CARVE 는 false 일 때만, null 은 기록하고 계속" "$(cn_has "$CM" '는 carve 판정이 `false` 일 때만 선다')/$(cn_has "$CM" 'carve undetermined')" "yes/yes"
+chk "정본 §4: 공유 규칙은 FIXER_RULES 한 곳" "$(cn_has "$CM" '상수 `FIXER_RULES` 하나에 있고')" "yes"
+chk "정본 §4: 일반 fixer 의 변경도 check_change.sh 를 통과해야 센다" "$(cn_has "$CM" '그 변경도 `check_change.sh` 를 통과해야 센다')" "yes"
+chk "정본 §4 스크립트 표: build_lu.py 와 carve_disasm.py 가 --family 를 말한다" \
+    "$(grep '^| `build_lu.py` |' "$CM" | grep -c -- '--family')/$(grep '^| `carve_disasm.py` |' "$CM" | grep -c -- '--family')" "1/1"
+chk "components.md: build_lu.py · carve_disasm.py · uart_harness.py 행이 새 동작을 말한다" \
+    "$(grep '^| `build_lu.py` |' "$CP" | grep -c -- '--family')/$(grep '^| `carve_disasm.py` |' "$CP" | grep -c 'is_full: null')/$(grep '^| `uart_harness.py` |' "$CP" | grep -c 'absent')" "1/1/1"
+chk "components.md: FIXER_RULES 와 일반 fixer 의 검문" "$(cn_has "$CP" '상수 `FIXER_RULES` 하나에 있고')/$(cn_has "$CP" '`check_change.sh` 를 통과해야 센다')" "yes/yes"
+chk "onboarding 02: 옛 '도출 실패 시 기본값을 쓰고' 가 없다" "$(cn_has "$O2" '도출 실패 시 기본값을 쓰고')" "no"
+# 일반 fixer 의 범위 (사용자의 결정, 2026-10-06). 담당 fixer 가 모든 정지점에 있지 않아서 쓰는 마지막 수단이라, 하나의 일관된 메커니즘이면
+# 여러 곳 · 여러 파일을 한 회차에 고친다. 파이프라인이 그에게만 CHANGE_SCOPE=general 을 주고, 그 범위에서 check_change.sh 는 소스 파일 하나 검사와
+# MAX_HUNKS 검사만 건너뛴다. 나머지 검사는 전문가와 같다. 문서가 이 범위를 같은 말로 하고, 옛 "전문가와 같은 검문" 서술이 남지 않으며, 코드가 그대로다.
+O4="$REPO/docs/onboarding/04-loop-and-honesty.md"
+GS='소스 파일 하나 검사와 `MAX_HUNKS` 검사만 건너뛴다'
+chk "정본 §4: fixer-general 행이 한 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차라고 적는다" "$(cn_has "$CM" '하나의 일관된 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차에 처리한다')" "yes"
+chk "정본 §4: 범위는 CHANGE_SCOPE=general 이고 건너뛰는 것은 파일 · hunk 검사 둘뿐이다" "$(cn_flat_has "$CM" "\`CHANGE_SCOPE=general\` 을 주고, 그 범위에서 \`check_change.sh\` 는 **소스 파일 하나 검사와 \`MAX_HUNKS\` 검사만 건너뛴다.**")" "yes"
+chk "정본 §4: 나머지 검사(변경 없음 · 4항목 · 쓸 수 있는 기록 · 표 행 대응 · hash_engine 행)는 전문가와 똑같이 묶는다" "$(cn_flat_has "$CM" '나머지(변경 없음 · 우회 기록 4항목 · 쓸 수 있는 기록 · 패치 표 행 대응 · 표지 `F` 해시 우회의 `hash_engine` 행)는 전문가와 똑같이 묶는다')" "yes"
+chk "정본 §4: 한 메커니즘인지는 기계가 세지 못한다고 적는다 (프롬프트로만 집행)" "$(cn_flat_has "$CM" '그 변경이 정말 한 메커니즘인지는 기계가 세지 못하고')" "yes"
+chk "정본 §4 스크립트 표: check_change.sh 행이 전문가의 한계와 CHANGE_SCOPE=general 을 말한다" "$(grep '^| `check_change.sh` |' "$CM" | grep -c 'CHANGE_SCOPE=general')/$(grep '^| `check_change.sh` |' "$CM" | grep -c 'MAX_HUNKS')" "1/1"
+chk "정본 §16: 일반 fixer 는 한 메커니즘이면 여러 곳 · 여러 파일에 걸쳐도 변경 1건이고 파일 · hunk 수는 전문가의 한계다" "$(cn_flat_has "$CM" '마지막 수단 `fixer-general` 은 **하나의 일관된 메커니즘**이 여러 곳 · 여러 파일에 걸쳐도 변경 1건이다')/$(cn_flat_has "$CM" '파일 수와 hunk 수는 전문가의 한계이고 이 fixer 에는 적용하지 않는다')" "yes/yes"
+chk "정본 §16: 전문가의 변경 1건은 소스 파일 하나 · MAX_HUNKS 이내다" "$(cn_flat_has "$CM" '전문가 fixer 의 변경 1건은 소스 파일 하나 · `MAX_HUNKS`(기본 3) hunk 이내이고')" "yes"
+chk "components.md: fixer-general 행 · 문단 · check_change.sh 행이 같은 범위를 말한다" "$(grep '^| `fixer-general` |' "$CP" | grep -c '하나의 일관된 메커니즘')/$(cn_flat_has "$CP" "$GS")/$(grep '^| `check_change.sh` |' "$CP" | grep -c 'CHANGE_SCOPE=general')" "1/yes/1"
+chk "onboarding 04: 일반 fixer 의 범위와 검문이 같은 것을 말한다" "$(cn_flat_has "$O4" '그에게만 `CHANGE_SCOPE=general` 을 주고, 그 범위에서 검문은 소스 파일 하나 검사와 `MAX_HUNKS`(기본 3) 검사만 건너뛴다')" "yes"
+chk "README: 회차당 변경 1건과 일반 fixer 의 범위" "$(cn_flat_has "$RM" '`CHANGE_SCOPE=general`: 파일 · hunk 검사만 건너뛰고 우회 기록 검사는 전문가와 같다')" "yes"
+chk "status.md 10-3: 일반 fixer 의 검문 행이 범위를 적고 L14 가 기계가 세지 않는 것을 적는다" "$(cn_flat_has "$SM" "**$GS.**")/$(grep -c '^| L14 |' "$SM")" "yes/1"
+chk "roadmap · runbook(설계) · bypass-policy: 회차당 변경 1건 서술이 일반 fixer 의 범위를 적는다" "$(cn_flat_has "$REPO/docs/mediatek/roadmap.md" '`fixer-general` 의 범위')/$(grep -c 'CHANGE_SCOPE=general' "$REPO/docs/mediatek/runbook.md")/$(grep -c 'CHANGE_SCOPE=general' "$REPO/docs/mediatek/bypass-policy.md")" "yes/1/1"
+chk "CHANGELOG 0.29.0: fixer-general 행이 사용자의 결정과 범위를 적는다" "$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -cF -- "$GS")/$(printf '%s\n' "$C29" | grep -c '사용자의 결정, 2026-10-06')" "1/1"
+chk "옛 서술(일반 fixer 도 전문가와 같은 검문)이 어느 문서에도 남지 않았다" \
+    "$(cat "$CM" "$RM" "$CP" "$O4" "$SM" | tr '\n' ' ' | tr -s ' ' | grep -o -e '그 변경도 전문가의 것과 같이 `check_change.sh`' -e '그 변경도 전문가와 같이 `check_change.sh`' -e '같은 검문(`check_change.sh`)을 통과해야 센다' | wc -l | tr -d ' ')" "0"
+# 코드: 범위가 건너뛰는 것은 두 검사뿐이고 기록 검사는 범위를 보지 않는다. 파이프라인은 일반 fixer 에게만 범위를 준다
+chk "코드: check_change.sh 는 CHANGE_SCOPE=general 에서 파일 수 · hunk 수 검사만 건너뛴다" \
+    "$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$changed_files" -gt 1 ]')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$total_hunks" -gt "$MAX_HUNKS" ]')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$bypass_ok"')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$LEDGER_ISSUES"')" "yes/yes/no/no"
+chk "코드: pipeline.js 는 CHANGE_SCOPE=general 을 fixer-general 에게만 준다" "$(cn_has "$REPO/workflows/pipeline.js" "c.fixer === GENERAL_FIXER ? 'CHANGE_SCOPE=general ' : ''")" "yes"
+# "동작이 달라지는 곳" 표는 알고 있는 예외의 목록이다. 계열이 주어졌을 때 실행이 하는 일이 같다는 말의 예외를 표가 "전부"라고 적지 않고,
+# 검토가 표 밖에서 찾은 두 차이(일반 fixer 의 빌드 실패 판정 · fixer 프롬프트의 구성)를 CHANGELOG 와 status.md 가 같이 적으며, 코드가 그 서술대로다.
+chk "CHANGELOG 0.29.0: 표가 예외의 전부라고 적지 않고 알고 있는 예외의 목록이라고 적는다" \
+    "$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -c '예외의 전부다')/$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -c '알고 있는 예외의 목록이지 완전하다는 보증이 아니다')" "0/1"
+chk "CHANGELOG 0.29.0: 표에 일반 fixer 의 빌드 실패 판정 행이 있고 측정이 권위라고 적는다" \
+    "$(printf '%s\n' "$C29" | grep '^| 일반 fixer 의 빌드 실패 판정 |' | grep -c '측정이 권위다')/$(printf '%s\n' "$C29" | grep '^| 일반 fixer 의 빌드 실패 판정 |' | grep -c 'fixer 가 자기 빌드를 실패라고 보고해도 정지하지 않는다')" "1/1"
+chk "CHANGELOG 0.29.0: 표에 fixer 프롬프트의 구성 행이 있고 더해진 줄 · 빠진 줄 · 일반 fixer 가 새로 받는 줄을 적는다" \
+    "$(printf '%s\n' "$C29" | grep '^| fixer 프롬프트의 구성 |' | grep -c 'Console')/$(printf '%s\n' "$C29" | grep '^| fixer 프롬프트의 구성 |' | grep -c 'Originating exception block')/$(printf '%s\n' "$C29" | grep '^| fixer 프롬프트의 구성 |' | grep -c 'suspect_prior_bypass')" "1/1/1"
+chk "CHANGELOG 0.29.0: 확인하지 못한 것이 표가 프롬프트 · 분기의 전수 대조가 아니라고 적는다" \
+    "$(printf '%s\n' "$C29" | grep -c '^- \*\*"동작이 달라지는 곳" 은 알고 있는 차이의 목록이다')" "1"
+chk "status.md 10-3: 표가 알고 있는 것의 목록이지 완전하다는 보증이 아니라고 적고 옛 '바뀐 곳은 표에 적었다' 단정이 없다" \
+    "$(cn_flat_has "$SM" '그 열은 알고 있는 것의 목록이지 완전하다는 보증이 아니다')/$(cn_flat_has "$SM" '바꾸지 않았고**, 바뀐 곳은 아래 표')" "yes/no"
+chk "status.md 10-3: 일반 fixer 의 빌드 실패 판정 행과 fixer 프롬프트의 구성 행이 있다" \
+    "$(grep '^| 일반 fixer 의 빌드 실패 판정 |' "$SM" | grep -c 'applyChange')/$(grep '^| fixer 프롬프트의 구성 |' "$SM" | grep -c 'fixerContext')" "1/1"
+chk "status.md 10-3: 두 행이 계열과 무관하게 달라진다고 적고 프롬프트 행은 효과를 측정하지 않았다고 적는다" \
+    "$(grep '^| 일반 fixer 의 빌드 실패 판정 |' "$SM" | grep -c '계열과 무관하게 달라진다')/$(grep '^| fixer 프롬프트의 구성 |' "$SM" | grep -c '계열과 무관하게 달라진다')/$(grep '^| fixer 프롬프트의 구성 |' "$SM" | grep -c '그 효과는 측정하지 않았다')" "1/1/1"
+chk "코드: 일반 fixer 의 빌드 실패는 측정이 권위다 (측정이 true 이면 fixer 의 false 로 정지하지 않는다)" \
+    "$(cn_has "$REPO/workflows/pipeline.js" "(applied && applied.build_ok === false) || (c.builtOk === false && applied?.build_ok !== true)")" "yes"
+# 분류기 · 분석가 프롬프트는 그 줄을 그대로 가진다. 빠진 것은 fixer 가 받는 맥락(fixerContext)뿐이다.
+FCTX=$(awk '/^function fixerContext\(/{f=1} f{print} f&&/^}/{exit}' "$REPO/workflows/pipeline.js")
+chk "코드: fixer 맥락(fixerContext)은 Console · Summary · Full trace 를 받고 Originating exception block 줄이 없다" \
+    "$(printf '%s\n' "$FCTX" | grep -cF 'Console: ${obs?.console}')/$(printf '%s\n' "$FCTX" | grep -cF 'Summary: ${obs?.summary}')/$(printf '%s\n' "$FCTX" | grep -cF 'Full trace: ${obs?.trace}')/$(printf '%s\n' "$FCTX" | grep -cF 'Originating exception block')/$(printf '%s\n' "$FCTX" | grep -c 'suspectPriorBypass')" "1/1/1/0/2"
+# 문서가 말하는 새 동작은 코드의 표식과 같다 (코드를 되돌리면 문서가 거짓이 된다)
+chk "코드 표식: warning_family · is_full_note · surface_not_credited · FIXER_RULES · settleGeneral" \
+    "$(cn_has "$S/build_lu.py" 'warning_family')/$(cn_has "$S/carve_disasm.py" 'is_full_note')/$(cn_has "$S/run_full.sh" 'surface_not_credited')/$(cn_has "$REPO/workflows/pipeline.js" 'const FIXER_RULES')/$(cn_has "$REPO/workflows/pipeline.js" 'async function settleGeneral')" \
+    "yes/yes/yes/yes/yes"
 
 # =============================================================================
 hdr "canon 9. 문서가 적은 시험 수는 실제와 같다"

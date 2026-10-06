@@ -54,7 +54,9 @@ bash scripts/py.sh build_lu.py <workdir> --out <workdir>/fw/lu0.img
 - 부트로더는 파티션을 **이름으로** 조회한다. 지어낸 이름은 영원히 찾지 못한다
 - 실패가 한참 뒤 검증 오류나 조용한 다운로드 모드 진입으로 나타난다
 - 이름은 `lu_manifest.json` 에서 온다. static-analyzer 가 부트로더 문자열에서 도출
-- 매니페스트가 없으면 기본 이름을 쓰되 **기본값을 썼다고 결과에 명시**한다
+- 매니페스트가 없으면 기본 레이아웃을 쓰되 **기본값을 썼다고 결과에 명시**한다. 한 벤더의 기본 이름
+  (`keystorage` · `param` · `up_param`)은 `--family exynos` 일 때만 들어가고, 다른 계열(과 eMMC)은 그 이름이
+  없는 중립 레이아웃이다. `--family` 를 생략하면 예전 동작(Exynos 기본값)과 결과의 `warning_family` 다
 
 ### 블록 크기
 
@@ -91,7 +93,8 @@ simg2img system.img system.raw
   이름, 매니페스트와 같은 이름) → `build_lu.py` 가 **그 파티션에** 기록
 - 커맨드라인이 파티션에서 오지 않으면(부트로더에 내장, 부트 이미지 헤더 등) 쓰지 않고
   `warning_cmdline` 으로 이유를 알린다. 계획이 파티션을 말하지 않고 `param` 이라는 파티션이 있으면
-  예전처럼 거기에 쓰되 그 이름이 추측이라 `warning_cmdline_target` 으로 알린다
+  거기에 쓰는 폴백은 `--family exynos` 일 때만 있고(파이프라인이 항상 `--family` 를 넘긴다) 그 이름이
+  추측이라 `warning_cmdline_target` 으로 알린다. 다른 계열에는 벤더 기본 이름도 폴백도 없다
 - **우회가 아니다.** 부트로더 자신의 경로를 쓰고, 문자열은 이미 펌웨어 안에 있다. 어느 파티션인지는
   펌웨어마다 도출한다 (예: Exynos S-Boot 는 PARAM 을 `setup_param_info` → `sbl_set_bootargs` 로
   읽는다. 한 부트로더의 예이지 규칙이 아니다)

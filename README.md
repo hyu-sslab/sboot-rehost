@@ -34,7 +34,7 @@ _inbox/ 에 펌웨어 배치
 | **F2** | 커널이 **실제로 실행** (커널만 낼 수 있는 줄이 관측됨) |
 | **F3** | rootfs 마운트까지 완주 |
 
-- `kernel_entry`: 부트로더가 `Starting kernel...` 출력
+- `kernel_entry`: 부트로더가 자기 커널 점프 줄(부트로더마다 다른 도출값)을 출력
 - `kernel_alive`: 커널이 자기 배너 등을 출력. **F2 는 이것을 요구한다.** UART 가 아니라
   게스트 RAM 의 커널 로그(메모리 덤프 채널)로 관측하는 펌웨어도 있다
 - 입력 표면(셸·fastboot)은 선택 칸이다. 없는 부트로더는 입력 없이 커널까지 간다
@@ -64,6 +64,9 @@ _inbox/ 에 펌웨어 배치
 - 추측 스텁 금지. 특히 적응형 토글은 다른 펌웨어에서 재현되지 않는다
 - 우회는 우회로 표기 (대상 · 이유 · 방법 · 부작용). 부작용을 비우면 무효
 - 도달하지 못한 지점은 그렇게 기록
+- 회차당 변경 1건. 전문가 fixer 의 변경은 소스 파일 하나 · hunk 3개 이내다. 담당이 없는 정지점에 마지막으로 가는
+  `fixer-general` 은 하나의 일관된 메커니즘이면 여러 곳 · 여러 파일을 한 회차에 고친다 (`CHANGE_SCOPE=general`: 파일 · hunk
+  검사만 건너뛰고 우회 기록 검사는 전문가와 같다)
 - 검증 결과 자체는 위조하지 않는다. 예외는 해시를 하드웨어 엔진이 계산하는 펌웨어 하나뿐이고
   **사용자가 아직 승인하지 않은 잠정 예외**다. 도출된 사실(`STATIC.md` 의 `hash_engine`)이 있어야 열리고,
   엔진 모델링이 먼저이며 우회하면 라벨과 건수를 병기한다. 그 행이 있는지와 모양은 `check_change.sh` 가
@@ -79,7 +82,7 @@ _inbox/ 에 펌웨어 배치
 | `BLOCKED_VERSION` | 로드된 플러그인이 최신이 아님 |
 | `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치. `init` 에서는 apt 설치가 필요한데 sudo 가 비밀번호를 요구함 (설치 전에 멈추고 실행할 `apt-get` 줄을 안내) |
 | `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함. 아키텍처 자체는 `--detect-arch` 로 도출하고 `unknown` 을 기본값으로 대신하지 않는다 |
-| `BLOCKED_CARVE` | 컨테이너가 부분 추출 |
+| `BLOCKED_CARVE` | 컨테이너가 부분 추출 (판정이 `false` 일 때만. 기준이 없는 계열은 `null` 이고 정지하지 않는다) |
 | `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 입력 경로 없음 |
 | `BLOCKED_ASSET` | F2 이상인데 파이프라인이 `02_unpacked` 에서 적재한 뒤에도 커널 자산 없음 |
 | `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 (F2 이상에서 분석가가 저장소 드라이버 없음으로 보고) |
@@ -97,10 +100,10 @@ _inbox/ 에 펌웨어 배치
 
 | 항목 | 상태 |
 |---|---|
-| 결정론 계층 (스크립트 · 검문 · 기록) | 동작. 2차 작업 뒤 최종 점검(2026-10-06)에서 전체 `tests/smoke.sh` 를 끝까지 돌려 **2,557개 통과 / 0 실패**였다. 영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행한 값은 합계 2,350개 (`family_kit` 133 · `init_clean` 184 · `integration` 104 · `machine_tmpl` 143 · `medium` 141 · `observe` 187 · `pipeline_family` 556 · `stage_map_arm32` 228 · `verify_gates` 261 · `canon` 413). `tests/uart_harness_test.py` 는 `smoke.sh` 가 부르지 않아 따로 돌렸고 통과했다. **QEMU 로 돌린 시험은 없다** |
-| 파이프라인 배선 | 합성 에이전트로 파이프라인 전체를 돌리고, 파이프라인이 내보내는 셸 명령을 실제 스크립트에 실행하는 시험(`tests/parts/pipeline_family.sh` 556개, 에이전트 대본과 시나리오는 `tests/pipeline_sim/`)으로 확인. **실제 워크플로 런타임 · 실제 LLM · QEMU 로는 돌리지 않았다.** 남은 배선 목록은 [상태 문서](docs/mediatek/status.md) §11 이 정본이다 |
-| 실제 QEMU 실행 | **없음** (0.28.0 의 MediaTek 작업도 QEMU 를 돌리지 않았다) |
-| `machine_full.c.tmpl` · `machine_mixed_arch.c.tmpl` | 더미 값으로 채워 실제 QEMU 10.2.2 헤더에 대해 **오브젝트까지 컴파일만** 확인 (0.28.0). 전체 링크와 QEMU 안에서의 실행은 없다. 앞의 것은 placeholder 35개 |
+| 결정론 계층 (스크립트 · 검문 · 기록) | 동작. 0.28.0 의 2차 작업 뒤 최종 점검(2026-10-06)에서 전체 `tests/smoke.sh` 를 끝까지 돌려 **2,557개 통과 / 0 실패**였다 (0.29.0 정리 전의 값이다. 정리 뒤의 전체 실행은 이 값을 쓸 때 돌리지 않았다). 영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행한 정리 뒤의 값은 합계 2,673개 (`family_kit` 163 · `init_clean` 184 · `integration` 115 · `machine_tmpl` 153 · `medium` 167 · `observe` 205 · `pipeline_family` 696 · `stage_map_arm32` 250 · `verify_gates` 269 · `canon` 471). `tests/uart_harness_test.py` 는 `smoke.sh` 가 부르지 않아 따로 돌렸고 통과했다. **QEMU 로 돌린 시험은 없다** |
+| 파이프라인 배선 | 합성 에이전트로 파이프라인 전체를 돌리고, 파이프라인이 내보내는 셸 명령을 실제 스크립트에 실행하는 시험(`tests/parts/pipeline_family.sh` 696개, 에이전트 대본과 시나리오는 `tests/pipeline_sim/`)으로 확인. **실제 워크플로 런타임 · 실제 LLM · QEMU 로는 돌리지 않았다.** 남은 배선 목록은 [상태 문서](docs/mediatek/status.md) §11 이 정본이다 |
+| 실제 QEMU 실행 | **없음** (0.28.0 의 MediaTek 작업도, 0.29.0 의 정리도 QEMU 를 돌리지 않았다) |
+| `machine_full.c.tmpl` · `machine_mixed_arch.c.tmpl` | 더미 값으로 채워 실제 QEMU 10.2.2 헤더에 대해 **오브젝트까지 컴파일만** 확인 (0.28.0). 전체 링크와 QEMU 안에서의 실행은 없다. 앞의 것은 placeholder 35개. `storage_hci.c.tmpl` 은 스텁 헤더로 **구문만** 검사했고 QEMU 헤더에 대한 컴파일은 하지 않았다 |
 | `build_lu.py` 의 GPT | 재파싱으로만 확인 |
 | 서명 검증 통과 | 사례 없음 (MediaTek 키트는 검증을 우회한 상태로 재현됨) |
 
@@ -126,5 +129,4 @@ _inbox/ 에 펌웨어 배치
 | [온보딩](docs/onboarding/README.md) | 읽는 순서 |
 | [구성 요소](docs/components.md) | 파일별 역할 |
 | [MediaTek 계열 지원 설계](docs/mediatek/README.md) | 설계 12개 문서의 색인. 구현 현황은 [status](docs/mediatek/status.md), 구현 순서는 [roadmap](docs/mediatek/roadmap.md) |
-| [부트체인 실현성](docs/bootchain-feasibility.md) | 0.18.0 시점의 역사 기록 |
 | [변경 이력](CHANGELOG.md) | 버전별 변경 |

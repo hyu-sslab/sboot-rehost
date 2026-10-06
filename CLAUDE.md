@@ -63,8 +63,9 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
   벤더 문자열을 코드에 직접 넣지 않는다. 형식은 `<칸><TAB><토큰>[<TAB><채널>]` 이고 채널은
   `uart`(기본) 또는 `memdump` 다. 두 열짜리 옛 파일은 그대로 읽는다.
 - `super.img` 가 없는 펌웨어는 `super_mounted` 를 목표에 넣지 않는다 (`has_super`).
-- **`kernel_entry` 와 `kernel_alive` 는 다르다.** 앞은 부트로더가 `Starting kernel...` 을
-  찍은 것이고, 뒤는 **커널만 낼 수 있는 줄이 어느 관측 채널에서든 확인된 것**이다.
+- **`kernel_entry` 와 `kernel_alive` 는 다르다.** 앞은 부트로더가 **자기 커널 점프 줄**(부트로더마다
+  다른 도출값이고 `milestone_tokens.txt` 의 `kernel_entry` 토큰이다)을 찍은 것이고, 뒤는
+  **커널만 낼 수 있는 줄이 어느 관측 채널에서든 확인된 것**이다.
   점프 선언만으로 도달로 세면, 커널이 실행되지 않은 실행을 완주로 보고하게 된다.
   - 우선순위: ① 커널 배너(`Linux version`) ② 대체 토큰(예: 커널 메모리 해제 메시지).
     대체 토큰으로 판정하면 기록에 **"배너 미관측"** 을 남긴다.
@@ -76,8 +77,10 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
   이름 붙인 파티션**(`partition`, 또는 `source` 가 파티션 이름 하나일 때 그 이름, 또는 매니페스트의
   `cmdline_partition`)에 UART 조합을 기록한다 — 부트로더 자신의 경로이므로 우회가 아니다.
   커맨드라인이 파티션에서 오지 않으면 쓰지 않고 `warning_cmdline` 으로 알린다. 계획이 파티션을
-  말하지 않을 때 `param` 이라는 파티션이 있으면 거기에 쓰되 그 이름은 추측이라 `warning_cmdline_target` 으로
-  알린다.
+  말하지 않을 때 `param` 이라는 파티션이 있으면 거기에 쓰는 폴백은 **`build_lu.py` 에 `--family exynos`
+  가 주어졌을 때만** 있다. 그 이름은 추측이라 `warning_cmdline_target` 으로 알린다. 다른 계열에는 그 폴백도
+  벤더 기본 파티션 이름도 없다. 파이프라인은 항상 `--family` 를 넘기고, 생략한 호출은 예전 동작(Exynos 기본값)이며
+  결과의 `warning_family` 가 그렇게 알린다.
   커맨드라인이 UART 를 요청하는데도 침묵하는 경우가 관측됐다 (MediaTek 한 기기, 원인
   **미확인**). 그때는 UART 가 아니라 `memdump` 채널로 판정한다.
 - **F1 은 매체 모델 없이 도달 가능하다.** 첫 스테이지는 이전 단계가 남긴 함수 포인터로
@@ -91,6 +94,11 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 **표면 칸은 선택이다.** 도출값이 `none` 이면 사다리에서 빼고 `autoboot` 로 기록한다 —
 입력 없이 커널까지 가는 부트로더가 있다. `BLOCKED_NO_INPUT_PATH` 는 정적 도출에서 서지
 않고, **회차가 입력을 기다리며 멈춘 것이 관측됐는데 입력 경로가 없을 때만** 선다 (§10).
+
+**표면 칸의 관측 문자열과 인터럽트 패턴도 도출값이다.** shell 표면인데 `milestone_tokens.txt` 가 없거나 비어 있으면
+어떤 배너도 그 칸을 정하지 않는다. 도달로 세지 않고 `fingerprint.json` 의 `surface_not_credited` 가 이유를 말한다
+(`run_full.sh` 에 내장 배너가 없다). 도출된 `input_plan.json`(`bytes` 와 `count` 가 둘 다 있는 것)이 없으면
+`uart_harness.py` 는 인터럽트 패턴을 보내지 않고 `source: "absent"` 로 기록한다 — 기본 연타 수는 없다.
 
 ### 칸 상태와 도달 서술
 
@@ -174,7 +182,7 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 | `supervisor` | 라우팅·정지·계층 판정·우회 철회 | 불가 |
 | `fault-classifier` | 로그에서 정지점 이름과 담당 지정. 모르면 `unknown` | 불가 |
 | `fixer-memory` `fixer-el3` `fixer-bootflow` `fixer-secureboot` `fixer-storage` `fixer-kernel` | 담당 정지점을 직접 수정 (회차당 1건) | **가능** |
-| `fixer-general` | 담당이 없을 때만. 범위 무제한 | **가능** |
+| `fixer-general` | 담당이 없을 때만. 범위 무제한 — 하나의 일관된 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차에 처리한다 | **가능** |
 | `verifier` | 스크립트 측정을 2차 재검증 | 불가 (판정 문서만) |
 
 **수정 권한은 fixer 에게만 있다.** 분류하는 쪽과 고치는 쪽이 같으면, 고칠 대상을 만들기
@@ -182,7 +190,20 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 
 `fixer-general` 은 전문가가 전부 반려했을 때만 도달한다. 범위가 무제한이라 "시도할 것이
 없다"는 답이 잘 나오지 않으므로, `stop_conditions.py` 가 **지문을 움직이지 못한 변경은
-시도로 세지 않는다**.
+시도로 세지 않는다**. 그 변경도 `check_change.sh` 를 통과해야 센다 (위반이면 되돌리고 `reverted` 로
+기록한다). 다만 **범위가 다르다.** `fixer-general` 이 있는 이유는 모든 정지점에 담당 fixer 가 있지 않기
+때문이고, 담당이 없는 정지점은 전문가들이 나눠 놓은 곳에 걸쳐 있는 일이 많다. 그래서 **하나의 일관된
+메커니즘**이면 여러 곳 · 여러 파일을 한 회차에 고쳐도 한 건으로 센다. 파이프라인이 `fixer-general` 에게만
+`CHANGE_SCOPE=general` 을 주고, 그 범위에서 `check_change.sh` 는 **소스 파일 하나 검사와 `MAX_HUNKS`
+검사만 건너뛴다.** 나머지(변경 없음 · 우회 기록 4항목 · 쓸 수 있는 기록 · 패치 표 행 대응 · 표지 `F` 해시
+우회의 `hash_engine` 행)는 전문가와 똑같이 묶는다. 고칠 수 있는 범위를 넓혀도 기록하지 않아도 되는 범위는
+넓어지지 않는다. 그 변경이 정말 한 메커니즘인지는 기계가 세지 못하고 `agents/fixer-general.md` 규칙 1 이
+한 문장 설명을 요구할 뿐이다.
+
+모든 fixer 가 공유하는 규칙(회차당 변경 1건 — 무엇이 1건인지는 fixer 마다 다르다 · 추측 스텁 금지 · 우회 기록 · 열린 질문은
+`no_new_change=true` 와 `rationale` 로 답하기)은 `workflows/pipeline.js` 의 상수 `FIXER_RULES` 하나에 있고,
+파이프라인이 모든 fixer 프롬프트(전문가와 `fixer-general`)에 붙인다. `agents/fixer-*.md` 는 그 fixer 만의
+것을 담는다. 반려한 fixer 의 `rationale` 은 다음 static-analyzer 에스컬레이션의 초점으로 간다.
 
 ### 스크립트 (`scripts/`, `workflows/`)
 
@@ -198,16 +219,17 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 | `stage_map.py` | 스테이지 지도 도출 (엔트로피 · 진입 스텁 · 문자열 · 적재 주소). 스키마 v2: 스테이지별 `arch` · `origin` · `entry_pc` · `confidence`. arm32 는 컨테이너 헤더 · GFH · 두 앵커로 도출. 이미지마다 한 번씩 돌리고 `--merge` 로 사슬 순서에 맞춰 합친다. `--detect-arch <경로>` 는 이미지 하나의 아키텍처를 한 줄 JSON(`arch` · `entry_signature` · `basis` · `confidence`)으로 낸다 — 시그니처가 없으면 `unknown` 이 정직한 답이다 |
 | `detect_medium.py` | 부팅 매체 종류(eMMC · UFS)를 부트로더 로그 → DTB 순으로 판정. 못 정하면 `unknown` |
 | `extract_boot_assets.sh` | 커널 부팅 자산(`Image` · DTB · initrd · super)을 `02_unpacked/boot.img` 에서 `fw/` 로 꺼냄. 표준 언팩이라 도출이 아니고, **파이프라인이 Analyze 앞에서 부른다**(F2 이상, 비대화형 · 멱등, 종료코드 0~4 는 스크립트 머리말) |
-| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션). 항목별 `kind` · `lba` · `vendor`, 결과 `lu_provenance.json`. 커맨드라인은 계획이 이름 붙인 파티션에만 쓰고, 매체 종류를 정한 근거가 없으면 `warning_medium` 으로 알린다 (UFS 기본값은 이전 호환이며 조용하지 않다) |
+| `carve_disasm.py` | capstone 래퍼. `carve_check` 의 문자열 · 크기 기준은 `--family` 가 고른다 (기준이 없는 계열이고 컨테이너 헤더 근거도 없으면 `is_full: null`, 거짓이 아니다. 생략하면 예전의 ISA 별 기준) |
+| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션). 항목별 `kind` · `lba` · `vendor`, 결과 `lu_provenance.json`. `--family` 가 `exynos` 일 때만 벤더 기본 레이아웃 이름과 `param` 폴백이 있고 생략하면 예전 동작과 `warning_family`. 커맨드라인은 계획이 이름 붙인 파티션에만 쓰고, 매체 종류를 정한 근거가 없으면 `warning_medium` 으로 알린다 (UFS 기본값은 이전 호환이며 조용하지 않다) |
 | `run_round.sh` | 회차 1회 수행 → 관측 문서 1개 (`observation.json`) |
-| `run_full.sh` | QEMU 실행 → 지문 추출 · 출력 출처 검증 · 실행 실패 판정. 메모리 덤프 계획이 있으면 `REHOST_MEMDUMP_REGION` 을 내보내고 `kernel_task_regex.txt` 를 스캔에 넘긴다. 호스트 줄은 매 회차 `host_N.txt` 로 나눈다 |
-| `uart_harness.py` | QEMU 외부에서 콘솔 입력 주입. `--surface none` 이면 입력을 주지 않고, 콘솔이 조용한데 수신 폴링이 계속 늘면 `waiting_for_input` 을 낸다 |
+| `run_full.sh` | QEMU 실행 → 지문 추출 · 출력 출처 검증 · 실행 실패 판정. 메모리 덤프 계획이 있으면 `REHOST_MEMDUMP_REGION` 을 내보내고 `kernel_task_regex.txt` 를 스캔에 넘긴다. 호스트 줄은 매 회차 `host_N.txt` 로 나눈다. shell 표면에 토큰 파일이 없으면 내장 배너로 판정하지 않고 `surface_not_credited` 를 쓴다 |
+| `uart_harness.py` | QEMU 외부에서 콘솔 입력 주입. 도출된 `input_plan.json` 이 없으면 인터럽트 패턴을 보내지 않고 `source: "absent"`. `--surface none` 이면 입력을 주지 않고, 콘솔이 조용한데 수신 폴링이 계속 늘면 `waiting_for_input` 을 낸다 |
 | `memdump_observe.py` | 게스트 RAM 의 커널 로그를 호스트가 읽어 병합 (`memdump` 채널). 영역 도출 · 유실 검출 · 리셋 신호. `region`(계획 → `<base>:<size>`) · `task-regex`(형식 검사) 보조 명령 |
 | `trace_filter.py` | 트레이스를 스트리밍으로 걸러 필요한 부분만 남김 (10 GB → 수 MB). 진입 PC 는 "본 것"과 "명령 줄로 실행된 것"을 따로 센다 |
 | `fingerprint_lib.sh` | 최초 예외 추출 · 콘솔 고유 줄 수 · 실행 실패 판정 |
 | `sync_machine.sh` | 워크스페이스 소스를 QEMU 트리에 반영. 워크스페이스에서 사라진 소스는 `qemu_targets.txt` 에서 뺀다 |
 | `patch_qemu_core.py` | QEMU 코어 패치 (멱등). 계열별 세트(`--family`)이고 건드린 파일을 트리 장부에 적는다 |
-| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록 4항목·부작용·표 행 대응 + 표지 `F` 해시 우회의 `hash_engine` 행, §11) |
+| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록 4항목·부작용·표 행 대응 + 표지 `F` 해시 우회의 `hash_engine` 행, §11). 전문가의 변경은 소스 파일 하나 · `MAX_HUNKS`(기본 3) hunk 이내여야 한다. `CHANGE_SCOPE=general`(파이프라인이 `fixer-general` 에게만 준다)은 그 둘만 건너뛰고 나머지 검사는 그대로 묶는다 |
 | `check_release.sh` | 버전을 올리지 않은 배포 차단 (`pre-push` 훅이 호출) |
 | `install_git_hooks.sh` | `pre-push` 릴리스 검문 활성화 |
 | `revert_change.sh` | 반증된 우회를 해당 회차 변경만 역패치 |
@@ -234,7 +256,8 @@ pip 최소 버전).
 
 **새 fixer 는 파일 하나와 등록 몇 줄이 아니다.** `registry.yaml` 외에 `workflows/pipeline.js`
 의 `KNOWN_FIXERS` 와 `tests/smoke.sh` 의 해당 단언이 하드코딩되어 있어 함께 고쳐야 한다.
-새 fixer 가 필요해 보이면 먼저 기존 fixer 의 `handles` 로 처리할 수 있는지 본다.
+새 fixer 가 필요해 보이면 먼저 기존 fixer 의 `handles` 로 처리할 수 있는지 본다. 공유 규칙은 `FIXER_RULES`
+에 이미 있으므로 새 fixer 파일에는 그 fixer 만의 것만 쓰고 복사하지 않는다.
 
 ---
 
@@ -378,8 +401,8 @@ QEMU 가 시작조차 못 하면 지문이 전부 0 으로 안정되고, 이는 
 
 ## 9. 계층 — 회차로 고칠 수 없는 것
 
-fixer 는 **이미 있는 머신 소스의 한 곳**을 고친다. 머신이 **무엇을 전제로 생성됐는지**는
-고치지 못한다.
+fixer 는 **이미 있는 머신 소스의 한 곳**을 고친다 (`fixer-general` 은 한 메커니즘이 걸친 여러 곳, §4). 머신이
+**무엇을 전제로 생성됐는지**는 고치지 못한다.
 
 | 계층 | 예 | 고치는 주체 |
 |---|---|---|
@@ -389,8 +412,8 @@ fixer 는 **이미 있는 머신 소스의 한 곳**을 고친다. 머신이 **�
 전제가 틀리면 fixer 는 증상만 처치한다. 벡터 베이스를 손상시키는 명령을 NOP 으로 바꾸는 것은,
 이미지를 잘못된 EL 로 진입시킨 것이 원인일 때 다음 증상을 남겨둘 뿐이다.
 
-효과 없는 변경(변경했으나 지문 불변)이 임계를 넘으면 `needs_layer_review` 가 서고,
-supervisor 는 라우팅 전에 머신 소스와 `stage_map.json` 을 읽어 계층을 판정한다.
+효과 없는 변경(변경했으나 지문 불변. 검문이 되돌린 `fixer-general` 의 변경도 센다)이 임계를 넘으면
+`needs_layer_review` 가 서고, supervisor 는 라우팅 전에 머신 소스와 `stage_map.json` 을 읽어 계층을 판정한다.
 
 **진입 EL 은 스테이지 자신이 정한다.** 진입 스텁이 쓰는 `vbar_el*` 가 그 스테이지가 기대하는
 EL 이다. 어느 쪽으로든 기본값을 두면 조용히 잘못된 EL 로 진입한다.
@@ -414,6 +437,10 @@ EL 이다. 어느 쪽으로든 기본값을 두면 조용히 잘못된 EL 로 �
 | `BLOCKED_TEE` | 시큐어월드 (TEE) | 수동 기록 — 설계상 범위 밖 |
 | `EXHAUSTED` | 시도 소진 | `stop_conditions.py` |
 
+- **`BLOCKED_CARVE`** 는 carve 판정이 `false` 일 때만 선다. 판정은 `true` · `false` · `null` 이고, `null`
+  (`carve_disasm.py --family` 가 가리키는 계열에 문자열 · 크기 기준이 없고 이미지에 컨테이너 헤더 근거도 없을 때)은
+  정지가 아니라 "carve undetermined" 로 이유와 함께 `journal.sh decision` 에 남기고 계속한다. 측정하지 못한 것을
+  부분 추출로 읽으면 못 한 측정 때문에 실행이 막힌다.
 - **`BLOCKED_ARCH`** 는 **아키텍처 자체가 아니라 도출기가 시그니처를 못 찾았을 때만** 선다.
   arm32 라는 이유로 정지하지 않는다. "스테이지가 없다"가 아니라 "도구가 못 찾았다"이고,
   이 구분을 흐리면 도구 결손이 펌웨어 판정으로 둔갑한다. 시그니처는 찾았지만 로드 베이스가
@@ -512,12 +539,12 @@ QEMU 호스트 진단 줄(`qemu-system-…: `)은 게스트 증거가 아니므�
 
 **런타임 조립분(`%d`·`%s` 치환값)은 대조하지 않는다.** 콘솔의 숫자는 펌웨어 안에 없는
 것이 정상이며, 그것을 미발견으로 세면 진짜 콘솔이 실패로 뜬다.
-콘솔은 같은 UART 를 쓰는 **모든 펌웨어 성분**(부트로더·ldfw·tzsw·ACPM·커널)이 함께
+콘솔은 같은 UART 를 쓰는 **모든 펌웨어 성분**(부트로더 · UART 를 같이 쓰는 다른 성분 · 커널)이 함께
 찍으므로, 대조 대상도 `02_unpacked/` 의 성분 전부다. 압축된 커널·램디스크는 풀어서 대조한다
 (`verify_prep.py`).
 
 - **우리가 만든 바이트는 근거가 되지 않는다.** `lu_provenance.json` 에서 `synthesized` ·
-  `forged` 인 파티션과 합성한 매체 이미지(우리가 PARAM 에 쓴 커맨드라인을 담고 있다)는 참조
+  `forged` 인 파티션과 합성한 매체 이미지(계획이 이름 붙인 파티션에 우리가 쓴 커맨드라인을 담고 있다)는 참조
   집합에서 뺀다.
 - 통과 기준은 단어 비율이고, 거기에 **줄 형태 비교의 미발견 목록**(런타임 조립 · 서식+함수명 ·
   의심)을 보고한다. 의심 형태는 표시할 뿐 게이트를 내리지 않는다. 비교하지 못한 형태는
@@ -743,7 +770,7 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
     ├── milestone_tokens.txt     목표 단계별 관측 문자열 + 채널 (도출)
     ├── memdump_plan.json        메모리 덤프 채널의 영역 (도출, 있을 때만)
     ├── kernel_task_regex.txt    커널 줄의 태스크 접두 형식 (도출, 다른 형식일 때만. 첫 비어 있지 않은 줄이 정규식)
-    ├── input_plan.json          입력 게이트 패턴 (도출)
+    ├── input_plan.json          입력 게이트 패턴 (도출. 없으면 하니스는 패턴을 보내지 않는다)
     ├── lu_manifest.json         매체 파티션 구성 (도출)
     ├── stage_rungs.json         칸 → 스테이지 → 진입 PC (파이프라인이 씀. 말이 없는 스테이지의 진입을 실행된 PC 로 인정하는 근거. 첫 스테이지는 머신이 CPU 를 놓은 자리라 제외)
     ├── status_tokens.txt        펌웨어 자신의 보안 상태 문자열 (도출, 검증 우회 보고가 찾는다. 없으면 찾지 않는다)
@@ -770,4 +797,11 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
 | run N | <정지점 신호> | <변경 1건> |
 ```
 
-회차 1건 = 변경 1건 = 1줄. 여러 변경을 묶지 않는다 (`check_change.sh` 가 diff 로 검사).
+회차 1건 = 변경 1건 = 1줄. 여러 변경을 묶지 않는다.
+
+- 전문가 fixer 의 변경 1건은 소스 파일 하나 · `MAX_HUNKS`(기본 3) hunk 이내이고 `check_change.sh` 가 diff 로
+  센다.
+- 마지막 수단 `fixer-general` 은 **하나의 일관된 메커니즘**이 여러 곳 · 여러 파일에 걸쳐도 변경 1건이다
+  (`CHANGE_SCOPE=general`). 파일 수와 hunk 수는 전문가의 한계이고 이 fixer 에는 적용하지 않는다. 서로 다른
+  메커니즘을 한 회차에 묶지 않는 것은 둘 다 같고, 그것을 지키는 것은 diff 가 아니라 fixer 의 규칙이다. PROGRESS.md
+  에는 이때도 한 줄을 쓴다.

@@ -126,7 +126,7 @@ MT 부트 체인(AArch32 + AArch64 혼합, 컨테이너 밖 스테이지)을 `st
 | 항목 | 위치 | 처리 |
 |---|---|---|
 | `extract_boot_assets.sh` 폴백이 page size 를 `0x28` 에서 읽음 (규격은 `0x24`) | `:27` | 별도 수정 후보 |
-| `static-analyzer.md` 의 carve 기준(4 MB + S-BOOT 등)이 arm32 기준(512 KB + LK 문자열)과 다름 | `static-analyzer.md:127-134` ↔ `carve_disasm.py:96-109` | 프롬프트가 `--arch arm32` 를 쓰도록 |
+| `static-analyzer.md` 의 carve 기준(4 MB + S-BOOT 등)이 arm32 기준(512 KB + LK 문자열)과 다름 | `static-analyzer.md:127-134` ↔ `carve_disasm.py:96-109` | 프롬프트가 `--arch arm32` 를 쓰도록 (0.29.0 부터 기준 묶음은 아키텍처가 아니라 `--family` 가 고른다. [status](status.md) §10-3) |
 | 프리로더 컨테이너(2 MB)가 arm32 carve 기준을 통과하는지 | — | **문자열 기준으로는 통과하지 못했다.** 실제 4 MiB 프리로더에서 `--arch arm32` 의 LK 토큰 중 `preloader` 하나만 일치해 `is_full: False` 가 나왔다. 통합 단계에서 `carve_check` 가 **이미지 자신의 컨테이너 헤더**(페이로드 크기 필드, 또는 GFH 가 선언한 길이)도 읽도록 했다: 헤더가 확인되고 파일이 선언한 만큼 있으면 `is_full: True`(근거 `컨테이너 헤더`), 헤더가 파일보다 크면 carve 의심 그대로다. 실제 프리로더는 이제 통과한다 |
 
 ## 7. 구현에서 정해진 것 (0.28.0)

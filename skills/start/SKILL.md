@@ -248,7 +248,7 @@ static-analyzer 가 도출한 표면을 따른다. 선택 인자는 `runtime_rou
 | **F2** (기본) | F1 + `medium_up` · `partitions` · `verify_ok` · `kernel_entry` · **`kernel_alive`** | **커널이 실제로 실행됨** |
 | **F3** | F2 + `userspace` · `partitions_up` (+ `super_mounted`) | rootfs 완주 |
 
-**`kernel_entry` 와 `kernel_alive` 는 다르다.** 앞은 부트로더가 `Starting kernel...` 을
+**`kernel_entry` 와 `kernel_alive` 는 다르다.** 앞은 부트로더가 자기 커널 점프 줄(부트로더마다 다른 도출값)을
 찍은 것이고, 뒤는 **커널만 낼 수 있는 줄이 어느 관측 채널에서든 확인된 것**이다 (배너
 `Linux version` 이 우선이고, 대체 토큰으로 판정하면 "배너 미관측"을 기록한다). **부트로더의
 점프 선언만으로 도달로 세지 않는다.**
@@ -269,8 +269,8 @@ static-analyzer 가 도출한 표면을 따른다. 선택 인자는 `runtime_rou
 나온다.** 이때 침묵은 실패의 증거가 아니다. static-analyzer 가 `cmdline_plan.json` 에
 후보를 도출하고, `build_lu.py` 가 **계획이 이름 붙인 파티션에 UART 조합을 기록**한다. 그 파티션은
 계획의 `partition`, 없으면 `source` 가 파티션 이름 하나뿐일 때 그 이름이고, 계획에 둘 다 없을 때만 매니페스트의
-`cmdline_partition` 이다 (그것도 없고 `param` 이라는 파티션이 있으면 예전처럼 거기에 쓰되 그 이름은 추측이라
-`warning_cmdline_target` 으로 알린다). 이건 우회가 아니라 부트로더 자신의 경로를 쓰는 것이다 (어느 파티션이
+`cmdline_partition` 이다 (그것도 없을 때 `param` 이라는 파티션에 쓰는 폴백은 `build_lu.py` 에 `--family exynos` 가 주어졌을 때만 있고
+그 이름은 추측이라 `warning_cmdline_target` 으로 알린다. 파이프라인이 항상 `--family` 를 넘긴다). 이건 우회가 아니라 부트로더 자신의 경로를 쓰는 것이다 (어느 파티션이
 무엇인지는 펌웨어마다 도출한다. 예: Exynos S-Boot 는 PARAM 파티션을 `setup_param_info` →
 `sbl_set_bootargs` 로 읽는다. 이 이름은 한 부트로더의 예이지 규칙이 아니다).
 **커맨드라인이 파티션에서 오지 않으면**(부트로더에 내장, 부트 이미지 헤더 등) 쓰지 않고 `warning_cmdline`
@@ -286,7 +286,7 @@ static-analyzer 가 도출한 표면을 따른다. 선택 인자는 `runtime_rou
 | `BLOCKED_VERSION` | 세션이 로드한 플러그인이 최신이 아님 (첫 게이트) |
 | `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치 |
 | `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 못 찾음. **아키텍처가 arm32 라는 이유로는 서지 않는다.** 아키텍처 자체가 `unknown` 이었고 임시 arm64 로도 스테이지 도출이 안 되면 그 근거와 함께 선다 |
-| `BLOCKED_CARVE` | 컨테이너가 부분 추출 |
+| `BLOCKED_CARVE` | 컨테이너가 부분 추출 (판정이 `false` 일 때만. 기준이 없는 계열의 `null` 은 정지가 아니다) |
 | `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로가 없음 (정적 도출만으로는 서지 않는다) |
 | `BLOCKED_ASSET` | F2 이상인데 파이프라인이 `02_unpacked` 에서 적재한 **뒤에도** 커널 자산이 없음 (패키지에 `boot.img` 가 없거나 추출 실패. F1 로 낮추면 진행 가능) |
 | `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 (F2 이상에서 static-analyzer 가 `storage_driver` 를 `absent` 로 보고했을 때) |

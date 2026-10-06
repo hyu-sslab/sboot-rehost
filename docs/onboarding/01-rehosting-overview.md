@@ -66,7 +66,7 @@ stage_entry × N → [<표면>] → medium_up → partitions → verify_ok
 | **F2** | F1 + 매체·파티션·검증·커널 진입·**커널 실행** |
 | **F3** | F2 + userspace·rootfs |
 
-- **`kernel_entry` ≠ `kernel_alive`.** 앞은 부트로더가 `Starting kernel...` 출력,
+- **`kernel_entry` ≠ `kernel_alive`.** 앞은 부트로더가 자기 커널 점프 줄(도출값)을 출력,
   뒤는 **커널만 낼 수 있는 줄이 어느 채널에서든 관측**된 것 (배너 `Linux version` 이 우선, 대체
   토큰이면 "배너 미관측"을 기록). UART 가 아니라 게스트 RAM 의 커널 로그를 호스트가 읽는
   메모리 덤프 채널로 보는 펌웨어도 있다

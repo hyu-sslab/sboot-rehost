@@ -117,7 +117,10 @@ UART 셸 또는 fastboot/USB 이며 **도출값**이다. 표면 칸은 **선택*
 - 부팅 중 콘솔을 잠깐 폴링해 **특정 바이트 연속 입력**(대개 CR `0x0d` N회)이면 셸로 간다
 - 보통 일회성이라 그 창이 열린 동안 도착해야 한다
 - 연타 수와 게이트 주소는 도출값. `input_plan.json` 에 기록
-- 도출 실패 시 기본값을 쓰고 **기본값이었다고 기록**한다
+- 도출하지 못하면(`bytes` 와 `count` 가 둘 다 있어야 쓸 수 있다) **패턴을 보내지 않고** `source: "absent"` 로 기록한다.
+  기본 연타 수는 없다 (한 부트로더의 게이트를 모든 부트로더에 주게 된다). 프롬프트가 실제로 나오면 명령은 한 번 보낸다
+- 표면 칸의 관측 문자열도 도출값이다. shell 표면인데 `milestone_tokens.txt` 가 없으면 내장 배너로 판정하지 않고
+  도달로 세지 않으며 `fingerprint.json` 의 `surface_not_credited` 가 이유를 말한다
 
 ---
 
@@ -155,7 +158,7 @@ digest 가 SMC → 모니터 → 엔진 레지스터 경로에서 계산되는 �
 - 부트로더가 boot image 를 읽고, 검증하고, DTB 를 조립해 점프한다
 - 램디스크 크기가 0 이면 **system-as-root**. 스토리지 모델이 동작하기 전에는
   유저스페이스가 존재하지 않는다
-- `Starting kernel...`(`kernel_entry`)과 커널 배너(`kernel_alive`)는 다르다
+- 부트로더의 커널 점프 줄(`kernel_entry`, 도출값)과 커널 배너(`kernel_alive`)는 다르다
 
 ---
 
@@ -166,7 +169,7 @@ digest 가 SMC → 모니터 → 엔진 레지스터 경로에서 계산되는 �
 | `BLOCKED_VERSION` | 로드된 플러그인이 최신이 아님 |
 | `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치. `init` 에서는 apt 설치가 필요한데 sudo 가 비밀번호를 요구함 |
 | `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함 |
-| `BLOCKED_CARVE` | 컨테이너가 부분 추출 |
+| `BLOCKED_CARVE` | 컨테이너가 부분 추출 (판정이 `false` 일 때만. 판정 불가 `null` 은 정지가 아니라 기록하고 계속) |
 | `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로 없음 |
 | `BLOCKED_ASSET` | F2 이상인데 파이프라인이 `02_unpacked` 에서 적재한 뒤에도 커널 자산 없음 |
 | `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 (F2 이상에서 분석가의 보고로) |
