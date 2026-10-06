@@ -3,11 +3,83 @@
 이 플러그인은 `.claude-plugin/plugin.json` 의 `version` 을 올렸을 때만 사용자에게
 업데이트가 전달된다. 각 버전에 무엇이 들어갔는지 여기에 기록한다.
 
-업데이트 방법은 [README 2. 업데이트](README.md#2-업데이트) 참조.
+---
+
+## 0.29.0 — 2026-10-06
+
+**0.28.0 에 담긴 MediaTek 계열 작업을 처음 배포하고, 그 위에서 한 기기의 값이 계열 중립 경로에 기본값으로 박힌 곳을 걷어 낸다.**
+
+**0.28.0 은 배포되지 않았다** (`origin/main` 은 0.27.0 이다). 사용자의 결정으로 버전을 0.29.0 으로 올렸다. 아래 0.28.0 항목은 그 개정이 담은 내용의 이력으로 그대로 두고, 0.29.0 은 그 항목의 모든 변경과 이 항목의 변경을 함께 담는다. 그래서 MediaTek 계열 작업을 처음 받는 버전이 0.29.0 이다.
+
+### 무슨 일이 있었나
+
+0.28.0 의 2차 작업 뒤 감사가 두 가지를 짚었다. 한 기기의 값(파티션 이름, 부트로더 배너, 기본 입력 패턴, 한 벤더의 성분 이름)이 계열 중립 경로에 기본값이나 판정 입력으로 남아 있었다는 것, 그리고 폐기된 `--track` 흐름의 코드와 문서가 남아 있었다는 것이다. 플러그인은 순서 · 근거 · 측정을 주는 가이드이고 값은 대상 펌웨어에서 도출한다 (정본 §7 규칙 3 · 4). 이 개정은 그 원칙에서 벗어난 곳을 걷어 낸다. **계열이 주어졌을 때 Exynos 와 MediaTek 실행이 하는 일을 바꾸지 않는 것이 목표였고**, 알고 있는 예외를 아래 "동작이 달라지는 곳"에 적었다. **그 표는 알고 있는 예외의 목록이지 완전하다는 보증이 아니다:** `workflows/pipeline.js` 의 프롬프트와 분기를 이전 판과 줄 단위로 전수 대조하지는 않았다 ("확인하지 못한 것" 참조).
+
+### 동작이 달라지는 곳
+
+| 곳 | 이전 | 지금 |
+|---|---|---|
+| `build_lu.py` | 계열을 몰랐다. 기본 레이아웃에 Exynos 이름(`keystorage` · `param` · `up_param`)과 "`param` 파티션에 쓴다" 폴백이 있었다 | `--family` 를 받는다. `exynos` 일 때만 그 이름과 폴백이 있다. 다른 계열은 이름 없는 중립 레이아웃이고, 계획 · 매니페스트가 이름 붙인 파티션에만 쓰며 아니면 `warning_cmdline`. 생략하면 예전 동작과 `warning_family`. 파이프라인은 항상 넘긴다 |
+| `carve_disasm.py` | 아키텍처가 문자열 · 크기 기준을 골랐다 (arm64 면 S-Boot 식 묶음) | `--family` 가 고른다. 기준이 없는 계열이고 컨테이너 헤더 근거도 없으면 `is_full: null` (판정 불가, 거짓이 아니다). 파이프라인은 `false` 일 때만 `BLOCKED_CARVE`, `null` 은 "carve undetermined" 로 기록하고 계속한다. 생략하면 예전 동작 |
+| `run_full.sh` 표면 칸 | `milestone_tokens.txt` 가 없으면 한 부트로더의 배너로 shell 표면을 도달로 셌다 | 내장 배너가 없다. 도달로 세지 않고 `fingerprint.json` 에 `surface_not_credited: "no derived token file"` 을 남긴다. **계열과 무관하게 달라진다** |
+| `uart_harness.py` | `input_plan.json` 이 없으면 CR 세 번이 기본 패턴이었다 | 인터럽트 패턴을 보내지 않고 `source: "absent"`. `bytes` 와 `count` 가 둘 다 있어야 쓸 수 있는 계획이다. **계열과 무관하게 달라진다** |
+| 스토리지 골격 | 매체 종류와 상관없이 에이전트에 제시했다 | UFS 이거나, 미정이면서 계열이 exynos 일 때만 제시한다. 템플릿은 Exynos UFS 골격이라고 밝히고 값은 자리표시자다 |
+| `fixer-general` 의 변경 | `check_change.sh` 를 거치지 않고 셌다 | 전문가와 같은 적용 단계(검문, 위반이면 복원, 동기화, 빌드, 기록)를 거친다. `qemu_abort` 경로의 일반 fixer 도 같다. **범위는 전문가와 다르다 (사용자의 결정, 2026-10-06):** 파이프라인이 `fixer-general` 에게만 `CHANGE_SCOPE=general` 을 주고, 그 범위에서 `check_change.sh` 는 **소스 파일 하나 검사와 `MAX_HUNKS` 검사만 건너뛴다.** 변경 없음 · 우회 기록 4항목 · 쓸 수 있는 기록 · 패치 표 행 대응 · `hash_engine` 행은 전문가와 똑같이 묶는다. 하나의 일관된 메커니즘이 여러 곳 · 여러 파일에 걸치는 것을 한 회차의 변경 1건으로 센다 (모든 정지점에 담당 fixer 가 있지 않아서 쓰는 마지막 수단이다) |
+| fixer 의 답 | `escalate` · `suspect_prior_bypass` · `bypass_doc` · `category` 필드가 있었다 (파이프라인이 읽지 않았다) | 필드가 없다. 열린 질문은 `no_new_change=true` 와 `rationale` 로 답하고, 반려한 fixer 의 `rationale` 이 다음 에스컬레이션의 초점이 된다 |
+| 일반 fixer 의 빌드 실패 판정 | 일반 fixer 가 자기 답에 `build_ok=false` 를 쓰면 그것만으로 `BLOCKED_BUILD` 로 정지했다. 파이프라인이 잰 빌드 결과는 이 경로에 없었고, `qemu_abort` 경로의 일반 fixer 는 빌드 실패를 아예 보지 않았다 | 적용 단계가 `ninja` 를 재서 `build_ok` 를 낸다. **측정이 권위다:** 측정이 `false` 이면 정지하고, 측정이 `true` 이면 fixer 가 자기 빌드를 실패라고 보고해도 정지하지 않는다. 측정이 없거나 `null` 일 때만 fixer 의 `false` 가 선다 (`applyChange`). **계열과 무관하게 달라진다** (일반 fixer 에 닿는 모든 실행). 전문가 경로는 이전처럼 측정값만 본다 |
+| fixer 프롬프트의 구성 | 전문가 프롬프트에는 `Originating exception block` 줄이 있었고 `Console` · `Summary` · `Full trace` 줄은 일반 fixer 만 받았다. 일반 fixer 는 supervisor 의 `suspect_prior_bypass`(정체 때 앞선 우회의 부작용부터 의심하라는 줄)를 받지 않았다. 규칙은 각 프롬프트의 꼬리 문구와 에이전트 파일에 따로 있었다 | 둘이 한 함수(`fixerContext`)로 같은 맥락을 받는다. 전문가 프롬프트에 `Console` · `Summary` · `Full trace` 줄이 **더해지고** `Originating exception block` 줄은 **빠진다** (같은 블록은 `Fingerprint` 줄 끝의 `최초 예외 블록:` 으로 여전히 간다). 일반 fixer 도 `suspect_prior_bypass` 줄을 받는다. 규칙 본문은 `FIXER_RULES` 로 옮겼다. **계열과 무관하게 달라진다.** fixer 가 읽는 입력이 바뀌므로 fixer 의 선택이 달라질 수 있고, 그 효과는 측정하지 않았다 |
+| `verify.py` | 옛 `--track` · `--bl3` 흐름과 `verify_byte_match.py` | 없다. 두 옵션은 인자 오류(종료코드 2)다. 판정 로직과 JSON 키는 그대로다 |
+
+### 지운 것과 줄인 것
+
+- `scripts/verify.py` 의 옛 흐름(`verify_track1` · `verify_track2` · 옛 판정 문구, 931 → 688 줄), `scripts/verify_byte_match.py`(80 줄. 문서가 말하던 "`verify.py` 와 같은 판정"은 거짓이었다), `derived_facts.py` · `static_rotate.py` · `analyze_run.py` 의 숨은 `--track`, `make_export.sh` 의 `kboot_*` 글롭, `docs/bootchain-feasibility.md`(폐기된 트랙 1 · 2 구분 위의 v0.18.0 기록)
+- 한 벤더의 이름: `verify_gates.py` 의 성분 이름과 게이트 2 실패 문구, `profiles/generic.yaml` 의 힌트(`epbl` · `teegris` · 셸 프롬프트 · `keystorage`는 `exynos.yaml` 로), `storage_hci.c.tmpl` 의 항상 준비 · 전부 1 반환 값
+- 검증자(verifier) 프롬프트가 더는 명시적 `--pc` 를 권하지 않는다 (`verify.py` 는 그 옵션을 받고 무시한다. 항목은 "열어 둔 것")
+- fixer 공통 규칙은 `workflows/pipeline.js` 의 `FIXER_RULES` 하나가 되어 전문가 여섯과 `fixer-general` 에 붙는다. `agents/fixer-*.md` 일곱 파일은 889 → 712 줄이 되었고 그 fixer 만의 것과 포인터 한 단락이 남았다. 일반 fixer 호출 세 곳이 `settleGeneral` 하나로, 적용 단계가 `applyChange` 하나로 모였다. 그래도 **`pipeline.js` 는 4,184 → 4,315 줄로 늘었다.** 새 적용 단계 · 질문 이월 · carve 기록이 지운 중복보다 컸다
+- 텍스트 중립: 여섯 fixer · supervisor · static-analyzer · 분류기의 JSON 예에 "모양만" 표시와 자리표시자, 마일스톤 열은 줄 모양으로, static-analyzer 저장소 절은 매체 종류를 먼저 정한다. `examples/s921n-exynos2400` 에 "값을 차용하지 않는다" 표지, `.gitignore` 의 문서 이름은 `/NAME` 으로 고정
+
+### 정본과 문서가 바뀐 곳
+
+- `CLAUDE.md` §3: `kernel_entry` 는 한 부트로더의 문자열이 아니라 "부트로더가 자기 커널 점프 줄(도출값)을 낸 것". 커맨드라인의 `param` 폴백은 `--family exynos` 일 때만. 표면 칸의 내장 배너가 없다는 것과 입력 계획이 없으면 패턴도 없다는 것. §4: `FIXER_RULES`, 일반 fixer 의 검문과 그 범위(`CHANGE_SCOPE=general` 은 파일 · hunk 검사만 건너뜀), 스크립트 표(`carve_disasm.py` 행 신설, `check_change.sh` 행에 범위). §9 · §16: 회차 1건 = 변경 1건에서 일반 fixer 는 한 메커니즘이 여러 곳에 걸쳐도 1건이고 파일 · hunk 수는 전문가의 한계다. §10: `BLOCKED_CARVE` 는 `false` 일 때만. §11: 항목 2 의 대조 대상에서 한 벤더의 성분 이름을 뺌
+- `README.md` 의 "지키는 것", `docs/components.md`, `docs/onboarding/04`, `docs/mediatek/runbook.md` · `bypass-policy.md` 의 회차당 변경 1건 서술에 같은 범위를 적었다. `docs/mediatek/status.md` §10-3 에 이 정리와 **의도적으로 열어 둔 것**을 적고(구현 현황의 단일 출처), `roadmap.md` 는 정리가 새 단계가 아님을 적었다. 세 문서가 입력 위치로 적던 `analyze/<기기>.zip` 은 "수작업 키트(저장소에 포함되지 않는다)"로 바꿨다. `verification.md` 의 낡은 서술(옛 `verify_track1` 이 `--surface` 를 읽는다는 것)을 바로잡았다
+- `agents/static-analyzer.md` 를 코드와 맞췄다. carve 절은 기준을 `--family` 로 고른다고 쓰고(`exynos` · `mediatek` 은 그 계열의 기준, `generic` 이나 기준이 없는 계열은 기준 없음. `--family` 를 생략하면 예전 아키텍처별 동작이고 `family:` 줄이 없다), `is_full` 의 `True` · `False` · `null` 과 `carve_note` 를 설명한다. 입력 계획 절(12a)은 쓸 수 있는 계획이 없으면 인터럽트 패턴을 보내지 않고 `source: "absent"` 라고 쓴다 (옛 "기본값 CR 세 번" 서술을 지웠다). 명령줄 절(14a)은 `param` 폴백이 `--family exynos` 일 때만이라고 쓴다. 이 서술은 `tests/parts/family_kit.sh` 가 코드(`carve_disasm.py` 의 기준표, `uart_harness.py` 의 입력 계획, `build_lu.py` 의 폴백)와 대조한다. `docs/mediatek/status.md` 의 L13 은 그래서 지웠고, 이미 고쳐져 있던 C13 · C14 (계획 예의 `partition` · `offset`, 태스크 정규식의 검색 서술)는 닫힘으로 바꿨다
+
+### 열어 둔 것
+
+감사가 지적했으나 일부러 고치지 않은 것이다. 이유와 전체 목록(13건)은 `docs/mediatek/status.md` §10-3 이 정본이다.
+
+- 매체 종류를 정하지 못했을 때의 UFS 기본값 (`warning_medium` 으로 알린다. 호환 시험이 고정한다)
+- `patch_qemu_core.py` 의 세트 이름 `exynos` (이름이 계열이 아니라 SMC 훅이라는 동작이다)
+- 정지와 회차 한계의 인계 블록 중복 (문구와 반환 필드가 다르고 시험이 각각을 고정한다)
+- 서로 닮은 분석가 프롬프트 (시험이 각 문구를 고정한다)
+- `run_full.sh` 의 fastboot 표면 폴백, `verify.py` 의 `--pc` 수용(무시) 등
+- 일반 fixer 의 변경이 정말 한 메커니즘인지는 기계가 세지 않는다. 파일 · hunk 수를 일반 fixer 에게 세지 않기로 한 결정의 결과이고 (위 "동작이 달라지는 곳"), 그 판단은 `agents/fixer-general.md` 규칙 1 의 한 문장 설명 요구(프롬프트)와 "지문을 움직이지 못한 변경은 시도로 세지 않는다"가 맡는다
+
+### 커버리지
+
+영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행한 값 (2026-10-06):
+`family_kit` 163 · `init_clean` 184 · `integration` 115 · `machine_tmpl` 153 · `medium` 167 ·
+`observe` 205 · `pipeline_family` 696 · `stage_map_arm32` 250 · `verify_gates` 269 · `canon` 471
+(합계 2,673). 직전 점검(0.28.0 2차 작업 뒤)의 값은 `family_kit` 133 · `init_clean` 184 · `integration` 104 · `machine_tmpl` 143 ·
+`medium` 141 · `observe` 187 · `pipeline_family` 556 · `stage_map_arm32` 228 · `verify_gates` 261 · `canon` 413 이었다.
+`tests/uart_harness_test.py` 는 `smoke.sh` 가 부르지 않아 따로 돌렸고 통과했다. 전부 가짜 QEMU 와 합성 입력으로 돈 것이다.
+**전체 `tests/smoke.sh` 는 이 항목을 쓸 때 돌리지 않았다** (마지막 전체 실행은 이 정리 전의 2,557 통과 / 0 실패다).
+새 동작마다 되돌린 사본에서 시험이 실패하는 것을 담당자가 확인했다고 보고했고, 이 항목의 정본 · 문서 시험(`canon` 8c)은
+문서나 코드 표식을 되돌린 사본에서 실패하는 것을 확인했다.
+
+### 확인하지 못한 것
+
+- **QEMU 에서 실행한 것이 없다.** 이번 변경 어느 곳도 실제 QEMU 로 돌려 보지 않았다.
+- **계열이 주어졌을 때 Exynos 와 MediaTek 실행이 하는 일이 같다는 것**(위 "동작이 달라지는 곳" 의 예외를 뺀 것)은 코드를 읽고 합성 입력 시험으로 확인한 것이다. 실제 펌웨어로 이전 버전과 같은 결과가 나오는지는 돌려 보지 못했다.
+- **"동작이 달라지는 곳" 은 알고 있는 차이의 목록이다.** `workflows/pipeline.js` 의 프롬프트 문구와 분기를 이전 판과 줄 단위로 전수 대조하지 않았다. 표에 뒤늦게 더한 둘(일반 fixer 의 빌드 실패 판정, fixer 프롬프트의 구성)은 검토에서 표 밖의 차이로 발견된 것이다. 같은 종류의 차이가 더 남아 있을 수 있다.
+- 표면 칸의 내장 배너와 기본 CR 패턴 폐기는 계열과 무관하게 동작이 바뀐다. `milestone_tokens.txt` 나 `input_plan.json` 없이 표면에 닿던 실행이 실제로 있었는지 확인하지 못했다. 있었다면 이제 static-analyzer 가 그 파일을 써야 닿는다.
+- `workflows/pipeline.js` 는 합성 에이전트로만 돌려 봤다. 실제 워크플로 런타임 · 실제 LLM 으로는 돌리지 않았다.
+- `storage_hci.c.tmpl` 은 자리표시자로 바뀌었고 스텁 헤더로 구문만 검사했다. QEMU 10.2.2 헤더에 대한 컴파일은 하지 못했다.
+- 0.28.0 항목의 "확인하지 못한 것"은 그대로 유효하다 (아래).
 
 ---
 
-## 0.28.0 — 2026-10-05
+## 0.28.0 — 2026-10-05 (배포되지 않음, 0.29.0 에 포함)
 
 **MediaTek 계열을 가이드 수준으로 지원하고, 그 설계 과정에서 드러난 공통 결함을 함께 고친다.**
 

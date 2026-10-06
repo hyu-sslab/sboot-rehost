@@ -9,7 +9,7 @@
       "name": "sboot-rehost",
       "source": "./",
       "description": "Firmware rehosting: one continuous chain from the bootloader container's first stage to the kernel mounting rootfs, autonomous by default. Exynos is the reference family; MediaTek is supported at the guide level (derived from one device, not yet run end to end).",
-      "version": "0.28.0",
+      "version": "0.29.0",
       "category": "reverse-engineering",
       "tags": [
         "qemu",
