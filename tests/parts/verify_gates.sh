@@ -710,7 +710,7 @@ $(printf '%s' "$E2_OK" | sed 's/#2/#3/; s/둘째/셋째/; s/타이머가 멈춘�
 # 한 변경 검문의 기존 동작은 그대로
 chk "기존: 소스 2 개를 동시에 고치면 반려"  "$(printf 'int x;\n' > "$CW/06_machine/other.c"; printf 'int a;\nint b;\n' > "$CW/06_machine/machine.c"; printf '%s\n' "$E1" > "$CW/06_machine/bypasses.md"; bash "$S/check_change.sh" "$CW" snapshot >/dev/null; printf 'int a;\nint bX;\n' > "$CW/06_machine/machine.c"; printf 'int x2;\n' > "$CW/06_machine/other.c"; bash "$S/check_change.sh" "$CW" verify >/dev/null 2>&1; echo $?)" "2"
 bash "$S/check_change.sh" "$CW" restore >/dev/null 2>&1
-chk "  restore 는 소스만 되돌리고 장부는 건드리지 않는다"  "$(cat "$CW/06_machine/other.c"; head -c 6 "$CW/06_machine/bypasses.md")" "int x;
+chk "  restore: 소스는 스냅샷 내용으로, 스냅샷 때 있던 장부 기록은 그대로 (이번 회차에 쓴 기록의 되돌림은 V1a)"  "$(cat "$CW/06_machine/other.c"; head -c 6 "$CW/06_machine/bypasses.md")" "int x;
 ### #1"
 # verify_gates.py ledger 직접
 printf '%s\n%s\n' "$E1" "$(printf '%s' "$E2_OK" | sed 's/#2/#1/')" > "$VT/dup.md"
@@ -830,6 +830,140 @@ chk "표지: verify_gates.py 에 hash_engine_row_missing 검사 종류가 있다
     "$(grep -q "\"kind\": \"hash_engine_row_missing\"" "$S/verify_gates.py" && echo yes || echo no)" "yes"
 
 # =============================================================================
+# 7-b2. V1a: 반려된 변경은 우회 기록까지 되돌린다 (check_change.sh restore)
+# =============================================================================
+# restore 가 소스만 되돌리면 반려된 표지 F 기록이 장부에 남는다. 다음 회차의 스냅샷은 그 장부를 기준선(옛
+# 이력)으로 삼고, 회차 검사는 기준선에 있는 기록을 다시 보지 않으므로, 같은 소스 패치를 한 회차 뒤에 다시
+# 넣으면 hash_engine 행 없이 통과한다. 반려된 기록이 이력이 되지 않게 restore 가 장부도 스냅샷 시점으로 돌린다.
+hdr "V1a: restore 는 반려된 변경의 우회 기록도 되돌린다"
+RW="$VT/rs"; rm -rf "$RW"; mkdir -p "$RW/06_machine"
+rs_j() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$VT/rs.json" "$1"; }
+rs_try() {   # $1 = 회차, $2 = 새 machine.c (printf %b), $3 = 장부에 덧붙일 기록 (제목이 이미 장부에 있으면 덧붙이지 않는다: 재시도) -> verify 종료코드
+  bash "$S/check_change.sh" "$RW" snapshot "$1" >/dev/null
+  printf '%b' "$2" > "$RW/06_machine/${RS_SRC:-machine.c}"
+  if [ -n "$3" ] && ! grep -qxF "$(printf '%s\n' "$3" | head -1)" "$RW/06_machine/bypasses.md"; then
+    printf '\n%s\n' "$3" >> "$RW/06_machine/bypasses.md"
+  fi
+  bash "$S/check_change.sh" "$RW" verify > "$VT/rs.json" 2>/dev/null; echo $?
+}
+printf '%s\n' "$E1" > "$RW/06_machine/bypasses.md"; printf 'int a;\nint b;\n' > "$RW/06_machine/machine.c"
+cp "$RW/06_machine/bypasses.md" "$VT/rs_base.md"
+chk "회차 1: STATIC.md 에 행이 없는 표지 F 해시 우회는 반려 (종료 2)"           "$(rs_try 1 'int a;\nint b7;\n' "$E7_F")" "2"
+chk "  사유가 hash_engine 행을 짚는다"                                          "$(rs_j '"hash_engine" in d["reason"]')" "True"
+bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1
+chk "  restore: 소스가 스냅샷 내용으로 돌아온다"                                 "$(cat "$RW/06_machine/machine.c")" "int a;
+int b;"
+chk "  restore: 반려된 #7 기록이 장부에 남지 않는다 (장부 = 스냅샷 때)"           "$(cmp -s "$RW/06_machine/bypasses.md" "$VT/rs_base.md" && echo same || echo differs)" "same"
+chk "  restore 뒤 표지 F 행은 기준선과 같은 0 개 (유령 기록이 검증 우회로 세어지지 않는다)" "$(grep -c '표지=F' "$RW/06_machine/bypasses.md")" "0"
+# 검찰이 재현한 흐름: 한 회차 뒤에 같은 소스 패치를 다시 넣고, 기록은 장부에 없을 때만 쓴다
+chk "회차 2: 같은 패치를 다시 넣어도 통과하지 못한다 (한 회차 뒤의 재시도)"        "$(rs_try 2 'int a;\nint b7;\n' "$E7_F")" "2"
+chk "  사유는 다시 hash_engine 행이다 (기준선으로 건너뛰지 않는다)"               "$(rs_j '"hash_engine" in d["reason"] and "#7" in d["reason"]')" "True"
+bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1
+chk "회차 3: 세 번째 재시도도 같다 (반려가 쌓여도 이력이 되지 않는다)"              "$(rs_try 3 'int a;\nint b7;\n' "$E7_F")" "2"
+bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1
+
+# 같은 구멍이 열려 있던 다른 검사: 부작용 비움 · 표지 없는 검증 단어
+E9_EMPTY='### #9 비운 부작용
+- 대상: t9
+- 이유: r9
+- 방법: m9
+- 부작용:'
+chk "부작용을 비운 기록도 반려된 뒤 이력이 되지 않는다 (회차 4 반려 → 회차 5 재시도 반려)" \
+    "$(rs_try 4 'int a;\nint b9;\n' "$E9_EMPTY"; bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1; rs_try 5 'int a;\nint b9;\n' "$E9_EMPTY")" "2
+2"
+bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1
+chk "표지 없이 검증 단어를 쓴 기록도 같다 (회차 6 반려 → 회차 7 재시도 반려)" \
+    "$(rs_try 6 'int a;\nint b7;\n' "$E7_HASH"; bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1; rs_try 7 'int a;\nint b7;\n' "$E7_HASH")" "2
+2"
+bash "$S/check_change.sh" "$RW" restore >/dev/null 2>&1
+chk "  restore 뒤 장부는 처음 스냅샷과 같다 (기록 1 건)"                         "$(cmp -s "$RW/06_machine/bypasses.md" "$VT/rs_base.md" && echo same || echo differs)" "same"
+
+# 통과한 회차는 되돌리지 않는다: 새 기록이 장부에 남아 다음 기준선이 된다
+printf 'int a;\nint b;\n' > "$RW/06_machine/machine.c"
+chk "통과한 회차(해시와 무관한 새 기록)는 장부에 남는다"                         "$(rs_try 8 'int a;\nint b2;\n' "$E2_OK"; grep -c '^### #2 ' "$RW/06_machine/bypasses.md")" "0
+1"
+
+# verify.py 의 보고: 반려된 기록이 검증 우회 건수로 세어지지 않는다
+W=$(vgp_ws restore_rep)
+RW_SAVE="$RW"; RW="$W"; RS_SRC=machine_full.c
+rs_try 1 'static void w(void){ qemu_chr_fe_write_all(&s->chr,&b,1); }\nint b7;\n' "$E7_F" >/dev/null
+bash "$S/check_change.sh" "$W" restore >/dev/null 2>&1
+RW="$RW_SAVE"; RS_SRC=machine.c
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "반려 + restore 뒤 verify.py: 검증 우회 0 건, hash_engine 이 기대는 기록 없음 (유령 기록이 '검증 우회 1건' 을 만들지 않는다)" \
+    "$(echo "$J" | vgp_j '(d["verify_bypass"]["count"], d["verify_bypass"]["hash_engine"]["needed_by"], d["verify_bypass"]["hash_engine"]["unbacked"], d["verdict"])')" "(0, [], [], 'VERIFIED')"
+
+# 장부가 없던 스냅샷, 옛 이름의 장부, 이번 회차가 만든 새 소스, 표지가 없는 옛 스냅샷
+RW0="$VT/rs0"; rm -rf "$RW0"; mkdir -p "$RW0/06_machine"; printf 'int a;\n' > "$RW0/06_machine/machine.c"
+bash "$S/check_change.sh" "$RW0" snapshot >/dev/null
+printf 'int a;\nint b;\n' > "$RW0/06_machine/machine.c"; printf '%s\n' "$E7_F" > "$RW0/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$RW0" restore >/dev/null 2>&1
+chk "스냅샷 때 장부가 없었으면 restore 가 이번 회차에 새로 쓴 장부를 지운다"         "$([ -e "$RW0/06_machine/bypasses.md" ] && echo kept || echo gone)" "gone"
+RWL="$VT/rsl"; rm -rf "$RWL"; mkdir -p "$RWL/06_machine"; printf 'int a;\n' > "$RWL/06_machine/machine.c"
+printf '%s\n' "$E1" > "$RWL/06_machine/우회_패치_목록.md"
+bash "$S/check_change.sh" "$RWL" snapshot >/dev/null
+printf 'int a;\nint b;\n' > "$RWL/06_machine/machine.c"
+printf '%s\n%s\n' "$E1" "$E7_F" > "$RWL/06_machine/bypasses.md"; printf '%s\n%s\n' "$E1" "$E7_F" > "$RWL/06_machine/우회_패치_목록.md"
+bash "$S/check_change.sh" "$RWL" restore >/dev/null 2>&1
+chk "옛 이름(우회_패치_목록.md)의 장부는 그 이름으로 되돌리고, 새로 생긴 bypasses.md 는 지운다 (우선 이름이 가리지 않게)" \
+    "$(cmp -s "$RWL/06_machine/우회_패치_목록.md" <(printf '%s\n' "$E1") && echo same || echo differs) $([ -e "$RWL/06_machine/bypasses.md" ] && echo kept || echo gone)" "same gone"
+RWN="$VT/rsn"; rm -rf "$RWN"; mkdir -p "$RWN/06_machine"; printf 'int a;\n' > "$RWN/06_machine/machine.c"
+printf '%s\n' "$E1" > "$RWN/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$RWN" snapshot >/dev/null
+printf 'int a;\nint b;\n' > "$RWN/06_machine/machine.c"; printf 'int c; /* bypass:5 */\n' > "$RWN/06_machine/extra.c"
+OUTR=$(bash "$S/check_change.sh" "$RWN" restore 2>&1)
+chk "이번 회차에 만든 새 소스는 restore 가 지운다 (표 행 태그가 기록보다 오래 남지 않게)" \
+    "$([ -e "$RWN/06_machine/extra.c" ] && echo kept || echo gone) $(cat "$RWN/06_machine/machine.c")" "gone int a;"
+chk "  지운 새 소스를 restore 출력이 알린다"                                     "$(printf '%s' "$OUTR" | grep -c 'extra.c')" "1"
+RWO2="$VT/rso"; rm -rf "$RWO2"; mkdir -p "$RWO2/06_machine"; printf 'int a;\n' > "$RWO2/06_machine/machine.c"
+printf '%s\n' "$E1" > "$RWO2/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$RWO2" snapshot >/dev/null
+rm -f "$RWO2/08_docs/.record/pre_ledger.name"          # 옛 버전이 만든 스냅샷에는 표지가 없다
+printf 'int a;\nint b;\n' > "$RWO2/06_machine/machine.c"; printf '%s\n%s\n' "$E1" "$E2_OK" > "$RWO2/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$RWO2" restore >/dev/null 2>&1
+chk "표지가 없는 옛 스냅샷이면 장부는 건드리지 않는다 (옛 동작 그대로, 소스만 복원)" \
+    "$(grep -c '^### #2 ' "$RWO2/06_machine/bypasses.md") $(cat "$RWO2/06_machine/machine.c")" "1 int a;"
+
+# 회차 검사는 이번 회차 것만 본다는 설계는 그대로다: 기준선에 있는 기록은 회차를 막지 않지만,
+# 장부 전체를 읽는 쪽(verify_gates.py ledger 기준선 없음, verify.py 참고 항목 7)은 같은 기록을 지적한다
+RWB="$VT/rsb"; rm -rf "$RWB"; mkdir -p "$RWB/06_machine"; printf 'int a;\nint b;\n' > "$RWB/06_machine/machine.c"
+printf '%s\n%s\n' "$E1" "$E7_F" > "$RWB/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$RWB" snapshot >/dev/null
+printf 'int a;\nint b2;\n' > "$RWB/06_machine/machine.c"
+chk "기준선에 이미 있는 행 없는 F 해시 기록: 회차 게이트는 통과 (옛 이력은 이번 회차를 막지 않는다)" "$(bash "$S/check_change.sh" "$RWB" verify >/dev/null 2>&1; echo $?)" "0"
+chk "  장부 전체를 읽으면 같은 기록을 hash_engine_row_missing 으로 지적한다"          "$(python3 "$VGPY" ledger "$RWB" | vgp_j '(d["ok"], [i["kind"] for i in d["issues"]])')" "(False, ['hash_engine_row_missing'])"
+
+# =============================================================================
+# 7-b3. V1b: STATIC.md hash_engine 행의 자리표시자와 어림
+# =============================================================================
+# 자리표시자 정규식이 단어 경계 없이 접두 일치였을 때, na·tbd·todo·unknown 으로 시작하는 정상 근거
+# (nand_hash_fn · native · tbdigest)가 버려지고, 반대로 `hardware? undetermined 0x1234` 는 통과했다.
+hdr "V1b: hash_engine 행 — 자리표시자는 단어 끝에서만, 어림은 행이 아니다"
+vgp_row() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import verify_gates as vg; print([x["ok"] for x in vg.parse_hash_engine_rows(sys.argv[2])])' "$S" "$1"; }
+chk "근거가 na·tbd·todo·unknown 글자로 시작하는 식별자여도 도출된 행이다 (nand_hash_fn)"  "$(vgp_row '| hash_engine | hardware | nand_hash_fn 0x1234, SMC 0x82000001 |')" "[True]"
+chk "  native crypto SMC id 0x82000010"                                                 "$(vgp_row '| hash_engine | hardware | native crypto SMC id 0x82000010 |')" "[True]"
+chk "  tbdigest 0x5555"                                                                  "$(vgp_row '| hash_engine | hardware | tbdigest 0x5555 |')" "[True]"
+chk "  unknown_cmd_handler 0x40 (밑줄은 단어의 일부)"                                      "$(vgp_row '| hash_engine | hardware | unknown_cmd_handler 0x40 에서 SMC |')" "[True]"
+chk "  한 줄 형태의 nand_hash_fn 도 같다"                                                 "$(vgp_row '- hash_engine: hardware (evidence: nand_hash_fn 0x1234)')" "[True]"
+chk "자리표시자는 여전히 도출이 아니다: unknown · n/a · N/A · TBD · todo · unconfirmed · 미확정" \
+    "$(for t in 'unknown 0x1' 'n/a 0x1' 'N/A 0x10' 'TBD: 0x5' 'todo 0x7' 'unconfirmed 0x9' '미확정 0x1234' 'na 0x1'; do vgp_row "| hash_engine | hardware | $t |"; done | tr '\n' ' ')" \
+    "[False] [False] [False] [False] [False] [False] [False] [False] "
+chk "값 뒤에 물음표를 붙이면 행이 아니다 (한 줄: hardware? undetermined 0x1234)"          "$(vgp_row '- hash_engine: hardware? undetermined 0x1234')" "[False]"
+chk "  hardware (?) 0x1234"                                                              "$(vgp_row '- hash_engine: hardware (?) 0x1234')" "[False]"
+chk "  표: 값 칸이 hardware? 이면 행이 아니다"                                             "$(vgp_row '| hash_engine | hardware? | SMC 0x1234 |')" "[False]"
+chk "  근거에 물음표 · maybe · probably · 추정 이 있으면 어림이다"                            "$(for t in 'SMC 0x1234 ?' 'SMC 0x1234 (maybe)' 'probably SMC 0x1234' 'SMC 0x1234 추정' '아마 SMC 0x1234'; do vgp_row "| hash_engine | hardware | $t |"; done | tr '\n' ' ')" "[False] [False] [False] [False] [False] "
+chk "  어림 낱말이 식별자의 일부이면 어림이 아니다 (maybe_fn · likelyhood_tab)"             "$(for t in 'maybe_fn 0x10' 'likelyhood_tab 0x20'; do vgp_row "| hash_engine | hardware | $t |"; done | tr '\n' ' ')" "[True] [True] "
+vgp_static '- hash_engine: hardware? undetermined 0x1234'
+chk "check_change: 어림으로 쓴 행은 (b) 의 문을 열지 못한다 (종료 2)"                      "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "2"
+chk "  사유가 어림이라고 말한다"                                                         "$(vgp_ccj '"어림" in d["reason"]')" "True"
+vgp_static '| hash_engine | hardware | nand_hash_fn 0x1234, SMC 0x82000001 |'
+chk "check_change: nand_hash_fn 근거의 행은 (b) 를 통과시킨다 (예전에는 unevidenced 로 버려졌다)" "$(vgp_cc "$E1" "$E1
+$E7_F" 'int a;\nint b7;\n')" "0"
+chk "  hash_engine_state 는 hardware, 무시한 행 없음"                                       "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import verify_gates as vg; s = vg.hash_engine_state(sys.argv[2]); print((s["status"], s["ignored"]))' "$S" "$CW")" "('hardware', [])"
+vgp_static -
+
+# =============================================================================
 # 7-c. V2: STATIC.md 의 "주소 창" 표 (참고 지표, 게이트 아님)
 # =============================================================================
 # templates/machine_mixed_arch.c.tmpl 의 Conventions 가 정의한 10 열 표. verify.py 는 있는지(present),
@@ -857,6 +991,16 @@ chk "  10 열 표: present, 창 3 행, 보안 영향 칸이 빈 행 1, true 1" \
     "$(echo "$J" | vgp_j '(lambda a: (a["status"], a["windows"], a["security_effect_empty"], a["security_effect_true"], a["missing_columns"]))(d["address_windows"])')" "('present', 3, 1, 1, [])"
 chk "  보안 영향이 빈 행이 있으면 참고 항목 8 은 불통과 (본문에 빈 행 수)" \
     "$(echo "$J" | vgp_j '(d["items"][7]["pass"], "빈 행 1" in d["items"][7]["evidence"], d["verdict"], d["gates_total"], d["gates_passed"])')" "(False, True, 'VERIFIED', 3, 3)"
+# 분석가는 도출하지 못한 칸에 미확정을 쓴다. 그 칸도 아직 아무도 답하지 않은 칸이다
+printf '# STATIC\n\n## 주소 창 (address windows)\n\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | 함수 0x10 | | 미확정 |\n| 0x2000 | 0x1000 | b | observed | dedicated | both | V | 로그 줄 | #3 | |\n| 0x3000 | 0x1000 | c | assumed | override | post_handoff | V | 가정 | #4 | true |\n' "$H10" > "$W/STATIC.md"
+J=$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin")
+chk "  security_effect 에 미확정을 쓴 행도 빈 행으로 센다 (창 3, 빈 행 2 = 공란 1 + 미확정 1, 미확정 1, true 1)" \
+    "$(echo "$J" | vgp_j '(lambda a: (a["windows"], a["security_effect_empty"], a["security_effect_undetermined"], a["security_effect_true"]))(d["address_windows"])')" "(3, 2, 1, 1)"
+chk "  항목 8 은 불통과이고 증거가 빈 행 2 와 그 중 미확정 1 을 말한다" \
+    "$(echo "$J" | vgp_j '(d["items"][7]["pass"], "빈 행 2" in d["items"][7]["evidence"], "미확정·추정으로 적힌 행 1" in d["items"][7]["evidence"])')" "(False, True, True)"
+printf '# STATIC\n\n## 주소 창\n\n%s\n| 0x1 | 0x1000 | a | dtb | shadow | both | M | x | | unknown |\n| 0x2 | 0x1000 | a | dtb | shadow | both | M | x | | TBD |\n| 0x3 | 0x1000 | a | dtb | shadow | both | M | x | | n/a |\n| 0x4 | 0x1000 | a | dtb | shadow | both | M | x | | true? |\n| 0x5 | 0x1000 | a | dtb | shadow | both | M | x | | false |\n| 0x6 | 0x1000 | a | dtb | shadow | both | M | x | | native |\n| 0x7 | 0x1000 | a | dtb | shadow | both | M | x | | true |\n' "$H10" > "$W/STATIC.md"
+chk "  unknown · TBD · n/a · true? 도 미확정과 같다. false · native(na 로 시작하는 낱말) · true 는 아니다" \
+    "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(lambda a: (a["windows"], a["security_effect_empty"], a["security_effect_undetermined"], a["security_effect_true"]))(d["address_windows"])')" "(7, 4, 4, 1)"
 printf '# STATIC\n\n## 주소 창\n\n%s\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | 함수 0x10 | | false |\n' "$H10" > "$W/STATIC.md"
 chk "  전부 채우면 참고 항목 8 통과"                                       "$(vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(d["items"][7]["pass"], d["address_windows"]["security_effect_empty"])')" "(True, 0)"
 printf '# STATIC\n\n## 주소 창\n\n| base | size | name | source | model | phase | kind | evidence | bypass |\n|---|---|---|---|---|---|---|---|---|\n| 0x1000 | 0x1000 | a | dtb | shadow | both | M | x | |\n' > "$W/STATIC.md"
@@ -882,6 +1026,10 @@ chk "  row · unbacked · needed_by 의 뜻을 적는다"                       
 chk "  해시 행은 필요 조건이지 증명이 아니라고 적는다"                         "$(vgp_has "$VERMD" 'necessary condition, never a proof')" "yes"
 chk "verifier.md: 주소 창 표(address_windows, 항목 8)는 참고 지표이고 판정을 낮추지 않는다" \
     "$(vgp_has "$VERMD" '(`address_windows`, item 8') $(vgp_has "$VERMD" 'never lowers the verdict')" "yes yes"
+chk "verifier.md: check_change.sh 는 회차 단위 게이트이고, 반려하면 소스와 장부를 함께 되돌린다고 적는다" \
+    "$(vgp_has "$VERMD" 'is a **per-round** gate') $(vgp_has "$VERMD" 'rolls the sources **and**')" "yes yes"
+chk "  장부에 없는 패치는 개수가 보지 못하니 소스를 직접 읽으라고 적는다"                               "$(vgp_has "$VERMD" 'Read the source for comparison patches the ledger does not')" "yes"
+chk "  unevidenced 와 security_effect_undetermined 의 뜻을 적는다"                                   "$(vgp_has "$VERMD" '`unevidenced` means a row is there') $(vgp_has "$VERMD" '`security_effect_undetermined`')" "yes yes"
 
 # =============================================================================
 # 8. 증거 준비 (verify_prep.py)

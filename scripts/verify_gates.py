@@ -1952,7 +1952,13 @@ def ledger_issues(entries, tags=(), baseline=None, hash_engine=None):
     per-entry checks to entries that are new or edited: a fixer cannot repair the
     history it inherited, and blocking every round on an old entry would end the
     run. The kit's 22 "(기록 없음)" entries are reported by verify.py's record
-    item instead, which reads the whole ledger."""
+    item instead, which reads the whole ledger.
+
+    The checks are per round, so they hold only if a rejected entry never BECOMES baseline:
+    `check_change.sh restore` puts the ledger back to the snapshot (not just the sources) when
+    it rejects a round. Without that, the next snapshot would copy the rejected entry as
+    history and the identical patch retried one round later would pass every per-entry check
+    above (side_effect_empty, verify_unlabelled, hash_engine_row_missing)."""
     issues = []
     old = {entry_signature(e) for e in (baseline or [])}
 
@@ -2035,8 +2041,30 @@ HASH_ENGINE_VALUES = ("hardware", "software")
 _HASH_ENGINE_LINE = re.compile(
     r"^[\s>\-*+]*[`*_]*hash[_ -]engine[`*_]*\s*[:：=]\s*[`*_]*(\w+)[`*_]*(.*)$", re.I)
 _FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
-_NO_EVIDENCE = re.compile(r"^[\W_]*$|^[\W_]*(?:미확정|unconfirmed|unknown|n/?a|tbd|todo)", re.I)
+# A cell that says "nothing derived": empty, or it STARTS with a placeholder word. The English
+# words end at a word edge ((?![A-Za-z0-9_])): `nand_hash_fn 0x1234`, `native crypto SMC id`,
+# `tbdigest 0x5555` and `unknown_cmd 0x40` are evidence that merely begin with the letters of a
+# placeholder, and dropping them rejected a good row. 미확정 is Korean and takes endings
+# (미확정임, 미확정 — …), so it stays a prefix match.
+_NO_EVIDENCE = re.compile(
+    r"^[\W_]*$"
+    r"|^[\W_]*(?:미확정|(?:unconfirmed|unknown|n/?a|tbd|todo)(?![A-Za-z0-9_]))", re.I)
+# Text that says the value is a guess. A row that is hedged is not a derived fact
+# (CLAUDE.md section 7 rule 4: an undetermined value is written as undetermined, and then it
+# is not a row). A question mark anywhere, a hedge word at a word edge, or a Korean hedge.
+_HEDGE = re.compile(
+    r"[?？]"
+    r"|(?<![A-Za-z0-9_])(?:maybe|perhaps|probably|possibly|likely|unsure|unclear|undetermined|"
+    r"undecided|unverified|unconfirmed|guess(?:ed)?|presumably|assumed|tentative(?:ly)?)"
+    r"(?![A-Za-z0-9_])"
+    r"|미확정|미정|추정|추측|아마|불확실|불명|확인\s*필요|가정", re.I)
 _HEX_LITERAL = re.compile(r"0[xX][0-9A-Fa-f]+")
+
+
+def _unresolved(text):
+    """True when a cell or evidence text says nothing was derived (placeholder) or only
+    guesses (hedged)."""
+    return bool(_NO_EVIDENCE.search(text) or _HEDGE.search(text))
 
 
 def _clean_cell(cell):
@@ -2060,8 +2088,9 @@ def parse_hash_engine_rows(text):
     """Every `hash_engine` row in STATIC.md text (table row or one-line form), in file order.
 
     A row is `ok` when its value is hardware or software and its evidence is not a
-    placeholder and carries a hex literal (a function address or an SMC id). Rows inside a code
-    fence are skipped: a quoted example is not a derived fact."""
+    placeholder, is not hedged (a question mark, "maybe", 추정 ...) and carries a hex literal
+    (a function address or an SMC id). Rows inside a code fence are skipped: a quoted example is
+    not a derived fact."""
     rows, fence = [], False
     for lineno, raw in enumerate(text.splitlines(), 1):
         if _FENCE_RE.match(raw):
@@ -2076,22 +2105,25 @@ def parse_hash_engine_rows(text):
                 continue
             value = cells[1].lower()
             evidence = " | ".join(c for c in cells[2:] if c)
+            hedged = bool(_HEDGE.search(cells[1]) or _HEDGE.search(evidence))
             form = "table"
         else:
             m = _HASH_ENGINE_LINE.match(raw.strip())
             if not m:
                 continue
             value = m.group(1).lower()
+            hedged = bool(_HEDGE.search(m.group(2)))
             evidence = re.sub(r"^[\s(（\[,;:—–\-]*", "", m.group(2).strip())
             evidence = re.sub(r"^(?:evidence|근거)\s*[:：=]?\s*", "", evidence, flags=re.I)
             evidence = evidence.rstrip(") ）]").strip()
             form = "line"
         has_value = value in HASH_ENGINE_VALUES
         has_evidence = bool(evidence) and not _NO_EVIDENCE.search(evidence) \
-            and bool(_HEX_LITERAL.search(evidence))
+            and bool(_HEX_LITERAL.search(evidence)) and not hedged
         rows.append({"line": lineno, "form": form, "value": value, "evidence": evidence,
                      "ok": has_value and has_evidence,
-                     "has_value": has_value, "has_evidence": has_evidence})
+                     "has_value": has_value, "has_evidence": has_evidence,
+                     "hedged": hedged})
     return rows
 
 
@@ -2127,7 +2159,8 @@ def hash_engine_state(workdir):
         st["status"] = "unevidenced"
     else:
         st["status"] = "absent"
-    st["ignored"] = [{"line": r["line"], "value": r["value"], "has_evidence": r["has_evidence"]}
+    st["ignored"] = [{"line": r["line"], "value": r["value"], "has_evidence": r["has_evidence"],
+                      "hedged": r["hedged"]}
                      for r in rows if not r["ok"]]
     return st
 
@@ -2142,6 +2175,10 @@ def hash_engine_reason(state):
                 "예외는 열리지 않습니다" % state.get("line"))
     if status == "unevidenced":
         bad = state.get("ignored") or [{}]
+        if bad[-1].get("hedged"):
+            return ("STATIC.md 의 hash_engine 행(줄 %s)은 물음표·추정·미확정·maybe 같은 어림으로 "
+                    "적혀 있어 도출된 사실로 세지 않습니다 (근거 칸의 함수 주소·SMC id(0x…)를 "
+                    "단정형으로 다시 도출해 적어야 합니다)" % bad[-1].get("line"))
         return ("STATIC.md 의 hash_engine 행(줄 %s)은 근거 칸에 함수 주소·SMC id(0x…)가 없거나 값이 "
                 "hardware·software 가 아니라서 도출된 사실로 세지 않습니다" % bad[-1].get("line"))
     return "STATIC.md 에 해시가 하드웨어 엔진에서 계산된다는 행이 없습니다"
@@ -2234,9 +2271,13 @@ def address_windows_report(workdir, sources=()):
               columns_incomplete a table is there but lacks some of the columns
               missing            no such table in STATIC.md
       windows                    rows across the tables
-      security_effect_empty      rows whose security_effect cell is blank (or a dash): nobody
+      security_effect_empty      rows whose security_effect cell says nothing: blank, a dash, or
+                                 a placeholder or guess (미확정, unknown, tbd, n/a, "true?"). Nobody
                                  said whether the firmware reads that value on a signature
                                  verification path. Rows of a table without the column count.
+      security_effect_undetermined
+                                 the part of security_effect_empty that was written as a placeholder
+                                 or guess rather than left blank
       security_effect_true       rows that say true
 
     Machines that are not mixed-architecture (no handoff tick in the built sources) are not
@@ -2246,8 +2287,8 @@ def address_windows_report(workdir, sources=()):
                 "note": "혼합 아키텍처 머신이 아니라서 주소 창 표를 보지 않았습니다 "
                         "(머신 소스에 %s 없음)" % _MIXED_MARKER}
     out = {"applicable": True, "status": "missing", "tables": 0, "windows": 0,
-           "missing_columns": [], "security_effect_empty": 0, "security_effect_true": 0,
-           "note": None}
+           "missing_columns": [], "security_effect_empty": 0, "security_effect_undetermined": 0,
+           "security_effect_true": 0, "note": None}
     path = os.path.join(workdir, STATIC_NAME)
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -2272,6 +2313,13 @@ def address_windows_report(workdir, sources=()):
             cell = r[idx] if idx is not None and idx < len(r) else ""
             if not cell or re.fullmatch(r"[\W_]*", cell):
                 out["security_effect_empty"] += 1
+            elif _unresolved(cell):
+                # 미확정 / unknown / tbd / "true?" ...: the analyst is told to write 미확정 in
+                # exactly the cells it cannot derive. Nobody has said whether the firmware reads
+                # that value, so the row is as open as a blank one - counted there, and named
+                # separately so the report can say how many were written as undetermined.
+                out["security_effect_empty"] += 1
+                out["security_effect_undetermined"] += 1
             elif cell.lower() in ("true", "yes", "y", "예", "참"):
                 out["security_effect_true"] += 1
     out["missing_columns"] = missing

@@ -10,6 +10,14 @@
 #   check_change.sh <workdir> verify     # after the fixer edits - gate (JSON on stdout)
 #   check_change.sh <workdir> restore    # on violation - roll back to the baseline
 #
+# restore rolls back the machine sources AND the bypass record. A rejected change must not
+# leave its record behind: the next snapshot copies whatever the ledger holds as the
+# baseline, and an entry in the baseline is "history", which the per-round checks below
+# (4, 5) never look at again. Restoring only the sources let a rejected entry become
+# history, so the identical patch retried one round later passed with the record already
+# there. A source file the round created (absent from the snapshot) is removed too, or its
+# `/* bypass:<id> */` rows would outlive the entry they point to.
+#
 # Checks:
 #   1. exactly one source file changed  (several files at once means a batched change)
 #   2. hunks within MAX_HUNKS           (default 3, a realistic ceiling for one change)
@@ -47,6 +55,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$WD/06_machine"
 PRE="$WD/08_docs/.record/pre"
 PRE_LEDGER="$WD/08_docs/.record/pre_ledger.md"
+# The file name the ledger had at snapshot time (empty = there was no ledger). Its presence
+# marks a snapshot that restore may roll the ledger back from; a snapshot made by an older
+# version has no marker and its ledger is left as it is.
+PRE_LEDGER_NAME="$WD/08_docs/.record/pre_ledger.name"
 # Per-round snapshots. Without them a bypass whose mechanism is later disproven
 # can only be argued about: there is no record of the sources as they stood
 # before it, so nothing can take it back out and the wrong model keeps
@@ -74,7 +86,13 @@ case "$OP" in
     fi
     # The ledger as it stood, so verify can tell this round's entries from history.
     SBF="$(bypass_file)"
-    if [ -n "$SBF" ]; then cp "$SBF" "$PRE_LEDGER" 2>/dev/null || true; else rm -f "$PRE_LEDGER"; fi
+    if [ -n "$SBF" ]; then
+        cp "$SBF" "$PRE_LEDGER" 2>/dev/null || true
+        basename "$SBF" > "$PRE_LEDGER_NAME"
+    else
+        rm -f "$PRE_LEDGER"
+        : > "$PRE_LEDGER_NAME"
+    fi
     echo "check_change: snapshot $(find "$PRE" -type f 2>/dev/null | wc -l | tr -d ' ') files${ROUND:+ (round $ROUND)}"
     ;;
 
@@ -181,7 +199,32 @@ print(" / ".join(i.get("message", "") for i in iss[:3]))
         [ -f "$old" ] || continue
         cp "$old" "$SRC/$(basename "$old")"
     done
-    echo "check_change: 위반한 변경을 스냅샷으로 되돌렸습니다"
+    # A source the round created is part of the rejected change (verify counted it as one).
+    REMOVED=""
+    for cur in "$SRC"/*.c "$SRC"/*.h; do
+        [ -f "$cur" ] || continue
+        [ -f "$PRE/$(basename "$cur")" ] && continue
+        rm -f "$cur" && REMOVED="$REMOVED $(basename "$cur")"
+    done
+    # The bypass record goes back to the snapshot too (see the header).
+    LEDGER_NOTE=""
+    if [ -f "$PRE_LEDGER_NAME" ]; then
+        LNAME="$(basename "$(cat "$PRE_LEDGER_NAME" 2>/dev/null)")"
+        if [ -n "$LNAME" ] && [ "$LNAME" != "." ] && [ -f "$PRE_LEDGER" ]; then
+            cp "$PRE_LEDGER" "$SRC/$LNAME"
+            # bypass_file() prefers bypasses.md: one created this round would shadow the
+            # legacy-named ledger that was there at snapshot time.
+            [ "$LNAME" = "bypasses.md" ] || rm -f "$SRC/bypasses.md"
+            LEDGER_NOTE="; 우회 기록($LNAME)도 스냅샷 시점으로"
+        elif [ -z "$LNAME" ] || [ "$LNAME" = "." ]; then
+            # No ledger existed at snapshot time: whatever is there was written this round.
+            if [ -f "$SRC/bypasses.md" ] || [ -f "$SRC/우회_패치_목록.md" ]; then
+                rm -f "$SRC/bypasses.md" "$SRC/우회_패치_목록.md"
+                LEDGER_NOTE="; 이번 회차에 새로 쓴 우회 기록은 지웠습니다"
+            fi
+        fi
+    fi
+    echo "check_change: 위반한 변경을 스냅샷으로 되돌렸습니다${REMOVED:+ (새 소스 삭제:$REMOVED)}${LEDGER_NOTE}"
     ;;
 
   *) echo "check_change: unknown op '$OP'" >&2; exit 1;;

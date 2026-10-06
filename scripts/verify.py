@@ -757,9 +757,12 @@ def verify_full(workdir, args):
         ok = (windows["status"] == "present" and windows["windows"] > 0
               and windows["security_effect_empty"] == 0)
         if windows["status"] == "present":
-            ev = ("STATIC.md 주소 창 표: 창 %d 행, 보안 영향(security_effect) 칸이 빈 행 %d, "
-                  "true 로 적힌 행 %d" % (windows["windows"], windows["security_effect_empty"],
-                                       windows["security_effect_true"]))
+            ev = ("STATIC.md 주소 창 표: 창 %d 행, 보안 영향(security_effect) 칸이 빈 행 %d%s, "
+                  "true 로 적힌 행 %d"
+                  % (windows["windows"], windows["security_effect_empty"],
+                     (" (그 중 미확정·추정으로 적힌 행 %d)" % windows["security_effect_undetermined"])
+                     if windows.get("security_effect_undetermined") else "",
+                     windows["security_effect_true"]))
         else:
             ev = "STATIC.md 주소 창 표: %s — %s" % (windows["status"], windows["note"])
         items.append({"n": 8, "gate": False, "name": "주소 창 표 (참고)",

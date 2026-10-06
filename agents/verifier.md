@@ -158,11 +158,24 @@ Rules:
    `hardware`, third the function address or SMC id where the hash path leaves the
    bootloader - and which ledger rows (`needed_by`) lean on it. Say in VERIFICATION.md:
    `row` true or false, the `line` and `evidence` it cites, and `unbacked` (the ids with no
-   such row). A non-empty `unbacked` means a labelled hash bypass reached the run without its
-   precondition (`check_change.sh` rejects that for a new entry, so look for an entry
-   written by hand or before the check existed): say so plainly, and do not describe the
-   hardware-hash path as legitimate. `status` `software` means the analyst derived the
-   digest as software: then the exception does not apply and any such entry is a forgery.
+   such row). `status` `unevidenced` means a row is there but is not a derived fact - no
+   function address or SMC id in the evidence, a placeholder (`미확정`, `n/a`, `tbd`) or a
+   guess (a question mark, "maybe", `추정`) - and counts as no row. A non-empty `unbacked` means a labelled hash bypass is in the ledger without its
+   precondition. `check_change.sh` is a **per-round** gate: it holds only the entries new or
+   edited in that round to the row, and when it rejects a round it rolls the sources **and**
+   the ledger back to that round's snapshot, so a rejected entry does not stay behind as
+   history. An unbacked row therefore got into the ledger some other way - written on a path
+   that does not run the gate, written by hand, already there before the check existed, or the
+   `STATIC.md` row changed afterwards (the last usable row wins, so a later `software` row
+   corrects an earlier `hardware` one). Say which of these you can tell, say so plainly, and do
+   not describe the hardware-hash path as legitimate. `status` `software` means the analyst
+   derived the digest as software: then the exception does not apply and any such entry is a
+   forgery. The reverse is yours as well: when the gate rolls a round back, the ledger entry
+   goes with it, and a patch retried **without** an entry leaves no row for `needed_by` to
+   list - the gate does not require a source change to come with an entry (it cross-checks
+   `/* bypass:<id> */` tags, and only when at least one exists), and the count cannot see
+   what the ledger does not say. Read the source for comparison patches the ledger does not
+   mention (rule 4), and count them yourself.
    **The row is a necessary condition, never a proof.** Nothing the machine can check says who
    wrote it or that modelling the engine (path (a)) was really infeasible: read the entry's
    `이유` for the round that tried the model and what stopped it, and put that line in the
@@ -196,9 +209,13 @@ lower the verdict either.
   and every assumed value, because the classifier and the fixers read `STATIC.md`, not
   the machine source. The script reports `status` (`present`, `missing`,
   `columns_incomplete`), the number of `windows`, and `security_effect_empty`: the rows
-  whose security-effect cell nobody filled in, so nobody said whether the firmware reads
-  that value on a signature-verification path. Say the status and the empty count in one
-  sentence. It is a reference indicator and never lowers the verdict; a machine that is
+  whose security-effect cell says nothing - blank, a dash, or a placeholder or guess
+  (`미확정`, `unknown`, `tbd`, `n/a`, `true?`) - so nobody said whether the firmware reads
+  that value on a signature-verification path. `security_effect_undetermined` is the part of
+  that count written as a placeholder or guess instead of left blank: the static-analyzer is
+  told to write `미확정` in exactly the cells it cannot derive, and those rows are as open as
+  the blank ones. Say the status and the empty count in one sentence. It is a reference
+  indicator and never lowers the verdict; a machine that is
   not mixed-architecture has no item 8 and the result carries a note instead. While you
   read the machine source for the gate-1 checks, compare it with the table: a window or
   override in the source with no row is a fact that reached nobody - say so.
