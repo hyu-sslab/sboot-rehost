@@ -38,7 +38,12 @@
 #                           prefix, an ERE (memdump_observe.py: used when the default
 #                           "[pid:comm]" shape is not what this target's kernel prints). It is
 #                           handed to the memdump scan as KERNEL_TASK_REGEX; a KERNEL_TASK_REGEX
-#                           already in the environment wins.
+#                           already in the environment wins. A shape too loose to name a task
+#                           (fewer than 3 fixed characters, or one that matches plain task-less
+#                           text) is refused and the default applies; the scan report and
+#                           observation.json (task_regex) say which shape judged and which was
+#                           refused, and a custom shape that decided kernel_alive is named in
+#                           kernel_alive_evidence.task_shape.
 #
 # Environment (all optional; unset = the behaviour before they existed):
 #   MAX_EXCEPTIONS          end the round once the trace holds this many exceptions (0 = never)
@@ -210,27 +215,36 @@ else
 fi
 # The shape of a kernel line's task prefix is a property of the target's kernel, so the
 # analyst writes it into the workspace (kernel_task_regex.txt); only an explicit
-# KERNEL_TASK_REGEX in the environment outranks that. A shape that does not compile is
-# said so and dropped - the default shape then applies, and the scan report names the
-# pattern that judged the round (task_regex).
+# KERNEL_TASK_REGEX in the environment outranks that. The shape decides what counts as a
+# running kernel, so it is checked when it is read (memdump_observe.py task-regex): one that
+# does not compile is said so and dropped; one that compiles but is too loose to name a task
+# (exit 3 - `\w+` and the like, which the bootloader's own lines in a shared ring satisfy)
+# is still handed on, and the observer refuses it and says so in the scan report. Either way
+# the default shape then applies, and the scan report names the pattern that judged the round
+# (task_regex: pattern, custom, rejected).
 if [ "$MEMDUMP" = "1" ]; then
     TASK_RX_FILE="$WORKDIR/kernel_task_regex.txt"
+    TASK_RX_ERR="$(mktemp -u "${TMPDIR:-/tmp}/sboot_taskrx.XXXXXX")"
     if [ -n "${KERNEL_TASK_REGEX:-}" ]; then
-        if python3 "$HERE/memdump_observe.py" task-regex --value "$KERNEL_TASK_REGEX" >/dev/null 2>&1; then
-            echo "run_full: 커널 태스크 접두 형식: 환경의 KERNEL_TASK_REGEX" >&2
-        else
-            echo "run_full: 환경의 KERNEL_TASK_REGEX 가 올바른 정규식이 아니어서 쓰지 않습니다" >&2
-            unset KERNEL_TASK_REGEX
-        fi
+        python3 "$HERE/memdump_observe.py" task-regex --value "$KERNEL_TASK_REGEX" >/dev/null 2>"$TASK_RX_ERR"
+        case $? in
+            0) echo "run_full: 커널 태스크 접두 형식: 환경의 KERNEL_TASK_REGEX" >&2 ;;
+            3) echo "run_full: 환경의 KERNEL_TASK_REGEX 가 너무 느슨해 판정에 쓰지 않습니다 — 기본 형식(\"[pid:comm]\")으로 판정합니다: $(tr '\n' ' ' < "$TASK_RX_ERR")" >&2 ;;
+            *) echo "run_full: 환경의 KERNEL_TASK_REGEX 가 올바른 정규식이 아니어서 쓰지 않습니다" >&2
+               unset KERNEL_TASK_REGEX ;;
+        esac
     fi
     if [ -z "${KERNEL_TASK_REGEX:-}" ] && [ -s "$TASK_RX_FILE" ]; then
-        if TASK_RX=$(python3 "$HERE/memdump_observe.py" task-regex --file "$TASK_RX_FILE" 2>/dev/null); then
-            export KERNEL_TASK_REGEX="$TASK_RX"
-            echo "run_full: 커널 태스크 접두 형식: kernel_task_regex.txt ($TASK_RX)" >&2
-        else
-            echo "run_full: kernel_task_regex.txt 에 올바른 정규식이 없어 기본 형식(\"[pid:comm]\")으로 판정합니다" >&2
-        fi
+        TASK_RX=$(python3 "$HERE/memdump_observe.py" task-regex --file "$TASK_RX_FILE" 2>"$TASK_RX_ERR")
+        case $? in
+            0) export KERNEL_TASK_REGEX="$TASK_RX"
+               echo "run_full: 커널 태스크 접두 형식: kernel_task_regex.txt ($TASK_RX)" >&2 ;;
+            3) export KERNEL_TASK_REGEX="$TASK_RX"
+               echo "run_full: kernel_task_regex.txt 의 형식이 너무 느슨해 판정에 쓰지 않습니다 — 기본 형식(\"[pid:comm]\")으로 판정합니다: $(tr '\n' ' ' < "$TASK_RX_ERR")" >&2 ;;
+            *) echo "run_full: kernel_task_regex.txt 에 올바른 정규식이 없어 기본 형식(\"[pid:comm]\")으로 판정합니다" >&2 ;;
+        esac
     fi
+    rm -f "$TASK_RX_ERR"
 fi
 # The host clock (marks, the guest-reset signal) is a statement about timing, so it is on
 # only when the plan is, or when reset patterns were configured. The host LINES themselves

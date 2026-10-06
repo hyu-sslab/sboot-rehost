@@ -135,7 +135,14 @@ def main(argv):
     adv = int(env("FAKE_ADV", "10"))
     task = env("FAKE_TASK", "[1:swapper/0]")
 
+    bare = int(env("FAKE_BARE", "0"))
+    bare_text = env("FAKE_BARE_TEXT", "boot stage")
+
     def on_dump(mon):
+        if mon.dumps == 0:
+            # the bootloader's own lines in a shared ring: a timestamp, and no task at all
+            for i in range(bare):
+                ring.emit("%s %d ready" % (bare_text, i), 0.1)
         if mon.dumps == 0 and env("FAKE_BANNER", "1") == "1":
             ring.emit("<0>-(0)[0:swapper]Linux version 9.9.9-test", 0.1)
         ring.emit_many(adv, task=task)
@@ -889,6 +896,119 @@ chk "[태스크 형식] 깨진 정규식은 밝히고 기본 형식으로 돌아
     "$(grep -c 'kernel_task_regex.txt 에 올바른 정규식이 없어' "$OBW11/err_1.txt") $(ob_jget "$OBW11/obs_1.json" "d['run_ok'], d['milestone']") $(ob_jget "$OBW11/07_logs/memdump_scan_1.json" "d['task_regex']['custom']")" \
     "1 True kernel_entry False"
 
+# 12i. 태스크 형식의 타당성: 분석가가 고른 형식이 판정을 느슨하게 만들 수 없다.
+# 링을 부트로더와 커널이 함께 쓰면 부트로더 줄에도 타임스탬프는 있고 태스크만 없다. 느슨한 형식
+# (예: [a-z]+ [a-z]+ 나 \w+) 은 그 줄을 "태스크 줄" 로 읽어, 커널이 한 번도 돌지 않은 링에서
+# kernel_alive 를 인정한다. 형식을 읽을 때 걸러야 하고, 걸렀다는 사실이 관측에 남아야 한다.
+ob_bare_ws() {   # $1 이름 -> 작업 폴더 (링에 부트로더 줄만 있고 커널 줄은 없다. 토큰은 그 줄에 맞는다)
+    local wd; wd=$(ob_ws "$1"); cp "$OB/plan_e2e.json" "$wd/memdump_plan.json"; cp "$OB/sm_e2e.json" "$wd/stage_map.json"
+    printf 'kernel_entry\tjump to K64\nkernel_alive\tboot stage\tmemdump\n' > "$wd/milestone_tokens.txt"
+    echo "$wd"
+}
+ob_bare_round() {   # $1 작업폴더 — 환경변수는 호출 쪽에서. 커널 줄 0, 배너 없음, 부트로더 줄 4
+    TIMEOUT=4 TIMEOUT_PROBE=0 FAKE_RUN=30 FAKE_BANNER=0 FAKE_ADV=0 FAKE_BARE=4 ob_round "$1" 1 "kernel_entry,kernel_alive"
+}
+OBW13=$(ob_bare_ws e2e_rx_loose_file); printf '[a-z]+ [a-z]+\n' > "$OBW13/kernel_task_regex.txt"
+KERNEL_TASK_REGEX= ob_bare_round "$OBW13"
+chk "[느슨한 형식] 부트로더 줄뿐인 링에서 kernel_alive 를 인정하지 않는다 (파일의 형식)" \
+    "$(ob_jget "$OBW13/obs_1.json" "d['run_ok'], d['milestone'], d['kernel_alive_evidence']")" "True kernel_entry None"
+chk "[느슨한 형식] 관측 문서의 task_regex 가 기본 형식으로 돌아갔고 무엇을 왜 거절했는지 말한다" \
+    "$(ob_jget "$OBW13/obs_1.json" "d['task_regex']['custom'], d['task_regex']['rejected']['pattern'], len(d['task_regex']['rejected']['problems']) >= 1")" \
+    "False [a-z]+ [a-z]+ True"
+chk "[느슨한 형식] 이유에 고정 글자 수와 태스크 없는 줄에 맞는다는 사실이 있다" \
+    "$(ob_jget "$OBW13/obs_1.json" "any('고정 글자가 0 개' in x for x in d['task_regex']['rejected']['problems']), any('태스크가 없는 줄에도 맞음' in x for x in d['task_regex']['rejected']['problems'])")" "True True"
+chk "[느슨한 형식] stderr 가 거절했다고 밝힌다" "$(grep -c 'kernel_task_regex.txt 의 형식이 너무 느슨해 판정에 쓰지 않습니다' "$OBW13/err_1.txt")" "1"
+chk "[느슨한 형식] 거절 뒤의 판정은 기본 형식의 것이다 (태스크 줄 0, 도달한 memdump 칸 없음)" \
+    "$(ob_jget "$OBW13/07_logs/memdump_scan_1.json" "d['task_lines'], d['reached']")" "0 []"
+OBW14=$(ob_bare_ws e2e_rx_loose_env)
+KERNEL_TASK_REGEX='\w+' ob_bare_round "$OBW14"
+chk "[느슨한 형식] 환경의 KERNEL_TASK_REGEX 도 같다 (\\w+ 는 거절, 인정 없음, 거절이 기록에 남는다)" \
+    "$(ob_jget "$OBW14/obs_1.json" "d['milestone'], d['task_regex']['custom'], d['task_regex']['rejected']['pattern']")" 'kernel_entry False \w+'
+chk "[느슨한 형식] 환경의 형식도 stderr 에 거절을 밝힌다" "$(grep -c '환경의 KERNEL_TASK_REGEX 가 너무 느슨해' "$OBW14/err_1.txt")" "1"
+OBW15=$(ob_bare_ws e2e_rx_probe); printf 'boot|jump|stage\n' > "$OBW15/kernel_task_regex.txt"
+KERNEL_TASK_REGEX= ob_bare_round "$OBW15"
+chk "[느슨한 형식] 고정 글자가 충분해도 태스크 없는 줄에 맞으면 거절한다 (boot|jump|stage)" \
+    "$(ob_jget "$OBW15/obs_1.json" "d['milestone'], d['task_regex']['rejected']['pattern']")" "kernel_entry boot|jump|stage"
+
+# 줄을 가르는 올바른 형식: 링에 부트로더 줄 3개와 커널 줄이 섞여 있고, 형식은 커널 줄에만 맞는다
+OBW16=$(ob_rx_ws e2e_rx_mixed); printf '\\{comm=([a-z]+)\\}\n' > "$OBW16/kernel_task_regex.txt"
+KERNEL_TASK_REGEX= TIMEOUT=4 TIMEOUT_PROBE=0 FAKE_RUN=30 FAKE_BANNER=0 FAKE_BARE=3 FAKE_TASK='{comm=init}' \
+    ob_round "$OBW16" 1 "kernel_entry,kernel_alive"
+chk "[형식 보고] 줄을 가르는 커스텀 형식은 인정하고, 어떤 형식이 판정했는지 관측 문서와 증거에 둘 다 남긴다" \
+    "$(ob_jget "$OBW16/obs_1.json" "d['milestone'], d['task_regex']['custom'], d['task_regex']['pattern'], d['task_regex']['discriminates'], d['kernel_alive_evidence']['task_shape']['custom'], d['kernel_alive_evidence']['task_shape']['discriminates']")" \
+    'kernel_alive True \{comm=([a-z]+)\} True True True'
+chk "[형식 보고] 형식이 맞춘 줄 수 · 기본 형식이 맞춘 줄 수 · 형식만 인정한 줄의 예" \
+    "$(ob_jget "$OBW16/obs_1.json" "d['task_regex']['task_lines'] > 0, d['task_regex']['total_lines'] - d['task_regex']['task_lines'], d['task_regex']['default_task_lines'], len(d['task_regex']['only_custom_examples']), '{comm=init}' in d['task_regex']['only_custom_examples'][0]")" \
+    "True 3 0 3 True"
+chk "[형식 보고] 증거의 note 가 커스텀 형식이 판정했다고 말한다 (기본 형식이 아니다)" \
+    "$(ob_jget "$OBW16/obs_1.json" "'커스텀 태스크 형식' in d['kernel_alive_evidence']['note'], '미검증' in d['kernel_alive_evidence']['note']")" "True False"
+# 링의 모든 줄에 맞는 형식은 인정은 하되 줄을 가르는지 확인되지 않았다고 적는다 (위 12h 의 OBW9)
+chk "[형식 보고] 모든 줄에 맞는 커스텀 형식은 discriminates=false 와 '형식 미검증' 이 증거에 남는다" \
+    "$(ob_jget "$OBW9/obs_1.json" "d['milestone'], d['task_regex']['discriminates'], d['kernel_alive_evidence']['task_shape']['discriminates'], '형식 미검증' in d['kernel_alive_evidence']['note']")" \
+    "kernel_alive False False True"
+# 기본 형식은 보고가 가볍다: 거절도 커스텀도 없다
+OBW17=$(ob_ws e2e_rx_default); cp "$OB/plan_e2e.json" "$OBW17/memdump_plan.json"; cp "$OB/sm_e2e.json" "$OBW17/stage_map.json"
+KERNEL_TASK_REGEX= TIMEOUT=4 TIMEOUT_PROBE=0 FAKE_RUN=30 ob_round "$OBW17" 1 "kernel_entry,kernel_alive"
+chk "[형식 보고] 기본 형식이면 custom=false · rejected=null 이고 증거의 note 에 형식 얘기가 없다" \
+    "$(ob_jget "$OBW17/obs_1.json" "d['milestone'], d['task_regex']['custom'], d['task_regex']['rejected'], d['kernel_alive_evidence']['task_shape']['custom'], '형식' in d['kernel_alive_evidence']['note']")" \
+    "kernel_alive False None False False"
+chk "[형식 보고] 메모리 덤프 판정이 없으면 task_regex 는 null (키는 있다)" \
+    "$(ob_jget "$OBW6/obs_1.json" "'task_regex' in d, d['task_regex']")" "True None"
+
+# 스캔 단위: 이슈의 재현. 부트로더 줄 둘 (타임스탬프 있고 태스크 없음) + 줄에 맞는 토큰
+printf 'kernel_alive\tstarted\tmemdump\n' > "$OB/tok_lazy.txt"
+printf '1.000000 foo started\n2.000000 bar stuff\n' > "$OB/k_lazy.log"
+python3 "$MO" scan --tokens "$OB/tok_lazy.txt" --log "$OB/k_lazy.log" > "$OB/scan_lazy0.json"
+KERNEL_TASK_REGEX='.' python3 "$MO" scan --tokens "$OB/tok_lazy.txt" --log "$OB/k_lazy.log" > "$OB/scan_lazy1.json" 2>/dev/null
+KERNEL_TASK_REGEX='\w+' python3 "$MO" scan --tokens "$OB/tok_lazy.txt" --log "$OB/k_lazy.log" > "$OB/scan_lazy2.json" 2>/dev/null
+chk "scan: 기본 형식이면 부트로더 줄만 있는 링은 kernel_alive 가 아니다 (기준)" "$(ob_jget "$OB/scan_lazy0.json" "d['reached'], d['task_lines']")" "[] 0"
+chk "scan: 느슨한 형식 '.' · '\\w+' 는 같은 링에서도 kernel_alive 를 만들지 못한다 (거절되어 기본 형식으로)" \
+    "$(ob_jget "$OB/scan_lazy1.json" "d['reached'], d['task_lines'], d['task_regex']['custom']") $(ob_jget "$OB/scan_lazy2.json" "d['reached'], d['task_lines'], d['task_regex']['custom']")" \
+    "[] 0 False [] 0 False"
+chk "scan: 거절된 형식이 보고에 남는다" "$(ob_jget "$OB/scan_lazy1.json" "d['task_regex']['rejected']['pattern']")" "."
+# 줄을 가르는 형식의 보고와 모든 줄에 맞는 형식의 보고
+printf '1.000000 boot stage 0 ready\n1.100000 boot stage 1 ready\n2.000000 <0>.(0){comm=init}msg a\n2.100000 <0>.(0){comm=kworker}msg b\n2.200000 <0>.(0)[1:swapper/0]msg c\n' > "$OB/k_mixed.log"
+printf 'kernel_alive\tmsg\tmemdump\n' > "$OB/tok_msg.txt"
+KERNEL_TASK_REGEX='\{comm=([a-z]+)\}' python3 "$MO" scan --tokens "$OB/tok_msg.txt" --log "$OB/k_mixed.log" > "$OB/scan_mixed.json"
+chk "scan: 커스텀 형식 보고 — 줄 수 · 기본 형식과의 차이 · 줄을 가르는가" \
+    "$(ob_jget "$OB/scan_mixed.json" "d['task_regex']['total_lines'], d['task_regex']['task_lines'], d['task_regex']['default_task_lines'], d['task_regex']['discriminates'], d['task_lines']")" "5 2 0 True 2"
+chk "scan: 커스텀 형식이 인정한 줄의 예는 형식만 인정한 줄이다 (기본 형식이 맞춘 줄은 뺀다)" \
+    "$(ob_jget "$OB/scan_mixed.json" "len(d['task_regex']['only_custom_examples']), all('{comm=' in x for x in d['task_regex']['only_custom_examples'])")" "2 True"
+chk "scan: 증거의 task_shape 는 보고와 같은 사실" \
+    "$(ob_jget "$OB/scan_mixed.json" "d['alive_evidence']['task_shape']")" \
+    "{'pattern': '\\\\{comm=([a-z]+)\\\\}', 'custom': True, 'rejected': None, 'discriminates': True, 'task_lines': 2, 'total_lines': 5}"
+printf '2.000000 <0>.(0){comm=init}msg a\n2.100000 <0>.(0){comm=kworker}msg b\n' > "$OB/k_allcustom.log"
+KERNEL_TASK_REGEX='\{comm=([a-z]+)\}' python3 "$MO" scan --tokens "$OB/tok_msg.txt" --log "$OB/k_allcustom.log" > "$OB/scan_allc.json"
+chk "scan: 모든 줄에 맞는 커스텀 형식은 인정하되 discriminates=false 와 note 에 '형식 미검증'" \
+    "$(ob_jget "$OB/scan_allc.json" "d['reached'], d['task_regex']['discriminates'], '형식 미검증' in d['alive_evidence']['note']")" "['kernel_alive'] False True"
+
+# 거절된 뒤 기본 형식이 판정해 인정하는 경우에도, 지정한 형식이 거절됐다는 사실이 증거에 남는다
+KERNEL_TASK_REGEX='\w+' python3 "$MO" scan --tokens "$OB/tok.txt" --log "$OB/k_ok.log" > "$OB/scan_refused_ok.json" 2>/dev/null
+chk "scan: 느슨한 형식이 거절되고 기본 형식이 kernel_alive 를 인정하면 증거가 그 사실을 말한다" \
+    "$(ob_jget "$OB/scan_refused_ok.json" "'kernel_alive' in d['reached'], d['alive_evidence']['task_shape']['custom'], d['alive_evidence']['task_shape']['rejected']['pattern'], '너무 느슨해 쓰지 않음' in d['alive_evidence']['note']")" \
+    'True False \w+ True'
+
+# task-regex: 올바르면 0, 컴파일 안 되면 1, 컴파일은 되지만 너무 느슨하면 3 (그래도 출력은 한다)
+OB_R=""
+for v in '\{comm=([a-z]+)\}' '(' '\w+' '.' '[a-z]+ [a-z]+' 'a|bcdef' 'boot|jump|stage' 'x*' '\[\w+\]'; do
+    python3 "$MO" task-regex --value "$v" >/dev/null 2>&1; OB_R="$OB_R$? "
+done
+chk "task-regex: 올바른 형식 0 · 깨진 형식 1 · 느슨한 형식 3 (\\w+ · . · 클래스뿐 · 가장 가난한 가지 · 태스크 없는 줄에 맞음 · 빈 일치 · 고정 글자 2개)" "$OB_R" "0 1 3 3 3 3 3 3 3 "
+printf '\\w+\n' > "$OB/rx_loose.txt"
+chk "task-regex: 느슨한 형식도 쓴 그대로 출력하고(호출자가 넘겨 거절이 보고되게) 이유를 stderr 에" \
+    "$(python3 "$MO" task-regex --file "$OB/rx_loose.txt" 2>"$OB/rx_loose.err"; echo " rc=$?") $(grep -c '너무 느슨\|판정에 쓰지 않습니다' "$OB/rx_loose.err")" '\w+ rc=3 1'
+OB_R=$(PYTHONPATH="$S" python3 - <<'PY'
+import memdump_observe as m
+f = lambda p: m.min_literals(m.ere_to_python(p))
+print(f(r"\w+"), f("."), f("x*"), f(r"[a-z]+ [a-z]+"), f(r"\[\w+\]"), f(r"\{comm=([a-z]+)\}"), f(m.DEFAULT_TASK_REGEX))
+print(f("a|bcdef"), f("abc|de"), f("(abc)?de"), f("(abc){2}"), f("abc+"), f(r"(?=abc)\w+"), f(r"<[[:digit:]]+\|([[:alpha:]_]+)>"))
+print(m.assess_task_regex(m.DEFAULT_TASK_REGEX, m.re.compile(m.DEFAULT_TASK_REGEX)))
+PY
+)
+chk "고정 글자 수: 클래스 · . · 집합 · 양화로 0 회 허용된 것은 세지 않는다" "$(echo "$OB_R" | sed -n 1p)" "0 0 0 0 2 7 3"
+chk "고정 글자 수: 갈래는 가장 가난한 쪽 · 선택 묶음은 0 · 반복은 곱 · 앞내다보기는 0" "$(echo "$OB_R" | sed -n 2p)" "1 2 2 6 3 0 3"
+chk "고정 글자 수: 기본 [pid:comm] 형식은 하한 안에 든다 (거절되지 않는다)" "$(echo "$OB_R" | sed -n 3p)" "[]"
+
 # 14. 계획의 영역 → 머신의 보호 영역 문자열, 태스크 형식 파일 읽기, ERE → Python
 printf '{"channel":"memdump","region_base":"0x50100000","region_size":"256K","console_size":4096}\n' > "$OB/plan_k.json"
 printf '{"channel":"memdump","region_base":"0xffffffffffffff00","region_size":256}\n' > "$OB/plan_wrap.json"
@@ -964,6 +1084,28 @@ chk "RESUME: 커널 로그 · 호스트 로그 경로와 줄 수를 근거 로�
 chk "RESUME: 경로가 null 이거나 키가 없으면 줄을 만들지 않는다 (없는 파일을 가리키지 않는다)" \
     "$(grep -c '커널 로그\|호스트 로그' "$OBR/null/RESUME.md") $(grep -c '커널 로그\|호스트 로그' "$OBR/old/RESUME.md")" "0 0"
 chk "RESUME: 런북 단계 칸을 만들지 않는다 (가이드가 없는 기록을 주장하지 않게)" "$(grep -ci 'runbook\|런북' "$OBR/with/RESUME.md")" "0"
+# 태스크 형식: 기본이 아니었던 판정은 인계 문서에 남는다 (거절된 형식 · 모든 줄에 맞은 커스텀 형식)
+mkdir -p "$OBR/shape_custom" "$OBR/shape_rejected" "$OBR/shape_default" "$OBR/shape_sep"
+python3 - "$OBR" <<'PY'
+import json, sys
+base = {"round": 3, "goal": "kernel_alive", "stop": True, "stop_reason": "EXHAUSTED"}
+shapes = {
+    "shape_custom": {"pattern": r"\{comm=([a-z]+)\}", "custom": True, "rejected": None, "discriminates": False},
+    "shape_rejected": {"pattern": r"\[pid\]", "custom": False,
+                       "rejected": {"pattern": r"\w+", "problems": ["고정 글자가 0 개뿐", "태스크가 없는 줄에도 맞음: x"]}},
+    "shape_default": {"pattern": r"\[pid\]", "custom": False, "rejected": None},
+    "shape_sep": {"pattern": "x", "custom": True, "rejected": None, "discriminates": True},
+}
+for name, shape in shapes.items():
+    json.dump(dict(base, task_regex=shape), open("%s/%s/observation.json" % (sys.argv[1], name), "w"))
+PY
+for d in shape_custom shape_rejected shape_default shape_sep; do python3 "$S/make_resume.py" "$OBR/$d" >/dev/null 2>&1; done
+chk "RESUME: 모든 줄에 맞은 커스텀 형식은 형식과 '확인되지 않음' 을 적는다" \
+    "$(grep -c '^- 커널 태스크 형식: 커스텀 `\\{comm=(\[a-z\]+)\\}` 로 판정했다 (링의 모든 줄에 맞아 .*확인되지 않음)$' "$OBR/shape_custom/RESUME.md")" "1"
+chk "RESUME: 거절된 형식은 무엇을 왜 거절했고 기본 형식으로 판정했다고 적는다" \
+    "$(grep -c '^- 커널 태스크 형식: 지정한 `\\w+` 은 너무 느슨해 쓰지 않았고 기본 형식으로 판정했다 (고정 글자가 0 개뿐; 태스크가 없는 줄에도 맞음: x)$' "$OBR/shape_rejected/RESUME.md")" "1"
+chk "RESUME: 기본 형식이거나 줄을 가른 커스텀 형식은 경고 문구 없이 형식만 (또는 아무것도) 적는다" \
+    "$(grep -c '커널 태스크 형식' "$OBR/shape_default/RESUME.md") $(grep -c '확인되지 않음' "$OBR/shape_sep/RESUME.md") $(grep -c '^- 커널 태스크 형식: 커스텀 `x` 로 판정했다$' "$OBR/shape_sep/RESUME.md")" "0 0 1"
 
 # 16. run_round.sh 의 계약: 지문이 가리키는 로그 파일이 실제로 있을 때만 경로로 싣는다
 OBS_STUB="$OB/stub_scripts"; mkdir -p "$OBS_STUB"; cp -R "$S"/. "$OBS_STUB"/

@@ -184,7 +184,8 @@ PY
 #   fp_add_host for the one fact such a round can still carry).
 #
 #     channels            {uart_bytes, kernel_lines, host_lines}
-#     kernel              depth of the kernel channel + the evidence kernel_alive rests on
+#     kernel              depth of the kernel channel + the evidence kernel_alive rests on +
+#                         the task-line shape that judged it (task_regex)
 #     guest_reset_signal  the guest reset right after the jump (host-line patterns)
 #     early_exit          the run was ended by the exception threshold
 fp_add_channels() {
@@ -235,6 +236,9 @@ fp["kernel"] = {
     "alive_withheld": bool(scan and scan.get("alive_evidence")
                            and "kernel_alive" not in (fp.get("milestones_reached") or [])),
     "alive_rejected": (scan.get("hits") or {}).get("kernel_alive_rejected") if scan else None,
+    # The task-line shape that judged the memory-dump channel: kept whether or not kernel_alive
+    # was credited, so a shape that was refused (too loose) or one that credited it is on record.
+    "task_regex": scan.get("task_regex") if scan else None,
     "probe_uniq": int(probe_uniq) if probe_uniq not in ("", "null") else None,
     "stats": kstat_p if kstat else "",
     "scan": scan_p if scan else "",

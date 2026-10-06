@@ -30,6 +30,9 @@
 #                                              such a line (no plan needed) or a channel was on;
 #                                              null when the machine said nothing.
 #   channels         {uart_bytes, kernel_lines, host_lines}   the line counts behind the paths
+#   task_regex       the task-line shape that judged the memory-dump channel ({pattern, custom,
+#                    rejected, ...}); null when no memory-dump scan ran. A custom shape that
+#                    decided kernel_alive is also named in kernel_alive_evidence.task_shape.
 #
 # Steps: journal try-start -> change snapshot -> run -> stop conditions -> merge.
 
@@ -167,8 +170,16 @@ observation = {
         "kernel_lines": chan.get("kernel_lines", 0),
         "host_lines": chan.get("host_lines", 0),
     },
-    # null: no evidence. An object: which line, from which channel, at which kernel time.
+    # null: no evidence. An object: which line, from which channel, at which kernel time, and
+    # (memory dump) `task_shape`: the task-line shape that decided it - a custom one chosen for
+    # this target is named there and in `note`.
     "kernel_alive_evidence": alive_evidence,
+    # The task-line shape that judged the memory-dump channel this round, whether or not it
+    # credited kernel_alive: {pattern, custom, rejected} and, for a custom shape, how it behaved
+    # on this ring (total_lines, task_lines, default_task_lines, discriminates,
+    # only_custom_examples). `rejected` = {pattern, problems} when the shape written for this
+    # target was too loose to use and the default judged instead. null = no memory-dump scan.
+    "task_regex": kern.get("task_regex"),
     # Where this round's kernel and host logs are (null = the file does not exist).
     "kernel_log": path_or_none(fp.get("kernel_log")),
     "host_log": path_or_none(fp.get("host_log")),

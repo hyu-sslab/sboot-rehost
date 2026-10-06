@@ -123,6 +123,20 @@ def channel_log_lines(obs):
     if obs.get("host_log"):
         out.append(f"- 호스트 로그 (머신이 한 말, 게스트 증거 아님, {esc(chan.get('host_lines', '?'))} 줄): "
                    f"`{esc(obs.get('host_log'))}`")
+    # The task-line shape decides kernel_alive on the memory-dump channel. A resumed session
+    # must know when it was not the measured default: a refused shape (too loose) fell back to
+    # the default, and a custom one that matched every ring line was never shown to separate
+    # the bootloader's lines from the kernel's.
+    shape = obs.get("task_regex")
+    if isinstance(shape, dict):
+        rejected = shape.get("rejected")
+        if isinstance(rejected, dict) and rejected.get("pattern"):
+            out.append(f"- 커널 태스크 형식: 지정한 `{esc(rejected.get('pattern'))}` 은 너무 느슨해 쓰지 않았고 "
+                       f"기본 형식으로 판정했다 ({esc('; '.join(rejected.get('problems') or []))})")
+        elif shape.get("custom"):
+            out.append(f"- 커널 태스크 형식: 커스텀 `{esc(shape.get('pattern'))}` 로 판정했다"
+                       + (" (링의 모든 줄에 맞아 부트로더 줄과 커널 줄을 가르는지 확인되지 않음)"
+                          if shape.get("discriminates") is False else ""))
     return out
 
 

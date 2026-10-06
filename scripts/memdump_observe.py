@@ -28,7 +28,9 @@ Subcommands
   region        the plan's region as <base>:<size> (hex), the form the machine's
                 write guard reads from REHOST_MEMDUMP_REGION; exit 1 when unusable
   task-regex    the kernel-task line shape: first non-empty line of a file (or a
-                value), checked to compile; prints it, exit 1 when absent/invalid
+                value), checked to compile and to be specific enough to name a task
+                (min_literals, TASK_PROBES); prints it. Exit 0 usable, 1 absent or
+                invalid, 3 compiles but too loose (refused: the scan uses the default)
   scan          memdump-channel milestone tokens against the merged kernel log
   metrics       last kernel time / distinct lines of a merged kernel log
   reset-signal  did the guest reset right after kernel_entry (host-line patterns)
@@ -82,7 +84,8 @@ HEXDUMP = re.compile(r": \[0x[0-9a-f]+\] = ")
 # process as KERNEL_TASK_REGEX; an explicit KERNEL_TASK_REGEX in the environment wins).
 # The text is an extended regular expression, searched in the first TASK_WINDOW characters
 # of a line. Its first group, when it has one, is the task name; without a group the whole
-# match is.
+# match is. A shape that is too loose to name a task is refused (see assess_task_regex), and
+# one that is accepted is reported with the lines it alone recognised (scan_memdump).
 DEFAULT_TASK_REGEX = r"\[\s*\d+:([^\]\s]+)[^\]]*\]"
 TASK_WINDOW = 64
 # A kernel running prints more than one line; one stray line is not continuity.
@@ -164,20 +167,171 @@ def compile_task_regex(text):
         return None, "정규식이 올바르지 않음: %s" % exc
 
 
+# The shape decides what counts as "a line the kernel printed" (kernel_alive on this channel
+# needs a kernel time AND a task, on more than one line), and the analyst may choose it for
+# this target. A shape so loose that the bootloader's own lines in the shared ring satisfy it
+# would credit a kernel that never ran, so a shape is checked when it is READ, before it can
+# judge anything, on two things that need no knowledge of any device:
+#   * it must pin down at least MIN_TASK_LITERALS fixed characters - every match, by its
+#     cheapest branch, has to carry them. `\w+`, `.`, `[a-z]+ [a-z]+` pin down none; the
+#     default shape pins down three (`[`, `:`, `]`).
+#   * it must not match lines that plainly carry no task (TASK_PROBES: plain words, an
+#     address, numbers - text a bootloader prints, with none of the brackets or markers a
+#     task prefix is made of).
+# A shape that fails is NOT used (the default applies, as for one that does not compile) and
+# the report says which shape was refused and why. A shape that passes is still reported as
+# custom, with how well it separated the lines of THIS ring (see scan_memdump).
+MIN_TASK_LITERALS = 3
+TASK_PROBES = ("", "boot start", "jump to 0x40080000", "ready 12 34 ok")
+
+
+def min_literals(pattern):
+    """Fewest fixed (non-blank) characters any match of a Python-syntax pattern carries.
+
+    Escapes that stand for a class (\\d \\w \\s ...), `.`, sets, anchors and look-arounds
+    count none; a quantifier that allows zero repeats removes its atom; an alternation takes
+    its poorest branch. Under-counting is the safe side: it can only refuse a shape.
+    """
+    n = len(pattern)
+    pos = [0]
+
+    def skip_set():
+        pos[0] += 1                                   # the [
+        if pos[0] < n and pattern[pos[0]] == "^":
+            pos[0] += 1
+        if pos[0] < n and pattern[pos[0]] == "]":
+            pos[0] += 1
+        while pos[0] < n and pattern[pos[0]] != "]":
+            pos[0] += 2 if pattern[pos[0]] == "\\" else 1
+        pos[0] += 1                                   # the ]
+
+    def skip_to_close():
+        while pos[0] < n and pattern[pos[0]] != ")":
+            pos[0] += 2 if pattern[pos[0]] == "\\" else 1
+        pos[0] += 1
+
+    def group():
+        """After `(`: the group's own prefix, then its body. 0 for a zero-width one."""
+        if pos[0] < n and pattern[pos[0]] == "?":
+            rest = pattern[pos[0] + 1:]
+            if rest.startswith(":"):
+                pos[0] += 2
+            elif rest.startswith("P<"):
+                pos[0] = pattern.find(">", pos[0]) + 1 or n
+            elif rest.startswith(("=", "!", "<=", "<!")):
+                pos[0] += 2 if rest[0] in "=!" else 3
+                alt()
+                pos[0] += 1
+                return 0                              # a look-around matches no text
+            else:
+                m = re.match(r"\?[aiLmsux-]+(:)?", pattern[pos[0]:])
+                if m and m.group(1):
+                    pos[0] += m.end()
+                else:
+                    skip_to_close()
+                    return 0                          # flags, a comment, a back-reference
+        found = alt()
+        if pos[0] < n and pattern[pos[0]] == ")":
+            pos[0] += 1
+        return found
+
+    def atom():
+        c = pattern[pos[0]]
+        if c == "(":
+            pos[0] += 1
+            return group()
+        if c == "[":
+            skip_set()
+            return 0
+        if c == "\\":
+            e = pattern[pos[0] + 1] if pos[0] + 1 < n else ""
+            pos[0] += 2
+            if e in "dDwWsSbBAZ" or e.isdigit() or e in "nrtfv":
+                return 0
+            if e == "x":
+                pos[0] += 2
+            elif e in "uU":
+                pos[0] += 4 if e == "u" else 8
+            return 1
+        pos[0] += 1
+        return 0 if c in ".^$" or c.isspace() else 1
+
+    def quantified():
+        count = atom()
+        if pos[0] >= n:
+            return count
+        c, rep = pattern[pos[0]], None
+        if c in "*?":
+            rep, pos[0] = 0, pos[0] + 1
+        elif c == "+":
+            rep, pos[0] = 1, pos[0] + 1
+        elif c == "{":
+            m = re.match(r"\{(\d*)(,(\d*))?\}", pattern[pos[0]:])
+            if m and (m.group(1) or m.group(2)):
+                rep, pos[0] = int(m.group(1) or 0), pos[0] + m.end()
+        if rep is None:
+            return count
+        if pos[0] < n and pattern[pos[0]] in "?+":
+            pos[0] += 1                               # lazy / possessive
+        return count * rep
+
+    def seq():
+        total = 0
+        while pos[0] < n and pattern[pos[0]] not in "|)":
+            total += quantified()
+        return total
+
+    def alt():
+        best = seq()
+        while pos[0] < n and pattern[pos[0]] == "|":
+            pos[0] += 1
+            best = min(best, seq())
+        return best
+
+    return alt()
+
+
+def assess_task_regex(text, rx):
+    """[why, ...] a compiled task-line shape cannot be trusted to name a kernel task;
+    empty when it can be read as one."""
+    problems = []
+    fixed = min_literals(ere_to_python(text))
+    if fixed < MIN_TASK_LITERALS:
+        problems.append("모든 일치가 담는 고정 글자가 %d 개뿐 (최소 %d) — 태스크 접두를 가리키지 못함"
+                        % (fixed, MIN_TASK_LITERALS))
+    for probe in TASK_PROBES:
+        if rx.search(probe[:TASK_WINDOW]):
+            problems.append("태스크가 없는 줄에도 맞음: %r" % probe)
+            break
+    return problems
+
+
+def judge_task_regex(text):
+    """(compiled, why_not_compiled, problems) for a task-line shape written as an ERE."""
+    rx, why = compile_task_regex(text)
+    return rx, why, (assess_task_regex(text, rx) if rx else [])
+
+
 def _pick_task_regex():
-    """(compiled, text, custom). An unusable KERNEL_TASK_REGEX is said so and not used:
-    the shape decides what counts as a running kernel, so a broken one must not crash
-    every subcommand, and must not pass for a decision either."""
+    """(compiled, text, custom, rejected). An unusable KERNEL_TASK_REGEX is said so and not
+    used: the shape decides what counts as a running kernel, so a broken one must not crash
+    every subcommand, and must not pass for a decision either. `rejected` is None, or
+    {"pattern", "problems"} for a shape that compiled but was refused (too loose)."""
     raw = os.environ.get("KERNEL_TASK_REGEX")
+    rejected = None
     if raw:
-        rx, why = compile_task_regex(raw)
+        rx, why, problems = judge_task_regex(raw)
+        if rx and not problems:
+            return rx, raw, True, None
         if rx:
-            return rx, raw, True
-        log("memdump: KERNEL_TASK_REGEX %s — 기본 형식을 씁니다" % why)
-    return re.compile(DEFAULT_TASK_REGEX), DEFAULT_TASK_REGEX, False
+            rejected = {"pattern": raw, "problems": problems}
+            log("memdump: KERNEL_TASK_REGEX 를 쓰지 않습니다 — %s — 기본 형식을 씁니다" % "; ".join(problems))
+        else:
+            log("memdump: KERNEL_TASK_REGEX %s — 기본 형식을 씁니다" % why)
+    return re.compile(DEFAULT_TASK_REGEX), DEFAULT_TASK_REGEX, False, rejected
 
 
-TASK_RE, TASK_REGEX_TEXT, TASK_REGEX_CUSTOM = _pick_task_regex()
+TASK_RE, TASK_REGEX_TEXT, TASK_REGEX_CUSTOM, TASK_REGEX_REJECTED = _pick_task_regex()
 
 
 # ---------------------------------------------------------------------------
@@ -838,11 +992,16 @@ def cmd_task_regex(args):
         if not text.strip():
             log("memdump: 정규식이 비어 있음")
             return 1
-    rx, why = compile_task_regex(text)
+    rx, why, problems = judge_task_regex(text)
     if rx is None:
         log("memdump: " + why)
         return 1
     sys.stdout.write(text)
+    if problems:
+        # Compiles, but too loose to name a kernel task: still printed (a caller that
+        # hands it on lets the scan report the refusal), and the exit code says "refused".
+        log("memdump: 태스크 형식 %s 은 판정에 쓰지 않습니다 — %s" % (text, "; ".join(problems)))
+        return 3
     return 0
 
 
@@ -880,6 +1039,50 @@ def _match_text(token, text):
     return token if token in text else None
 
 
+def task_shape_report(entries):
+    """How the task-line shape that judged this ring behaved on it.
+
+    The default shape is the one confirmed on a measured kernel and needs no more than its
+    name. A shape the analyst chose for this target decides what counts as "the kernel printed
+    this", so the report carries what a reviewer needs to check it: which pattern, how many
+    ring lines it recognised against how many the default shape does, whether it left any line
+    unrecognised at all (`discriminates`: a ring that mixes the bootloader's lines with the
+    kernel's has lines with no task, so a shape that matches every line has not been shown to
+    tell them apart - it may be right on a ring that holds only kernel lines, or loose), and a
+    few of the lines only it recognised.
+    """
+    shape = {"pattern": TASK_REGEX_TEXT, "custom": TASK_REGEX_CUSTOM,
+             "rejected": TASK_REGEX_REJECTED}
+    if not TASK_REGEX_CUSTOM:
+        return shape
+    total = len(entries)
+    seen = [(text, task_of(text)) for _, text in entries]
+    own = [text for text, task in seen if task]
+    default_rx = re.compile(DEFAULT_TASK_REGEX)
+    only_custom = [text for text in own if not default_rx.search(text[:TASK_WINDOW])]
+    shape.update({
+        "total_lines": total,
+        "task_lines": len(own),
+        "default_task_lines": len(own) - len(only_custom),
+        "discriminates": 0 < len(own) < total,
+        "only_custom_examples": [text[:120] for text in only_custom[:3]],
+    })
+    return shape
+
+
+def shape_note(shape):
+    """The sentence kernel_alive's evidence carries when a custom shape decided it."""
+    if shape.get("rejected"):
+        return "지정한 태스크 형식 %s 은 너무 느슨해 쓰지 않음 — 기본 [pid:comm] 형식으로 판정" % \
+               shape["rejected"]["pattern"]
+    if not shape.get("custom"):
+        return ""
+    note = "커스텀 태스크 형식 %s 로 판정 (기본 [pid:comm] 형식 아님)" % shape["pattern"]
+    if not shape.get("discriminates"):
+        note += " — 링의 모든 줄에 맞아 부트로더 줄과 커널 줄을 가르는지 확인되지 않음 (형식 미검증)"
+    return note
+
+
 def scan_memdump(tokens, entries, src_texts=()):
     """Judge every memdump-channel token against the merged kernel log.
 
@@ -888,13 +1091,15 @@ def scan_memdump(tokens, entries, src_texts=()):
     must hold more than one such line. A token that merely appears in a string table
     or a stray line is not a running kernel.
     """
+    shape = task_shape_report(entries)
     result = {"tokens": sum(1 for _, _, ch in tokens if ch == "memdump"),
               "reached": [], "injected": False, "injected_token": "",
               "hits": {}, "alive_evidence": None, "banner_seen": False,
               "task_lines": sum(1 for _, x in entries if task_of(x)),
               # which task-line shape judged the entries: a non-default one was chosen for
-              # this target (kernel_task_regex.txt), and the report should say so
-              "task_regex": {"pattern": TASK_REGEX_TEXT, "custom": TASK_REGEX_CUSTOM}}
+              # this target (kernel_task_regex.txt) and one that was refused (too loose)
+              # fell back to the default; the report says both, and how the shape behaved
+              "task_regex": shape}
     for t, text in entries:
         if BANNER in text and task_of(text):
             result["banner_seen"] = True
@@ -934,6 +1139,10 @@ def scan_memdump(tokens, entries, src_texts=()):
     if alive:
         best = next((h for h in alive if BANNER in h["text"]), alive[0])
         via_banner = result["banner_seen"] and BANNER in best["text"]
+        notes = [] if via_banner else [
+            "배너(%s) 미관측 — 대체 토큰으로 판정 (링이 한 바퀴 돌았을 수 있음)" % BANNER]
+        if shape_note(shape):
+            notes.append(shape_note(shape))
         result["alive_evidence"] = {
             "channel": "memdump",
             "token": best["token"],
@@ -942,8 +1151,11 @@ def scan_memdump(tokens, entries, src_texts=()):
             "line": best["text"],
             "banner": result["banner_seen"],
             "via": "banner" if via_banner else "alternate",
-            "note": "" if via_banner else
-                    "배너(%s) 미관측 — 대체 토큰으로 판정 (링이 한 바퀴 돌았을 수 있음)" % BANNER,
+            # which task-line shape decided it: the one fact a custom shape must not hide
+            "task_shape": {k: shape.get(k) for k in
+                           ("pattern", "custom", "rejected", "discriminates", "task_lines", "total_lines")
+                           if k in shape},
+            "note": " · ".join(notes),
         }
     return result
 
