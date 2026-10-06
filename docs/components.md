@@ -35,7 +35,7 @@
 | 재개 때 기록을 덮지 않는다 | 그 워크스페이스의 마지막 회차 번호 다음부터 번호를 매긴다 (`runtime_round_cap` 은 이번 실행의 회차만 센다) |
 | 구조상 불가능한 것만 정지 | `BLOCKED_KO` 는 F2 이상에서 분석가가 `storage_driver.form=absent` 로 보고할 때 세운다 |
 
-계열 자료 전달과 `qemu_tree.sh reset` 의 배선은 합성 에이전트와 실제 스크립트로만 시험했다. 배선 현황은 [MediaTek 구현 현황](mediatek/status.md)의 미결 목록이 정본이다. 분석가가 보고한 `has_super` 는 파이프라인이 되읽지 않는다 (`start` 가 넘긴 값이 사다리를 정한다, status A20).
+계열 자료 전달과 `qemu_tree.sh reset` 의 배선은 합성 에이전트와 실제 스크립트로만 시험했다. 배선 현황과 열린 항목은 가장 최근 `CHANGELOG.md` 항목이 정본이다. 분석가가 보고한 `has_super` 는 파이프라인이 되읽지 않는다 (`start` 가 넘긴 값이 사다리를 정한다).
 
 ---
 
@@ -96,7 +96,7 @@
 | `detect_medium.py` | 부팅 매체 종류(eMMC · UFS) 판정. 부트로더 로그의 초기화 줄 → DTB 노드 순이고, 못 정하면 `unknown` |
 | `family_kit.py` | 프로필의 `knowledge:` · `runbook:` 을 읽어 계열 자료 목록을 JSON 으로 낸다. PyYAML 없이 정규식으로 읽는다 |
 | `derived_facts.py` | 도출표에 늘어난 줄 수 측정 (자기 신고 방지) |
-| `static_rotate.py` | 도출 기록이 커지면 근거는 보관하고 표는 유지. 오래된 재도출 하위 절의 정지점 행은 본문 표로 올리고, 검증이 읽는 `hash_engine` 행과 주소 창 표(담당 열이 없어 정지점 행이 아니다)도 그대로 옮겨 회전 전후에 `verify_gates.py` 가 읽는 것이 같게 한다 (같은 파서로 읽고 파일 순서를 지킨다). 시험은 `canon` 8b ([MediaTek 구현 현황](mediatek/status.md) C16) |
+| `static_rotate.py` | 도출 기록이 커지면 근거는 보관하고 표는 유지. 오래된 재도출 하위 절의 정지점 행은 본문 표로 올리고, 검증이 읽는 `hash_engine` 행과 주소 창 표(담당 열이 없어 정지점 행이 아니다)도 그대로 옮겨 회전 전후에 `verify_gates.py` 가 읽는 것이 같게 한다 (같은 파서로 읽고 파일 순서를 지킨다). 시험은 `canon` 8b (C16) |
 
 ### `stage_map.py` 의 4단계
 
@@ -234,7 +234,7 @@ verify_ok: reached_bypassed` 로 쓴다. 2단계에서 verifier 가 재검증하
 | `templates/machine_mixed_arch.c.tmpl` | 혼합 아키텍처(AArch32 + AArch64) 체인용 머신 골격. **구조만** 담고 칩 상수는 없다. QEMU 10.2.2 헤더에 대한 컴파일만 확인했고 실행은 없다 |
 | `templates/storage_hci.c.tmpl` | Exynos UFS 컨트롤러 **골격**. 창 이름과 반환값은 예시이고 자리표시자(`HCS_READY_VALUE` 등)라 펌웨어에서 도출해 채운다. 파이프라인은 UFS 이거나 (미정이면서 exynos) 일 때만 제시한다 |
 | `examples/s921n-exynos2400/` | Exynos 구조 참고 예제. 부트 체인을 연속 실행하는 지금 방식 이전의 단독 BL3 방식으로 만든 머신 소스 한 개다 (**값 차용 금지**) |
-| `examples/a136u-mt6833/` | MediaTek 참조 예제 (수작업 키트의 머신 소스, **값 차용 금지**, 펌웨어 없음). `.gitignore` 의 `!examples/a136u-mt6833` 예외로 추적 대상이다 ([status](mediatek/status.md)) |
+| `examples/a136u-mt6833/` | MediaTek 참조 예제 (수작업 키트의 머신 소스, **값 차용 금지**, 펌웨어 없음). `.gitignore` 의 `!examples/a136u-mt6833` 예외로 추적 대상이다 |
 
 **새 정지점은 분류표 한 줄이다.** 계열 전용 표와 진행 가이드는 프로필의 `knowledge:` · `runbook:`
 한 줄로 연결하므로 프롬프트는 고치지 않는다. 담당이 이미 있는 fixer 의 `handles` 를 늘리는 것이면

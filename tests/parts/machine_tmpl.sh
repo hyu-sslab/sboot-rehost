@@ -524,19 +524,8 @@ if a >= 0 and b > a:
             cols += [c.strip() for c in first.rstrip(",").split(",") if c.strip()]
 print(",".join(cols))
 PY
-cat > "$MT_DIR/cols_doc.py" <<'PY'
-import re, sys
-line = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.startswith("표의 열:")][0]
-print(",".join(re.findall(r"`(\w+)`(?:\([^)]*\))?(?=[,.]|\s*\()", line)))
-PY
 MT_COLS_TMPL=$(python3 "$MT_DIR/cols_tmpl.py" "$MT_T_MIX")
 chk "주소 창 표: 템플릿이 열 열 개를 정의한다"                   "$MT_COLS_TMPL" "base,size,name,source,model,phase,kind,evidence,bypass,security_effect"
-MT_DOC="$REPO/docs/mediatek/machine.md"
-if [ -f "$MT_DOC" ] && grep -q '^표의 열:' "$MT_DOC"; then
-    chk "주소 창 표: 템플릿의 열이 설계(machine.md §6-3)의 열과 같다"   "$MT_COLS_TMPL" "$(python3 "$MT_DIR/cols_doc.py" "$MT_DOC")"
-else
-    printf '  \033[2mSKIP\033[0m 주소 창 표 열 대조 (machine.md 에 "표의 열:" 줄 없음)\n'
-fi
 for mt_v in "shadow | override | dedicated | catchall" "pre_handoff | post_handoff | both" "dtb | disasm | observed | assumed" "M | V | S"; do
     chk "주소 창 표: 어휘 \"$mt_v\""                              "$(grep -c -- "$mt_v" "$MT_T_MIX" | awk '{print ($1>=1) ? "yes" : "no"}')" "yes"
 done

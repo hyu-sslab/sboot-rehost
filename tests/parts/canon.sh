@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/parts/canon.sh - 정본·스킬·릴리스 메타데이터: 버전 일치, CHANGELOG 항목, CLAUDE.md 의 새 서술,
-# 스킬에서 6/6 REAL 제거, fixer-secureboot 의 하드웨어 해시 분기, docs/mediatek 링크, make_export.sh.
+# 스킬에서 6/6 REAL 제거, fixer-secureboot 의 하드웨어 해시 분기, make_export.sh.
 # 2차 작업 뒤: 정본·문서가 코드의 동작을 말하는 곳은 코드의 표식과 같이 본다 (canon 2b), start 의 입력 슬롯표와
 # pipeline.js 가 읽는 방식의 일치 (canon 3), 문서가 서로 같은 번호·같은 사실을 말하는지 (canon 5),
 # 키트가 회차처럼 메모리 덤프 환경을 내보내는지 (canon 8), STATIC.md 회전이 검증이 읽는 사실을 잃지 않는지 (canon 8b).
@@ -31,7 +31,7 @@ cn_fr_chk() {   # cn_fr_chk <설명> <고정 문자열>   (FRT 는 cn_main 이 �
 cn_main() {
     # smoke.sh 가 이 파일을 source 하므로 변수를 지역으로 둔다 (다른 절의 변수를 덮지 않는다)
     local CN PV MV FIRST DESC MDESC C28 CM EX ST SS FS FU RM CP O2 O5 EMD NDOC MISS WS K0 K1 K2 RUN1 R_NONE RC_NONE R_OK R_BAD RC_BAD R_SKIP H1 H2 sk f b n sc v
-    local PJ SM SU PA CODE_HAS EXPECT_UNIMPL CN_DOC CN_ADD CN_TOTAL FRT C29 NEU_N O4 GS FCTX
+    local PJ SU PA CODE_HAS EXPECT_UNIMPL FRT C29 NEU_N O4 GS FCTX
     CN="$ROOT/canon_t"; rm -rf "$CN"; mkdir -p "$CN"
     export PYTHONDONTWRITEBYTECODE=1
 
@@ -322,10 +322,9 @@ chk "faults_unified: 라벨 없는 우회를 허용하지 않는다" "$(cn_has "
 # =============================================================================
 hdr "canon 5. 문서 정합성"
 
-# README: 시험 수 자리표시자가 남지 않았고, 문서 표에 docs/mediatek 가 있다
+# README: 시험 수 자리표시자가 남지 않았다
 RM="$REPO/README.md"
 chk "README: 자리표시자가 남지 않았다"       "$(cn_has "$RM" '__PARTS_COUNT__')" "no"
-chk "README: docs/mediatek 가 문서 표에"      "$(cn_has "$RM" 'docs/mediatek/README.md')" "yes"
 chk "README: MediaTek 은 가이드 수준이라고 적는다" "$(cn_has "$RM" '**가이드 수준.**')" "yes"
 chk "README: 플러그인이 끝까지 진행한 적은 없다고 적는다" "$(cn_has "$RM" '플러그인이 자동으로 이 계열의 기기를 끝까지 진행한 적은 없다')" "yes"
 chk "README: 실제 QEMU 실행 없음을 유지"      "$(cn_has "$RM" '| 실제 QEMU 실행 | **없음**')" "yes"
@@ -354,7 +353,7 @@ for f in "$RM" "$CP" "$REPO"/docs/onboarding/*.md; do
 done
 chk "README · components · onboarding 에 엠대시 없음" "$EMD" "0"
 
-# docs/mediatek: 링크가 풀리고, README 의 문서 수가 실제와 같다
+# README · components · onboarding 의 상대 링크가 풀린다
 cat > "$CN/links.py" <<'PY'
 import os, re, sys
 repo = sys.argv[1]
@@ -373,115 +372,24 @@ def check(path):
             continue
         if not os.path.exists(os.path.normpath(os.path.join(base, f))):
             bad.append("%s -> %s" % (os.path.relpath(path, repo), t))
-for d in ("docs/mediatek",):
-    for n in sorted(os.listdir(os.path.join(repo, d))):
-        if n.endswith(".md"):
-            check(os.path.join(repo, d, n))
 for f in ("README.md", "docs/components.md", "docs/onboarding/README.md"):
     check(os.path.join(repo, f))
 print("OK" if not bad else "BAD " + "; ".join(bad))
 PY
-chk "docs/mediatek · README · components 의 링크가 풀린다" "$(python3 "$CN/links.py" "$REPO")" "OK"
-
-NDOC=$(ls "$REPO"/docs/mediatek/*.md | wc -l | tr -d ' ')
-chk "docs/mediatek/README 의 '문서 목록 (N개)' 가 실제와 같다" \
-    "$(grep -c "^## 4\. 문서 목록 (${NDOC}개)" "$REPO/docs/mediatek/README.md")" "1"
-# README 의 문서 표가 폴더의 모든 문서를 가리킨다
-MISS=""
-for f in "$REPO"/docs/mediatek/*.md; do
-    b=$(basename "$f" .md)
-    [ "$b" = "README" ] && continue
-    grep -q "\[$b\]($b.md)" "$REPO/docs/mediatek/README.md" || MISS="$MISS $b"
-done
-chk "docs/mediatek/README 가 모든 문서를 가리킨다" "${MISS:- }" " "
-
-# status.md 가 '구현됨' 으로 적은 파일이 실제로 있다 (경로 접두가 있는 것만, examples/ 와 tests/ 는 제외)
-cat > "$CN/paths.py" <<'PY'
-import os, re, sys
-repo = sys.argv[1]
-text = open(os.path.join(repo, "docs/mediatek/status.md"), encoding="utf-8").read()
-# 구현 현황(§10)과 미결(§11)만: 옛 v0.27.0 줄 번호 인용은 ':' 때문에 걸리지 않는다
-sec = re.search(r"^## 10\. 구현 현황.*", text, re.S | re.M)
-if not sec:
-    print("NO_SECTION"); sys.exit(0)
-bad = []
-for m in re.finditer(r"`((?:scripts|knowledge|templates|agents|profiles|skills|fixers|workflows|docs)/[A-Za-z0-9_./-]+)`", sec.group(0)):
-    p = m.group(1)
-    if "*" in p or p.endswith("/"):
-        continue
-    if p in ("docs/agent-architecture-rationale.md", "docs/improvement-proposals.md"):
-        continue            # 추적되지 않는 문서 (status 가 그렇다고 적는다)
-    if not os.path.exists(os.path.join(repo, p)):
-        bad.append(p)
-print("OK" if not bad else "MISSING " + ", ".join(sorted(set(bad))))
-PY
-chk "status.md §10·§11 이 적은 파일이 실제로 있다" "$(python3 "$CN/paths.py" "$REPO")" "OK"
-
-# Q3 은 사용자가 답하지 않았다. 문서가 그것을 감추지 않는다 (D2), 미구현 조건을 열린 항목으로 둔다 (D6)
-chk "status.md D2 가 사용자 답이 없다고 적는다" "$(grep '^| D2 |' "$REPO/docs/mediatek/status.md" | grep -c '사용자가 명시적으로 답한 기록이 없다')" "1"
-chk "status.md D6: 하드웨어 해시 예외의 선행 조건 (일부만 기계가 확인한다)" "$(grep -c '^| D6 |' "$REPO/docs/mediatek/status.md")" "1"
-chk "roadmap Q3 행이 잠정이라고 적는다" "$(grep '^| Q3 |' "$REPO/docs/mediatek/roadmap.md" | grep -c '잠정')" "1"
-# 문서 사이의 단일 출처: 구현 현황 표는 status.md 에만 있다 (다른 설계 문서는 status 를 가리킨다)
-chk "roadmap 이 status 를 가리킨다"           "$(cn_has "$REPO/docs/mediatek/roadmap.md" '[status](status.md)')" "yes"
-chk "status.md 에 '구현 현황' 절이 있다"       "$(grep -c '^## 10\. 구현 현황' "$REPO/docs/mediatek/status.md")" "1"
-chk "status.md 에 '미결' 절이 있다"           "$(grep -c '^## 11\. 미결' "$REPO/docs/mediatek/status.md")" "1"
-chk "status.md 가 정본의 배선 의존을 밝힌다"   "$(cn_has "$REPO/docs/mediatek/status.md" '정본(`CLAUDE.md`)이 규칙으로 서술하는 동작')" "yes"
-chk "status.md 의 시험 수 자리표시자가 남지 않았다" "$(cn_has "$REPO/docs/mediatek/status.md" '__CANON_COUNT__')" "no"
-SM="$REPO/docs/mediatek/status.md"
-# 코드가 선행 조건을 확인하면(표식), 설계 문서도 그렇게 적는다: D6 은 확인하는 것과 하지 않는 것을 같이 적고, roadmap Q3 은 미구현이라 적지 않는다
+chk "README · components · onboarding 의 링크가 풀린다" "$(python3 "$CN/links.py" "$REPO")" "OK"
+# 하드웨어 해시 선행 조건의 기계 검사(hash_engine_row_missing)가 구현되면, CHANGELOG · README 는 "아직 없다" 는 옛 서술을 쓰지 않는다
 if grep -qs '"kind": "hash_engine_row_missing"' "$S/verify_gates.py"; then
-    chk "status.md D6: 구현된 검사의 이름(hash_engine_row_missing)을 적는다" "$(grep '^| D6 |' "$SM" | grep -c 'hash_engine_row_missing')" "1"
-    chk "status.md D6: 확인하지 않는 것 (누가 썼는지)을 열린 항목으로 둔다" "$(grep '^| D6 |' "$SM" | grep -c '행을 누가 썼는지')" "1"
-    chk "status.md D6: 옛 '기계가 확인하지 않는다' 문장이 없다" "$(grep '^| D6 |' "$SM" | grep -c '기계가 확인하지 않는다')" "0"
-    chk "roadmap Q3: 선행 조건의 기계 검사를 '미구현' 이라 적지 않는다" "$(grep '^| Q3 |' "$REPO/docs/mediatek/roadmap.md" | grep -c '미구현')" "0"
     chk "CHANGELOG 0.28.0: '기계 검사는 아직 없다' 가 없다" "$(printf '%s\n' "$C28" | grep -c '기계 검사는 아직 없다')" "0"
     chk "README: '기계 검사는 아직 없다' 가 없다" "$(cn_has "$RM" '기계 검사는 아직 없다')" "no"
-    chk "bypass-policy: check_change.sh 행이 hash_engine 행 검사를 말한다" "$(grep -c 'hash_engine_row_missing' "$REPO/docs/mediatek/bypass-policy.md")" "1"
-    chk "verification: hash_engine 행 검사를 적는다" "$(grep -c 'hash_engine_row_missing' "$REPO/docs/mediatek/verification.md")" "1"
 fi
-chk "status.md: 열린 결정 D7 (링 용량 없는 영역)이 있다" "$(grep -c '^| D7 |' "$SM")" "1"
-chk "status.md: 2차 작업 표가 있다" "$(grep -c '^### 10-2\. 2차 작업' "$SM")" "1"
-chk "status.md: 전체 smoke 를 최종 점검에서 끝까지 돌렸다고 적는다 (돌리지 않았다는 옛 서술이 없다)" "$(cn_has "$SM" '**전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다')/$(cn_has "$SM" '2차 작업 뒤에 돌리지 않았다')" "yes/no"
 chk "CHANGELOG 0.28.0: 2차 작업 절" "$(printf '%s\n' "$C28" | grep -c '^### 2차 작업')" "1"
 chk "CHANGELOG 0.28.0: 'start 의 도출이 이 개정에 없다' 는 옛 서술이 없다" "$(printf '%s\n' "$C28" | grep -c '이 개정에 들어 있지 않다')" "0"
 chk "CHANGELOG 0.28.0: 전체 smoke 를 최종 점검에서 끝까지 돌렸다고 적고 옛 서술은 없다" "$(printf '%s\n' "$C28" | grep -c '전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다')/$(printf '%s\n' "$C28" | grep -c '2차 작업 뒤에 돌리지 않았다')" "1/0"
-chk "README: 전체 smoke 를 최종 점검에서 돌렸다고 적고 옛 서술은 없다" "$(cn_has "$RM" '전체 `tests/smoke.sh` 를 끝까지 돌려')/$(cn_has "$RM" '2차 작업 뒤에 돌리지 않았다')" "yes/no"
-chk "0.28.0 은 배포되지 않았다: CHANGELOG 의 두 번째 항목은 0.28.0, 세 번째는 배포된 0.27.0" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 2,3p | awk '{print $2}' | tr '\n' ' ')" "0.28.0 0.27.0 "
+chk "README: 전체 smoke 와 영역별 시험이 통과한다고 적고 옛 개수가 없다" "$(cn_has "$RM" '전체 `tests/smoke.sh` 와 영역별 시험')/$(cn_has "$RM" '2,557')" "yes/no"
+chk "CHANGELOG 항목 순서: 0.29.1 · 0.29.0 · 0.28.0 · 0.27.0 (0.29.1·0.29.0·0.28.0 미배포, 0.27.0 이 배포본)" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 1,4p | awk '{print $2}' | tr '\n' ' ')" "0.29.1 0.29.0 0.28.0 0.27.0 "
 
-# 설계 폴더의 진행 가이드(docs/mediatek/runbook.md)는 플러그인에 들어가는 본문(knowledge/runbook_mediatek.md)과 같은 단계 번호와
-# 같은 칸을 말한다 (설계 시점에는 S4·S5, S8·S9 를 다르게 나눴다). 제목의 백틱 안 토큰(칸 이름)을 단계별로 비교한다.
-cat > "$CN/steps.py" <<'PY'
-import re, sys
-def steps(path):
-    out = []
-    for line in open(path, encoding="utf-8"):
-        m = re.match(r"^### (S\d+)\.(.*)$", line.rstrip("\n"))
-        if m:
-            out.append("%s:%s" % (m.group(1), ",".join(re.findall(r"`([^`]+)`", m.group(2)))))
-    return out
-a = steps(sys.argv[1]); b = steps(sys.argv[2])
-print("OK" if a and a == b else "DIFF design=%s shipped=%s" % (a, b))
-PY
-chk "docs/mediatek/runbook.md 의 단계와 칸이 knowledge/runbook_mediatek.md 와 같다" \
-    "$(python3 "$CN/steps.py" "$REPO/docs/mediatek/runbook.md" "$REPO/knowledge/runbook_mediatek.md")" "OK"
-chk "runbook(설계): RESUME.md 가 가이드의 단계를 적는다는 옛 서술이 없다" "$(cn_has "$REPO/docs/mediatek/runbook.md" '이 가이드의 어느 단계에서 멈췄는지**를 적는다')" "no"
-chk "runbook(설계): RESUME.md 는 단계를 적지 않는다고 적는다 (make_resume.py 에 그 필드가 없다)" "$(cn_has "$REPO/docs/mediatek/runbook.md" '이 가이드의 어느 단계인지는 적지 않는다')" "yes"
 chk "make_resume.py 에 진행 가이드 단계 필드가 없다" "$(grep -ciE 'runbook|진행 가이드' "$S/make_resume.py")" "0"
-chk "runbook(설계): 조기 종료는 선택이고 기본 꺼짐" "$(cn_has "$REPO/docs/mediatek/runbook.md" '선택이고 기본은 꺼져 있다')" "yes"
-chk "runbook(설계): 이 가이드를 루프가 끝까지 따라 돈 적이 없다" "$(cn_has "$REPO/docs/mediatek/runbook.md" '에이전트 루프가 실제 펌웨어에서 끝까지 따라 돈 적은 없다')" "yes"
-chk "boot-medium: runbook 단계 참조가 S5 (매체)" "$(cn_has "$REPO/docs/mediatek/boot-medium.md" '[runbook](runbook.md) S5')" "yes"
-chk "boot-medium: 옛 S4 참조가 없다" "$(cn_has "$REPO/docs/mediatek/boot-medium.md" '[runbook](runbook.md) S4')" "no"
-chk "roadmap: F3 은 가이드 S8 · S9" "$(grep -c '^| \*\*F3\*\* .*가이드 S8 · S9' "$REPO/docs/mediatek/roadmap.md")" "1"
-chk "goals-observation: 태스크 형식은 kernel_task_regex.txt (환경변수는 덮어쓰기)" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '작업 폴더의 `kernel_task_regex.txt`')" "yes"
-chk "goals-observation: 옛 'KERNEL_TASK_REGEX 로 바꾼다' 가 없다" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '`KERNEL_TASK_REGEX` 로 바꾼다')" "no"
-chk "goals-observation: 계획의 필수 키는 region_base · region_size (console_size 는 선택)" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '**`console_size`(링 용량)는 선택이다:**')" "yes"
-chk "goals-observation: 옛 '셋 다 도출된 때만' 이 없다" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '**셋 다 도출된 때만**')" "no"
-chk "status.md: 옛 'KERNEL_TASK_REGEX 로 바꿀 수 있다' 가 없다" "$(cn_has "$SM" '(`KERNEL_TASK_REGEX` 로 바꿀 수 있다)')" "no"
-chk "init-clean: setup_env.sh 종료코드 7" "$(cn_has "$REPO/docs/mediatek/init-clean.md" '**종료코드 7(`BLOCKED_ENV`)은 sudo 사전 점검이다:**')" "yes"
-chk "boot-medium: warning_medium 와 커맨드라인 파티션 순서" "$(grep -c 'warning_medium\|cmdline_partition' "$REPO/docs/mediatek/boot-medium.md")" "2"
-chk "boot-medium: 옛 'param 파티션을 가리키는 매니페스트가 있을 때만' 이 없다" "$(cn_has "$REPO/docs/mediatek/boot-medium.md" '`cmdline_plan.json` 은 `param` 파티션을 가리키는 매니페스트가 있을 때만 기록된다')" "no"
 chk "onboarding 03: 커맨드라인은 PARAM 파티션에 라는 옛 제목이 없다" "$(cn_has "$REPO/docs/onboarding/03-boot-medium.md" '### 커맨드라인은 PARAM 파티션에')" "no"
-chk "stage-map(설계): --detect-arch 행" "$(cn_has "$REPO/docs/mediatek/stage-map.md" '| `--detect-arch <경로>` |')" "yes"
 chk "components: --detect-arch" "$(cn_has "$CP" '`--detect-arch <경로>`')" "yes"
 chk "components: 커널 자산 적재는 파이프라인이" "$(cn_has "$CP" '**파이프라인이 F2 이상에서 Analyze 앞에 부른다.**')" "yes"
 chk "components: 주소 창 표 (참고 8)" "$(grep -c '^| 8 | 참고 | 주소 창 표' "$CP")" "1"
@@ -932,8 +840,6 @@ chk "회전: 오래된 하위 절 둘에 값이 다른 hash_engine 행이 있어
 # 문서가 이 결함을 말한다: 구성 요소 표의 한 줄과 미결 목록 C16, 변경 이력의 남긴 것
 chk "components.md: static_rotate.py 행이 hash_engine 행과 주소 창 표를 말한다" \
     "$(grep '^| `static_rotate.py` |' "$CP" | grep -c 'hash_engine.*주소 창\|주소 창.*hash_engine')" "1"
-chk "status.md: C16 이 회전이 hash_engine 행을 잃는 결함을 적는다" \
-    "$(grep '^| C16 |' "$SM" | grep -c 'static_rotate.py.*hash_engine')" "1"
 chk "CHANGELOG.md: 2차 작업이 닫지 못해 남긴 것에 C16 이 있다" \
     "$(awk '/2차 작업이 닫지 못해 남긴 것/{f=1} f&&/^$/{exit} f' "$REPO/CHANGELOG.md" | grep -c 'C16')" "1"
 rm -rf "$CN/rot" "$CN/rot.py"
@@ -952,21 +858,10 @@ chk "CHANGELOG 0.29.0: 확인하지 못한 것 절" "$(printf '%s\n' "$C29" | gr
 chk "CHANGELOG 0.29.0: 실제 QEMU 종단 실행을 주장하지 않는다" "$(printf '%s\n' "$C29" | grep -c '종단 실행에 성공')" "0"
 chk "CHANGELOG 0.29.0: 전체 smoke 를 이 항목을 쓸 때 돌리지 않았다고 적는다" "$(printf '%s\n' "$C29" | grep -c '전체 `tests/smoke.sh` 는 이 항목을 쓸 때 돌리지 않았다')" "1"
 chk "docs/bootchain-feasibility.md 는 지웠다" "$([ -e "$REPO/docs/bootchain-feasibility.md" ] && echo present || echo absent)" "absent"
-NEU_N=$(cat "$REPO/README.md" "$REPO/docs/components.md" "$REPO"/docs/onboarding/*.md "$REPO"/docs/mediatek/*.md | grep -c 'bootchain-feasibility\.md)')
+NEU_N=$(cat "$REPO/README.md" "$REPO/docs/components.md" "$REPO"/docs/onboarding/*.md | grep -c 'bootchain-feasibility\.md)')
 chk "어느 문서도 지운 bootchain-feasibility.md 로 링크하지 않는다" "$NEU_N" "0"
 chk "components.md: 지운 verify_byte_match.py 행이 없다" "$(cn_has "$CP" 'verify_byte_match')" "no"
 chk "verify_byte_match.py 는 저장소에 없다" "$([ -e "$S/verify_byte_match.py" ] && echo present || echo absent)" "absent"
-chk "docs/mediatek 의 세 문서는 입력 위치로 analyze/ 경로를 적지 않는다 (수작업 키트는 저장소에 없다)" \
-    "$(cat "$REPO/docs/mediatek/README.md" "$REPO/docs/mediatek/family.md" "$REPO/docs/mediatek/roadmap.md" | grep -c 'analyze/')" "0"
-chk "docs/mediatek/README: 수작업 키트가 저장소에 포함되지 않는다고 적는다" "$(cn_has "$REPO/docs/mediatek/README.md" '수작업 키트 (저장소에 포함되지 않는다)')" "yes"
-# status.md 와 roadmap.md 가 이 정리를 적는다 (단일 출처는 status.md)
-chk "status.md: 10-3 절이 있다" "$(grep -c '^### 10-3\. 중립화와 정리 (0\.29\.0)' "$SM")" "1"
-chk "status.md: 0.28.0 은 배포되지 않았다고 적는다" "$(cn_has "$SM" '**0.28.0 은 배포되지 않았다**')" "yes"
-chk "status.md 10-3: 의도적으로 열어 둔 것 (매체 미정의 UFS 기본값)" "$(cn_has "$SM" '매체 종류를 정하지 못했을 때의 UFS 기본값')" "yes"
-chk "status.md 10-3: 의도적으로 열어 둔 것 (패치 세트 이름 exynos)" "$(cn_has "$SM" '`patch_qemu_core.py` 의 세트 이름이 `exynos`')" "yes"
-chk "status.md 10-3: 의도적으로 열어 둔 것 (정지와 회차 한계의 인계 중복)" "$(cn_has "$SM" '인계 블록이 `pipeline.js` 에 둘로 중복')" "yes"
-chk "status.md 10-3: 의도적으로 열어 둔 것 (닮았으나 시험이 고정한 분석가 프롬프트)" "$(cn_has "$SM" '분석가 프롬프트(초기 · 에스컬레이션 · 회전)가 서로 닮았으나')" "yes"
-chk "roadmap: 정리가 새 단계가 아니고 상태는 status 가 정본이라고 적는다" "$(cn_has "$REPO/docs/mediatek/roadmap.md" '[status](status.md) §10-3 이 정본이다')" "yes"
 # 정본: 한 기기의 값을 일반 정의로 적지 않는다
 chk "정본 §3: kernel_entry 는 부트로더가 자기 점프 줄을 낸 것 (한 부트로더의 문자열이 아니다)" "$(cn_has "$CM" '**자기 커널 점프 줄**')/$(cn_has "$CM" 'Starting kernel')" "yes/no"
 chk "정본: 한 벤더의 성분 이름(ldfw · tzsw · ACPM)이 없다" "$(grep -c -E 'ldfw|tzsw|ACPM' "$CM")" "0"
@@ -999,17 +894,15 @@ chk "정본 §16: 전문가의 변경 1건은 소스 파일 하나 · MAX_HUNKS 
 chk "components.md: fixer-general 행 · 문단 · check_change.sh 행이 같은 범위를 말한다" "$(grep '^| `fixer-general` |' "$CP" | grep -c '하나의 일관된 메커니즘')/$(cn_flat_has "$CP" "$GS")/$(grep '^| `check_change.sh` |' "$CP" | grep -c 'CHANGE_SCOPE=general')" "1/yes/1"
 chk "onboarding 04: 일반 fixer 의 범위와 검문이 같은 것을 말한다" "$(cn_flat_has "$O4" '그에게만 `CHANGE_SCOPE=general` 을 주고, 그 범위에서 검문은 소스 파일 하나 검사와 `MAX_HUNKS`(기본 3) 검사만 건너뛴다')" "yes"
 chk "README: 회차당 변경 1건과 일반 fixer 의 범위" "$(cn_flat_has "$RM" '`CHANGE_SCOPE=general`: 파일 · hunk 검사만 건너뛰고 우회 기록 검사는 전문가와 같다')" "yes"
-chk "status.md 10-3: 일반 fixer 의 검문 행이 범위를 적고 L14 가 기계가 세지 않는 것을 적는다" "$(cn_flat_has "$SM" "**$GS.**")/$(grep -c '^| L14 |' "$SM")" "yes/1"
-chk "roadmap · runbook(설계) · bypass-policy: 회차당 변경 1건 서술이 일반 fixer 의 범위를 적는다" "$(cn_flat_has "$REPO/docs/mediatek/roadmap.md" '`fixer-general` 의 범위')/$(grep -c 'CHANGE_SCOPE=general' "$REPO/docs/mediatek/runbook.md")/$(grep -c 'CHANGE_SCOPE=general' "$REPO/docs/mediatek/bypass-policy.md")" "yes/1/1"
 chk "CHANGELOG 0.29.0: fixer-general 행이 사용자의 결정과 범위를 적는다" "$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -cF -- "$GS")/$(printf '%s\n' "$C29" | grep -c '사용자의 결정, 2026-10-06')" "1/1"
 chk "옛 서술(일반 fixer 도 전문가와 같은 검문)이 어느 문서에도 남지 않았다" \
-    "$(cat "$CM" "$RM" "$CP" "$O4" "$SM" | tr '\n' ' ' | tr -s ' ' | grep -o -e '그 변경도 전문가의 것과 같이 `check_change.sh`' -e '그 변경도 전문가와 같이 `check_change.sh`' -e '같은 검문(`check_change.sh`)을 통과해야 센다' | wc -l | tr -d ' ')" "0"
+    "$(cat "$CM" "$RM" "$CP" "$O4" | tr '\n' ' ' | tr -s ' ' | grep -o -e '그 변경도 전문가의 것과 같이 `check_change.sh`' -e '그 변경도 전문가와 같이 `check_change.sh`' -e '같은 검문(`check_change.sh`)을 통과해야 센다' | wc -l | tr -d ' ')" "0"
 # 코드: 범위가 건너뛰는 것은 두 검사뿐이고 기록 검사는 범위를 보지 않는다. 파이프라인은 일반 fixer 에게만 범위를 준다
 chk "코드: check_change.sh 는 CHANGE_SCOPE=general 에서 파일 수 · hunk 수 검사만 건너뛴다" \
     "$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$changed_files" -gt 1 ]')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$total_hunks" -gt "$MAX_HUNKS" ]')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$bypass_ok"')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$LEDGER_ISSUES"')" "yes/yes/no/no"
 chk "코드: pipeline.js 는 CHANGE_SCOPE=general 을 fixer-general 에게만 준다" "$(cn_has "$REPO/workflows/pipeline.js" "c.fixer === GENERAL_FIXER ? 'CHANGE_SCOPE=general ' : ''")" "yes"
 # "동작이 달라지는 곳" 표는 알고 있는 예외의 목록이다. 계열이 주어졌을 때 실행이 하는 일이 같다는 말의 예외를 표가 "전부"라고 적지 않고,
-# 검토가 표 밖에서 찾은 두 차이(일반 fixer 의 빌드 실패 판정 · fixer 프롬프트의 구성)를 CHANGELOG 와 status.md 가 같이 적으며, 코드가 그 서술대로다.
+# 검토가 표 밖에서 찾은 두 차이(일반 fixer 의 빌드 실패 판정 · fixer 프롬프트의 구성)를 CHANGELOG 가 적으며, 코드가 그 서술대로다.
 chk "CHANGELOG 0.29.0: 표가 예외의 전부라고 적지 않고 알고 있는 예외의 목록이라고 적는다" \
     "$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -c '예외의 전부다')/$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -c '알고 있는 예외의 목록이지 완전하다는 보증이 아니다')" "0/1"
 chk "CHANGELOG 0.29.0: 표에 일반 fixer 의 빌드 실패 판정 행이 있고 측정이 권위라고 적는다" \
@@ -1018,12 +911,6 @@ chk "CHANGELOG 0.29.0: 표에 fixer 프롬프트의 구성 행이 있고 더해�
     "$(printf '%s\n' "$C29" | grep '^| fixer 프롬프트의 구성 |' | grep -c 'Console')/$(printf '%s\n' "$C29" | grep '^| fixer 프롬프트의 구성 |' | grep -c 'Originating exception block')/$(printf '%s\n' "$C29" | grep '^| fixer 프롬프트의 구성 |' | grep -c 'suspect_prior_bypass')" "1/1/1"
 chk "CHANGELOG 0.29.0: 확인하지 못한 것이 표가 프롬프트 · 분기의 전수 대조가 아니라고 적는다" \
     "$(printf '%s\n' "$C29" | grep -c '^- \*\*"동작이 달라지는 곳" 은 알고 있는 차이의 목록이다')" "1"
-chk "status.md 10-3: 표가 알고 있는 것의 목록이지 완전하다는 보증이 아니라고 적고 옛 '바뀐 곳은 표에 적었다' 단정이 없다" \
-    "$(cn_flat_has "$SM" '그 열은 알고 있는 것의 목록이지 완전하다는 보증이 아니다')/$(cn_flat_has "$SM" '바꾸지 않았고**, 바뀐 곳은 아래 표')" "yes/no"
-chk "status.md 10-3: 일반 fixer 의 빌드 실패 판정 행과 fixer 프롬프트의 구성 행이 있다" \
-    "$(grep '^| 일반 fixer 의 빌드 실패 판정 |' "$SM" | grep -c 'applyChange')/$(grep '^| fixer 프롬프트의 구성 |' "$SM" | grep -c 'fixerContext')" "1/1"
-chk "status.md 10-3: 두 행이 계열과 무관하게 달라진다고 적고 프롬프트 행은 효과를 측정하지 않았다고 적는다" \
-    "$(grep '^| 일반 fixer 의 빌드 실패 판정 |' "$SM" | grep -c '계열과 무관하게 달라진다')/$(grep '^| fixer 프롬프트의 구성 |' "$SM" | grep -c '계열과 무관하게 달라진다')/$(grep '^| fixer 프롬프트의 구성 |' "$SM" | grep -c '그 효과는 측정하지 않았다')" "1/1/1"
 chk "코드: 일반 fixer 의 빌드 실패는 측정이 권위다 (측정이 true 이면 fixer 의 false 로 정지하지 않는다)" \
     "$(cn_has "$REPO/workflows/pipeline.js" "(applied && applied.build_ok === false) || (c.builtOk === false && applied?.build_ok !== true)")" "yes"
 # 분류기 · 분석가 프롬프트는 그 줄을 그대로 가진다. 빠진 것은 fixer 가 받는 맥락(fixerContext)뿐이다.
@@ -1034,38 +921,6 @@ chk "코드: fixer 맥락(fixerContext)은 Console · Summary · Full trace 를 
 chk "코드 표식: warning_family · is_full_note · surface_not_credited · FIXER_RULES · settleGeneral" \
     "$(cn_has "$S/build_lu.py" 'warning_family')/$(cn_has "$S/carve_disasm.py" 'is_full_note')/$(cn_has "$S/run_full.sh" 'surface_not_credited')/$(cn_has "$REPO/workflows/pipeline.js" 'const FIXER_RULES')/$(cn_has "$REPO/workflows/pipeline.js" 'async function settleGeneral')" \
     "yes/yes/yes/yes/yes"
-
-# =============================================================================
-hdr "canon 9. 문서가 적은 시험 수는 실제와 같다"
-
-# README · CHANGELOG · status.md 가 적은 시험 수는 사람이 손으로 옮긴 값이라 낡기 쉽다. 이 파일(canon)의 수는 이 실행이
-# 센 값과 같아야 하고(단독 실행일 때만 센 값이 이 파일의 것이다), 문서가 열거한 영역별 수는 문서가 적은 합계와 맞아야 한다.
-# 다른 영역의 수는 여기서 확인할 수 없다 (그 파일을 돌려야 한다): 문서 안에서 산수가 맞는지만 본다.
-cat > "$CN/counts.py" <<'PY'
-import re, sys
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-names = ("family_kit", "init_clean", "integration", "machine_tmpl", "medium", "observe",
-         "pipeline_family", "stage_map_arm32", "verify_gates", "canon")
-# 목록은 줄바꿈으로 접혀 있을 수 있다 (` · ` 뒤에서 줄이 바뀐다)
-pat = re.compile(r"\s*·\s*".join("`%s`\\s+(\\d+)" % n for n in names))
-m = pat.search(text)
-if not m:
-    print("NOLIST"); sys.exit(0)
-nums = [int(x) for x in m.groups()]
-totals = {int(t.replace(",", "")) for t in re.findall(r"합계 ([0-9][0-9,]*)", text)}
-print("canon=%d sum=%d sum_in_doc=%s" % (nums[-1], sum(nums), "yes" if sum(nums) in totals else "no"))
-PY
-if [ -n "${PARTS_STANDALONE:-}" ]; then CN_ADD=6; else CN_ADD=3; fi
-CN_TOTAL=$((PASS + FAIL + CN_ADD))      # 지금까지 센 것 + 아래 항목들 (단독 실행이면 문서마다 둘, 아니면 하나)
-for f in "$REPO/README.md" "$REPO/CHANGELOG.md" "$REPO/docs/mediatek/status.md"; do
-    n=$(basename "$f")
-    CN_DOC=$(python3 "$CN/counts.py" "$f")
-    chk "$n: 영역별 시험 수 목록의 합이 문서가 적은 합계와 같다" "$(printf '%s' "$CN_DOC" | grep -o 'sum_in_doc=[a-z]*')" "sum_in_doc=yes"
-    if [ -n "${PARTS_STANDALONE:-}" ]; then
-        chk "$n: 적은 canon 시험 수가 이 실행이 센 값과 같다" "$(printf '%s' "$CN_DOC" | grep -o 'canon=[0-9]*')" "canon=$CN_TOTAL"
-    fi
-done
 
     rm -rf "$CN"
 }

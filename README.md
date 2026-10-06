@@ -100,12 +100,11 @@ _inbox/ 에 펌웨어 배치
 
 | 항목 | 상태 |
 |---|---|
-| 결정론 계층 (스크립트 · 검문 · 기록) | 동작. 0.28.0 의 2차 작업 뒤 최종 점검(2026-10-06)에서 전체 `tests/smoke.sh` 를 끝까지 돌려 **2,557개 통과 / 0 실패**였다 (0.29.0 정리 전의 값이다. 정리 뒤의 전체 실행은 이 값을 쓸 때 돌리지 않았다). 영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행한 정리 뒤의 값은 합계 2,673개 (`family_kit` 163 · `init_clean` 184 · `integration` 115 · `machine_tmpl` 153 · `medium` 167 · `observe` 205 · `pipeline_family` 696 · `stage_map_arm32` 250 · `verify_gates` 269 · `canon` 471). `tests/uart_harness_test.py` 는 `smoke.sh` 가 부르지 않아 따로 돌렸고 통과했다. **QEMU 로 돌린 시험은 없다** |
-| 파이프라인 배선 | 합성 에이전트로 파이프라인 전체를 돌리고, 파이프라인이 내보내는 셸 명령을 실제 스크립트에 실행하는 시험(`tests/parts/pipeline_family.sh` 696개, 에이전트 대본과 시나리오는 `tests/pipeline_sim/`)으로 확인. **실제 워크플로 런타임 · 실제 LLM · QEMU 로는 돌리지 않았다.** 남은 배선 목록은 [상태 문서](docs/mediatek/status.md) §11 이 정본이다 |
-| 실제 QEMU 실행 | **없음** (0.28.0 의 MediaTek 작업도, 0.29.0 의 정리도 QEMU 를 돌리지 않았다) |
-| `machine_full.c.tmpl` · `machine_mixed_arch.c.tmpl` | 더미 값으로 채워 실제 QEMU 10.2.2 헤더에 대해 **오브젝트까지 컴파일만** 확인 (0.28.0). 전체 링크와 QEMU 안에서의 실행은 없다. 앞의 것은 placeholder 35개. `storage_hci.c.tmpl` 은 스텁 헤더로 **구문만** 검사했고 QEMU 헤더에 대한 컴파일은 하지 않았다 |
-| `build_lu.py` 의 GPT | 재파싱으로만 확인 |
-| 서명 검증 통과 | 사례 없음 (MediaTek 키트는 검증을 우회한 상태로 재현됨) |
+| 결정론 계층 (스크립트 · 검문 · 기록) | 동작. 전체 `tests/smoke.sh` 와 영역별 시험 `tests/parts/*.sh` 가 통과한다 (측정한 개수는 [변경 이력](CHANGELOG.md)). 전부 가짜 QEMU 와 합성 입력으로 돈 것이다 |
+| 파이프라인 배선 | 합성 에이전트로 파이프라인 전체를 돌리고, 파이프라인이 내보내는 셸 명령을 실제 스크립트에 실행하는 시험(`tests/parts/pipeline_family.sh`, 에이전트 대본과 시나리오는 `tests/pipeline_sim/`)으로 확인 |
+| 실제 QEMU 실행 | **없음**. 실제 QEMU · 실제 LLM · 실제 워크플로 런타임으로 돌린 적이 없다 |
+| 머신 템플릿 | `machine_full.c.tmpl` · `machine_mixed_arch.c.tmpl` 은 더미 값으로 QEMU 10.2.2 헤더에 대해 **컴파일만** 확인했다 (전체 링크 · QEMU 안에서의 실행은 없다). `storage_hci.c.tmpl` 은 스텁 헤더로 구문만 검사했다 |
+| MediaTek | 근거는 SM-A136U(MT6833) 한 대의 **수작업 키트** 하나뿐이고, **플러그인이 MediaTek 기기를 처음부터 끝까지 진행한 적은 없다.** 서명 검증 통과 사례도 없다 (키트는 검증을 우회한 상태로 재현됨). 하드웨어 해시 예외는 **잠정**이다 (§11, 사용자 미승인) |
 
 ### 지원하는 계열
 
@@ -128,5 +127,4 @@ _inbox/ 에 펌웨어 배치
 | [CLAUDE.md](CLAUDE.md) | 운영 규칙 정본 |
 | [온보딩](docs/onboarding/README.md) | 읽는 순서 |
 | [구성 요소](docs/components.md) | 파일별 역할 |
-| [MediaTek 계열 지원 설계](docs/mediatek/README.md) | 설계 12개 문서의 색인. 구현 현황은 [status](docs/mediatek/status.md), 구현 순서는 [roadmap](docs/mediatek/roadmap.md) |
 | [변경 이력](CHANGELOG.md) | 버전별 변경 |

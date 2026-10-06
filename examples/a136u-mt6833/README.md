@@ -29,14 +29,14 @@
 | 위치 | 상태 |
 |---|---|
 | 헤더 주석의 `load_base`, `reset_pc` 와 그 도출 서술 | v1. `LOAD_BASE`, `RESET_PC` 정의가 현재 값이다 |
-| `SRAM_BASE`, `SRAM_SIZE` (8 MiB 평면 RAM) | 낡은 것이 아니라 **근거 없이 정한 값**이다 (실제 크기 미도출, `docs/mediatek/machine.md` §6-7) |
+| `SRAM_BASE`, `SRAM_SIZE` (8 MiB 평면 RAM) | 낡은 것이 아니라 **근거 없이 정한 값**이다 (실제 크기 미도출) |
 | `mc->max_cpus = 1` | `-smp` 는 의미가 없다. 머신이 CPU 두 개를 직접 만든다 (생성 순서가 의미를 가진다) |
 | `bypasses.md` 머리말의 v1 장부 (#1~#29) 언급 | 보존했다는 `bypasses_v1_archive.md` 는 키트 zip 에도 없다. v1 은 무효다 (`machine.c` 는 v1 의 포인터 우회를 모두 제거했다고 적는다) |
 | 소스 안의 `REHOST_LK_PATCHES` 등 환경변수 이름 | 키트의 `run.sh` 가 설정하던 것이다. 플러그인 쪽 이름은 `templates/machine_mixed_arch.c.tmpl` 이 정한다 |
 
 ## 무엇을 우회했나
 
-상세는 `bypasses.md` 와 `docs/mediatek/bypass-policy.md`. 요약만 적는다 (분류는 수동 진행이 아니라 조사에서 붙인 판단이다).
+상세는 `bypasses.md`. 요약만 적는다 (분류는 수동 진행이 아니라 조사에서 붙인 판단이다).
 
 | 갈래 | 내용 |
 |---|---|
@@ -48,7 +48,7 @@
 
 ## 검증을 우회했다
 
-이 머신의 **`verify_ok` 는 도달이 아니라 `reached_bypassed`** 다 (`docs/mediatek/bypass-policy.md` §3).
+이 머신의 **`verify_ok` 는 도달이 아니라 `reached_bypassed`** 다 (CLAUDE.md §11).
 
 - 부트로더 안의 **모든 AVB digest·서명패딩 비교가 항상 "같음"** 이다 (`avb_safe_memcmp` 를 `movs r0,#0; bx lr` 로 바꿈). OEM 이미지 digest 비교도 강제 통과다.
 - 암호 엔진(DXCC) 모델은 **큐 핸드셰이크만** 하고 암호 연산이 없다. 그래서 SHA 가 SMC → 모니터 → 엔진 경로로 계산되는 이 칩에서는 실제 digest 가 틀리고, 위 패치가 그것을 덮는다.

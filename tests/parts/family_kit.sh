@@ -881,14 +881,13 @@ for n in INPUT.md STATIC.md STUBS.md KERNEL_STATIC.md PROGRESS.md VERIFICATION.m
   grep -qxF "/$n" "$REPO/.gitignore" || NEU_BARE="$NEU_BARE missing:/$n"
 done
 chk ".gitignore: 문서 이름은 루트에 고정(/NAME)하고 이름만 쓴 줄이 없다" "${NEU_BARE:-none}" "none"
-chk ".gitignore: 더는 필요 없는 !docs/mediatek/verification.md 예외가 없다" "$(grep -c '^!docs/mediatek/verification.md' "$REPO/.gitignore")" "0"
 chk ".gitignore: 지워진 /rehost-* 명령 · 트랙 표현이 주석에 남지 않았다" "$(grep -c '/rehost-\|트랙' "$REPO/.gitignore")" "0"
 if command -v git >/dev/null 2>&1; then
   NEU_GR="$FT/gi"; rm -rf "$NEU_GR"; mkdir -p "$NEU_GR"
   ( cd "$NEU_GR" && git init -q . && cp "$REPO/.gitignore" .gitignore ) >/dev/null 2>&1
   neu_gi() { ( cd "$NEU_GR" && git -c core.ignorecase=true check-ignore -q "$1" ) >/dev/null 2>&1 && echo ignored || echo tracked; }
-  chk ".gitignore(대소문자 무시): docs/mediatek/verification.md 와 예제 INPUT.md 는 무시되지 않는다" \
-      "$(neu_gi docs/mediatek/verification.md) $(neu_gi examples/s921n-exynos2400/INPUT.md) $(neu_gi examples/a136u-mt6833/README.md)" "tracked tracked tracked"
+  chk ".gitignore(대소문자 무시): 추적 중인 예제 파일은 무시되지 않는다" \
+      "$(neu_gi examples/s921n-exynos2400/INPUT.md) $(neu_gi examples/a136u-mt6833/README.md)" "tracked tracked"
   chk ".gitignore: 워크스페이스 문서와 로컬 폴더는 계속 무시된다 (루트 INPUT.md · rehost_workspaces · analyze · _design · portfolio · .omc)" \
       "$(neu_gi INPUT.md) $(neu_gi STATIC.md) $(neu_gi rehost_workspaces/w/INPUT.md) $(neu_gi analyze/x/STATIC.md) $(neu_gi _design/a.md) $(neu_gi portfolio/a.md) $(neu_gi .omc/a)" \
       "ignored ignored ignored ignored ignored ignored ignored"

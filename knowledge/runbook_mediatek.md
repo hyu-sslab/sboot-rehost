@@ -309,6 +309,3 @@ medium (S5), the bootloader's verification and jump (S6), the kernel (S7-S9).
 A new stop point is one row in the table. A new piece of order is one paragraph
 here. Connecting a family's table and runbook to the agents is **one line in the
 profile** (`knowledge:` and `runbook:`).
-
-Design background for every step above: `docs/mediatek/` (family, runbook, machine,
-bypass-policy). Its step numbers may differ from the ladder-ordered ids used here.
