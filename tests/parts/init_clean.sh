@@ -64,6 +64,7 @@ ic_snap() {   # 폴더들의 이름·내용 지문
     local d
     for d in "$@"; do
         [ -e "$d" ] || { echo "(없음 $d)"; continue; }
+        [ -f "$d" ] && { echo "(파일 $d)"; cksum < "$d"; continue; }   # 파일 하나(env.json 등)도 지문을 낸다
         ( cd "$d" && find . | LC_ALL=C sort && find . -type f | LC_ALL=C sort | while IFS= read -r icfile; do cksum < "$icfile"; done )
     done | cksum
 }
@@ -605,6 +606,108 @@ ic env PATH="$IC/bin_root:$IC/bin:$PATH" FAKE_SUDO_PASSWORD=1 CURL_FORBID=1 bash
 chk "root 는 sudo 없이 apt-get 을 직접 부르고 성공" "$ICRC $(ic_zero "$IC/sudo.log") $(grep -c '^update$' "$IC/apt.log") $(grep -c '^install -y build-essential ' "$IC/apt.log")" "0 0 1 1"
 
 # =============================================================================
+printf '\n\033[1m-- N. init 의 순서: 막힐 일은 지우기 전에 안다 (사전 점검이 Step 3 의 삭제보다 앞선다) --\033[0m\n'
+# SKILL.md 의 코드 블록에서 clean_env.sh · setup_env.sh 호출을 문서에 적힌 순서대로 뽑아 격리 환경에서
+# 그대로 재생한다. 문서의 순서가 바뀌면(사전 점검이 정리 뒤로 가면) 아래 시나리오에서 트리·env.json 이
+# 사라지므로 시험이 깨진다. [--flag] 는 사용자가 준 인자일 때만 켜고, 백그라운드 설치(끝이 &)는 재생하지 않는다.
+ic_replay_list() {   # $1 = SKILL.md, $2.. = 사용자가 준 인자 -> 줄마다 "<스크립트> <인자…>" (<cwd>/rehost_workspaces 는 @WSROOT@)
+    python3 - "$@" <<'PY'
+import re, sys
+skill, flags = sys.argv[1], set(sys.argv[2:])
+text = open(skill, encoding="utf-8").read()
+for block in re.findall(r"```bash\n(.*?)```", text, re.S):
+    for line in block.replace("\\\n", " ").splitlines():
+        m = re.match(r'bash "\$\{CLAUDE_PLUGIN_ROOT\}/scripts/(clean_env|setup_env)\.sh"(.*)$', line.strip())
+        if not m or m.group(2).rstrip().endswith("&"):
+            continue
+        rest = re.sub(r"\[(--[a-z-]+)\]", lambda k: k.group(1) if k.group(1) in flags else "", m.group(2))
+        rest = rest.replace('"<cwd>/rehost_workspaces"', "@WSROOT@")
+        print(m.group(1) + ".sh " + " ".join(rest.split()))
+PY
+}
+IC_REPLAY_STOP=""; IC_REPLAY_RAN=0
+ic_replay_run() {   # stdin = 명령 줄들. 사전 점검(setup_env.sh --dry-run)이 4·7 이면 문서대로 멈춘다 -> IC_REPLAY_STOP
+    IC_REPLAY_STOP=""; IC_REPLAY_RAN=0
+    local line name rest rc
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        name="${line%% *}"; rest="${line#* }"; [ "$rest" = "$line" ] && rest=""
+        rest="${rest//@WSROOT@/$IC_WS}"
+        rc=0; ic bash "$IC_PLUG/scripts/$name" $rest >/dev/null 2>&1 || rc=$?
+        IC_REPLAY_RAN=$((IC_REPLAY_RAN + 1))
+        case "$name $rest" in
+            "setup_env.sh --dry-run"*) case "$rc" in 4|7) IC_REPLAY_STOP="$rc"; return 0 ;; esac ;;
+        esac
+    done
+}
+ic_world() {   # 모든 층에 지울 것이 있는 환경. $1=이름 $2=트리 종류(stale|unmarked)
+    ic_home "$1"
+    rm -rf "${IC:?}/tmp"; mkdir -p "$IC/tmp" "$ICH/rehost/_traces" "$IC_WS/_inbox" "$IC_WS/wsA"
+    if [ "$2" = unmarked ]; then
+        mkdir -p "$IC_BR/qemu-$IC_VER/build"; printf 'users own\n' > "$IC_BR/qemu-$IC_VER/mine.c"
+    else
+        ic_tree "$IC_BR" "$IC_VER" "$IC_OLD" built 1
+        ic_envjson "$IC_ENV" "$IC_OLD" "$IC_VER" sboot-rehost '[]'
+        ic_tarball "$IC_BR" "$IC_VER" 1
+    fi
+    printf 'old' > "$IC/tmp/sboot_old.log"; ic_old "$IC/tmp/sboot_old.log"
+    printf 't' > "$ICH/rehost/_traces/run_1.log"; ic_old "$ICH/rehost/_traces/run_1.log"
+    printf 'j' > "$IC_WS/wsA/JOURNAL.md"
+}
+ic_world_snap() { ic_snap "$ICH" "$IC/tmp" "$IC_WS"; }
+ICSKILL="$REPO/skills/init/SKILL.md"
+ICFLAGS="--clean --wipe-workspaces"
+
+# N0. 재생이 비어 있지 않다 (재생이 아무것도 안 하면 아래 시험이 모두 공허하게 통과한다)
+ICLIST="$(ic_replay_list "$ICSKILL" $ICFLAGS)"
+chk "재생 목록에 사전 점검(setup_env.sh --dry-run)과 clean_env.sh 가 있다" \
+    "$(echo "$ICLIST" | grep -c '^setup_env.sh --dry-run' | awk '{print ($1>0)}')$(echo "$ICLIST" | grep -c '^clean_env.sh' | awk '{print ($1>=2)}')" "11"
+# 문서의 순서로도 확인한다: 사전 점검이 첫 실제 삭제(--dry-run·--status 가 아닌 clean_env.sh)보다 앞선다
+chk "SKILL: 사전 점검(setup_env.sh --dry-run)이 첫 실제 정리(clean_env.sh)보다 앞선다" \
+    "$(echo "$ICLIST" | grep -e '^setup_env.sh --dry-run' -e '^clean_env.sh' | grep -v -e '--status' -e '^clean_env.sh --dry-run' | head -1 | cut -d' ' -f1)" "setup_env.sh"
+
+# N1. sudo 가 비밀번호를 요구하면 사전 점검(종료코드 7)에서 멈추고 L2·L3·L4 는 아무것도 지워지지 않는다
+ic_world nm_sudo stale
+ICS1="$(ic_world_snap)$(ic_snap "$IC_BR")$(cksum < "$IC_ENV")"
+FAKE_SUDO_PASSWORD=1; export FAKE_SUDO_PASSWORD
+ic_replay_run <<<"$ICLIST"
+unset FAKE_SUDO_PASSWORD
+chk "비밀번호가 필요한 sudo: 문서의 사전 점검이 종료코드 7 로 멈춘다" "$IC_REPLAY_STOP" "7"
+chk "  --clean --wipe-workspaces 가 있어도 L2·L3·L4 가 전부 그대로 (트리·env.json·tarball·임시 파일·트레이스·워크스페이스)" \
+    "$(ic_world_snap)$(ic_snap "$IC_BR")$(cksum < "$IC_ENV")" "$ICS1"
+chk "  낡은 트리와 env.json 이 남아 있다" \
+    "$(ic_yes_no "[ -x '$IC_BR/qemu-$IC_VER/build/qemu-system-aarch64' ] && [ -f '$IC_ENV' ] && [ -f '$IC_BR/qemu-$IC_VER.tar.xz' ]")" "yes"
+chk "  워크스페이스는 보관 이동되지 않음" \
+    "$(ic_yes_no "[ -f '$IC_WS/wsA/JOURNAL.md' ] && [ ! -d '$IC_WS/_archive' ]")" "yes"
+
+# N2. 표지 없는 트리(종료코드 4)도 지우기 전에 멈춘다. --clean 이 L3 를 먼저 지우지 않는다
+ic_world nm_unmarked unmarked
+ICS1="$(ic_world_snap)$(ic_snap "$IC_BR")"
+ic_replay_run <<<"$ICLIST"
+chk "표지 없는 트리: 사전 점검이 종료코드 4 로 멈춘다" "$IC_REPLAY_STOP" "4"
+chk "  사용자 트리·임시 파일·트레이스·워크스페이스가 그대로" "$(ic_world_snap)$(ic_snap "$IC_BR")" "$ICS1"
+
+# N3. 양성 대조: sudo 가 막히지 않으면 같은 재생이 끝까지 가서 문서의 정리 명령이 실제로 지운다
+ic_world nm_ok stale
+ic_replay_run <<<"$ICLIST"
+chk "sudo 가 통하면 사전 점검을 통과해 정리까지 진행한다 (정지 없음)" "[$IC_REPLAY_STOP]" "[]"
+chk "  재생이 정리 명령을 실제로 실행: 낡은 트리·env.json·tarball(L2) 삭제" \
+    "$(ic_yes_no "[ ! -d '$IC_BR/qemu-$IC_VER' ] && [ ! -e '$IC_ENV' ] && [ ! -e '$IC_BR/qemu-$IC_VER.tar.xz' ]")" "yes"
+chk "  임시 파일(L3)도 삭제, 워크스페이스(L4)는 보관 이동" \
+    "$(ic_yes_no "[ ! -e '$IC/tmp/sboot_old.log' ] && [ ! -d '$IC_WS/wsA' ] && [ -f \"\$(ls -d '$IC_WS'/_archive/wsA_*)/JOURNAL.md\" ]")" "yes"
+
+# N4. 음성 대조: 사전 점검을 정리 뒤로 옮긴 순서(옛 문서)를 재생하면 같은 시나리오에서 트리를 잃는다.
+#     이 대조가 깨지면 N1 은 순서를 가려내지 못하는 시험이다.
+ic_world nm_old stale
+ICREORDER="$( { echo "$ICLIST" | grep -v '^setup_env.sh --dry-run'; echo "$ICLIST" | grep '^setup_env.sh --dry-run'; } )"
+FAKE_SUDO_PASSWORD=1; export FAKE_SUDO_PASSWORD
+ic_replay_run <<<"$ICREORDER"
+unset FAKE_SUDO_PASSWORD
+chk "대조: 정리 뒤에 점검하면 7 로 멈추기 전에 이미 트리·env.json 이 지워져 있다" \
+    "$IC_REPLAY_STOP $(ic_yes_no "[ ! -d '$IC_BR/qemu-$IC_VER' ] && [ ! -e '$IC_ENV' ]")" "7 yes"
+rm -rf "${IC:?}/tmp"; mkdir -p "$IC/tmp"
+
+# =============================================================================
 printf '\n\033[1m-- L. 문법과 안내문 --\033[0m\n'
 for icf in purge_cache.sh setup_env.sh check_env.sh sync_machine.sh qemu_tree.sh clean_env.sh; do
     bash -n "$REPO/scripts/$icf" 2>/dev/null; chk "bash -n scripts/$icf" "$?" "0"
@@ -618,6 +721,11 @@ chk "SKILL: 지운 것의 경로와 크기 보고"                 "$(grep -c '�
 chk "SKILL: 작업 기록은 보고가 기본, 이동은 보관 폴더"   "$(grep -c '_archive' "$ICSK" | awk '{print ($1>0)}')" "1"
 chk "SKILL: 종료코드 7(sudo 비밀번호)을 문서화하고 묻지 않는다고 명시" \
     "$(grep -c 'sudo -n' "$ICSK" | awk '{print ($1>0)}')$(grep -c -e '\*\*`7`\*\*' "$ICSK" | awk '{print ($1>0)}')$(grep -c 'AskUserQuestion' "$ICSK" | awk '{print ($1>0)}')" "111"
+# 정지 보고는 고정 문장이 아니라 실제로 지운 것(Step 0 의 purge_cache.sh 출력)을 옮긴다
+chk "SKILL: '아무것도 설치하거나 지우지 않았습니다' 고정 문장이 없다 (Step 0 의 L1 삭제가 있을 수 있다)" \
+    "$(grep -c '아무것도 설치하거나 지우지 않았습니다' "$ICSK")" "0"
+chk "SKILL: 정지 보고가 Step 0 의 removed_detail 을 옮기고 Step 3 을 하지 않는다고 쓴다" \
+    "$(grep -c 'removed_detail' "$ICSK" | awk '{print ($1>=2)}')$(grep -c 'Step 3 을 하지 않는다' "$ICSK" | awk '{print ($1>=2)}')" "11"
 chk "setup_env.sh 머리말이 종료코드 7 을 문서화" "$(grep -c '7 apt 설치가 필요한데 sudo' "$REPO/scripts/setup_env.sh" | awk '{print ($1>0)}')" "1"
 
 rm -rf "$IC"

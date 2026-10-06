@@ -90,7 +90,14 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/purge_cache.sh"
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_version.sh"
 ```
 
-## Step 2 — 환경 매니페스트 비교 (읽기 전용)
+## Step 2 — 환경 비교와 사전 점검 (읽기 전용, 지우기 전에)
+
+**멈출 일은 지우기 전에 알아낸다.** Step 3 은 L2·L3·L4 를 실제로 지우고, 그 뒤에 sudo 나
+표지 없는 트리로 막히면 사용자는 트리와 `env.json` 을 잃은 채 멈춘다. 그래서 설치가 막힐지
+여부를 이 단계에서 먼저 확인하고, 막히면 **Step 3 을 시작하지 않는다.** 이 단계는 아무것도
+바꾸지 않는다 (Step 0 의 L1 은 이미 끝났다).
+
+### 2a. 매니페스트 비교
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --status
@@ -104,19 +111,94 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --status
 | `incomplete` | 표지는 맞고 빌드가 끝나지 않음 | 그 트리에서 **이어서** 빌드 |
 | `stale` | 표지는 있으나 `env_revision`·QEMU 버전이 어긋나거나 산출물이 없음 | 삭제 후 **재구축** |
 | `missing` | 트리가 없음 | **새로 구축** |
-| `unmarked` | 표지 없는 트리가 있음 (사용자가 설치했거나 옛 `setup_env.sh` 가 만든 것) | **지우지 않는다.** Step 4 의 안내 |
+| `unmarked` | 표지 없는 트리가 있음 (사용자가 설치했거나 옛 `setup_env.sh` 가 만든 것) | **지우지 않는다.** 2c 의 안내 |
 
 `pip_outdated` 가 있으면 그 모듈만 다시 설치된다 (QEMU 는 그대로).
+`--clean` 을 받았으면 `status` 가 `ok` 여도 Step 3 이 트리를 지우므로 **재구축한다.**
 
-**재구축이 일어나면(`ok` 가 아니면) 시작 전에 알린다.**
+**재구축이 일어나면(`ok` 가 아니거나 `--clean` 이면) 시작 전에 알린다.**
 
 ```
 == QEMU 를 다시 만듭니다 ==
-| 이유   | <status 의 reasons> |
+| 이유   | <status 의 reasons, 또는 --clean> |
 | 소요   | 약 18 분 (백그라운드) |
 ```
 
+### 2b. 설치 단계가 돌 것인가
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
+```
+
+| 조건 | 2c 의 사전 점검 |
+|---|---|
+| `--clean` 을 받았다 · `status` 가 `ok` 가 아니다 · `check_env.sh` 가 `ok: false` | **한다** (Step 4 에서 `setup_env.sh` 가 돈다) |
+| 셋 다 아니다 (환경이 이미 맞다) | 건너뛴다. 설치할 것이 없으므로 sudo 도 필요 없다 |
+
+### 2c. 사전 점검 (설치하지 않는다)
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" --dry-run [--replace-unmarked]
+```
+
+| 종료코드 | 뜻 | 할 일 |
+|---|---|---|
+| `0` | `action` 이 `reuse`·`resume`·`rebuild`·`fresh` | Step 3 으로 |
+| **`4`** | **표지 없는 QEMU 트리** (`blocked_unmarked`) | **여기서 정지.** 아래 안내 후 종료. **Step 3 을 하지 않는다** |
+| **`7`** | **apt 설치가 필요한데 `sudo` 가 비밀번호 없이 동작하지 않음** (`BLOCKED_ENV`) | **여기서 정지.** 아래 안내 후 종료. **Step 3 을 하지 않는다** |
+
+- 이 점검은 **지우기 전 상태**를 본다. 정지 여부(종료코드 4·7)와 `apt` 만 쓴다. 계획 JSON 의
+  `action` · `rebuild_minutes` 는 아직 지우기 전의 값이라 `--clean` 이면 실제 재구축과 다를
+  수 있으므로, 재구축 여부와 시간은 위 2a 의 고지와 Step 3 뒤의 `l2.rebuild_needed` 로 알린다.
+- 정지하면 **정리(L2·L3·L4)도 설치도 시작하지 않은 채** 끝난다. 사용자가 막힌 것을 풀고
+  같은 인자로 `init` 을 다시 부르면 처음부터 같은 순서로 진행한다.
+- **정지 보고의 "지운 것" 칸은 고정 문장이 아니라 실제 출력을 옮긴다.** 정지해도 Step 0 의 L1
+  (옛 플러그인 캐시)은 이미 지워졌을 수 있다 — `purge_cache.sh` 출력의 `removed_detail` ·
+  `pycache_detail` 이 그 경로와 크기다. Step 3 이 어떤 이유로든 이미 돈 뒤라면 그 JSON 의
+  `removed` · `archived` 도 함께 싣는다. 지운 것이 없을 때만 "없음" 이라고 쓴다.
+
+종료코드 4 는 그 트리를 이 플러그인이 만들었다는 증거가 없다는 뜻이다. 지우지 않고 보고한다.
+
+```
+== 출처 불명의 QEMU 트리가 있습니다 ==
+| 위치   | ~/qemu-build/qemu-10.2.2 (표지 없음) |
+| 조치   | 이 트리를 지우지 않았습니다. 정리(L2·L3·L4)와 설치도 시작하지 않았습니다 |
+| 지운 것 | <Step 0 의 removed_detail 경로·크기 / 없음> |
+
+옛 setup_env.sh 가 만든 것이 맞다면, 옆으로 옮기고(삭제 아님) 새로 만듭니다:
+  /sboot-rehost:init --replace-unmarked
+옮긴 트리는 ~/qemu-build/qemu-10.2.2.unmarked.<시각> 에 그대로 남습니다.
+```
+
+사용자가 `--replace-unmarked` 를 주지 않았다면 **스스로 옮기지 않는다.** 그것을 줬다면
+`setup_env.sh --replace-unmarked` 로 진행한다.
+
+종료코드 7 은 init 이 **백그라운드로 돌기 때문에** 있다. 비밀번호를 묻는 `sudo` 는 대답할
+사람이 없어 18 분 동안 아무에게도 안 보인 채 멈춘다. 그래서 `setup_env.sh` 는 설치든 삭제든
+시작하기 전에, 루트가 아니고 apt 패키지가 실제로 필요할 때(`dpkg-query` 로 가려낸다)
+`sudo -n true` 로 먼저 시험하고, 막히면 **그 스크립트 안에서는 아무것도 설치하거나 지우지
+않고** 멈춘다. init 전체로는 이 점검을 Step 3 의 삭제보다 **앞에** 두므로 L2·L3·L4 도 건드리지
+않는다. `--dry-run` 이 같은 점검을 하므로 백그라운드를 띄우기 **전에** 여기서 알게 된다.
+이 정지는 `AskUserQuestion` 으로 묻지 않는다 — 사용자가 터미널에서 한 번 실행하고 init 을
+다시 부르면 이어진다 (이미 설치된 apt 패키지는 sudo 없이 건너뛴다).
+
+```
+== sudo 가 비밀번호를 요구합니다 — 정리도 설치도 시작하지 않았습니다 ==
+| 이유   | sudo -n true 실패 (비밀번호 필요) |
+| 조치   | L2·L3·L4 정리(Step 3)와 설치를 시작하지 않았습니다 |
+| 지운 것 | <Step 0 의 removed_detail 경로·크기 / 없음> |
+
+터미널에서 한 번만 실행한 뒤 /sboot-rehost:init 을 다시 부르세요:
+  sudo apt-get update && sudo apt-get install -y <setup_env.sh 가 출력한 패키지 목록>
+```
+
+출력의 apt-get 줄은 `setup_env.sh` 가 **실제로 없는 패키지만** 적은 것이므로 그대로 옮긴다.
+`sudo -v` 로 비밀번호를 미리 입력해 두는 방법은 `sudo` 설정(`timestamp_type`)에 따라 다른
+터미널에는 통하지 않을 수 있으니 apt-get 줄을 직접 실행하는 쪽이 확실하다.
+
 ## Step 3 — 정리 (L2 · L3 · L4)
+
+**Step 2 가 정지하지 않았을 때만 온다.** 여기서부터는 실제로 지운다.
 
 `--clean` 이나 `--wipe-workspaces` 를 받았으면 **지우기 전에 목록과 크기를 먼저 보인다.**
 
@@ -151,6 +233,8 @@ JSON 한 개가 나온다. 이것이 보고의 근거다 — 응답에 적은 �
 
 ## Step 4 — 재구축 (필요할 때만)
 
+Step 3 이 끝난 뒤의 환경을 **다시** 본다 (정리로 트리가 사라졌을 수 있다).
+
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
 ```
@@ -160,53 +244,13 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
 | `ok: true` | "환경 OK" 보고하고 Step 5 로 |
 | 문제 있음 | 아래 순서로 `setup_env.sh` 를 실행 |
 
-먼저 **계획만** 확인한다 (설치하지 않는다). 막히면 여기서 알게 된다.
-
-```bash
-bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" --dry-run [--replace-unmarked]
-```
-
-| 종료코드 | 뜻 | 할 일 |
-|---|---|---|
-| `0` | `action` 이 `reuse`·`resume`·`rebuild`·`fresh` | 아래로 진행 |
-| **`4`** | **표지 없는 QEMU 트리** (`blocked_unmarked`) | **여기서 정지.** 아래 안내 후 종료 |
-| **`7`** | **apt 설치가 필요한데 `sudo` 가 비밀번호 없이 동작하지 않음** (`BLOCKED_ENV`) | **여기서 정지.** 아래 안내 후 종료 |
-
-종료코드 4 는 그 트리를 이 플러그인이 만들었다는 증거가 없다는 뜻이다. 지우지 않고 보고한다.
-
-```
-== 출처 불명의 QEMU 트리가 있습니다 ==
-| 위치 | ~/qemu-build/qemu-10.2.2 (표지 없음) |
-| 조치 | 지우지 않았습니다 |
-
-옛 setup_env.sh 가 만든 것이 맞다면, 옆으로 옮기고(삭제 아님) 새로 만듭니다:
-  /sboot-rehost:init --replace-unmarked
-옮긴 트리는 ~/qemu-build/qemu-10.2.2.unmarked.<시각> 에 그대로 남습니다.
-```
-
-사용자가 `--replace-unmarked` 를 주지 않았다면 **스스로 옮기지 않는다.** 그것을 줬다면
-`setup_env.sh --replace-unmarked` 로 진행한다.
-
-종료코드 7 은 init 이 **백그라운드로 돌기 때문에** 있다. 비밀번호를 묻는 `sudo` 는 대답할
-사람이 없어 18 분 동안 아무에게도 안 보인 채 멈춘다. 그래서 `setup_env.sh` 는 설치든 삭제든
-시작하기 전에, 루트가 아니고 apt 패키지가 실제로 필요할 때(`dpkg-query` 로 가려낸다)
-`sudo -n true` 로 먼저 시험하고, 막히면 **아무것도 설치하거나 지우지 않고** 멈춘다.
-`--dry-run` 이 같은 점검을 하므로 백그라운드를 띄우기 **전에** 여기서 알게 된다.
-이 정지는 `AskUserQuestion` 으로 묻지 않는다 — 사용자가 터미널에서 한 번 실행하고 init 을
-다시 부르면 이어진다 (이미 설치된 apt 패키지는 sudo 없이 건너뛴다).
-
-```
-== sudo 가 비밀번호를 요구합니다 — 설치를 시작하지 않았습니다 ==
-| 이유 | sudo -n true 실패 (비밀번호 필요) |
-| 조치 | 아무것도 설치하거나 지우지 않았습니다 |
-
-터미널에서 한 번만 실행한 뒤 /sboot-rehost:init 을 다시 부르세요:
-  sudo apt-get update && sudo apt-get install -y <setup_env.sh 가 출력한 패키지 목록>
-```
-
-출력의 apt-get 줄은 `setup_env.sh` 가 **실제로 없는 패키지만** 적은 것이므로 그대로 옮긴다.
-`sudo -v` 로 비밀번호를 미리 입력해 두는 방법은 `sudo` 설정(`timestamp_type`)에 따라 다른
-터미널에는 통하지 않을 수 있으니 apt-get 줄을 직접 실행하는 쪽이 확실하다.
+**종료코드 4·7 의 사전 점검은 Step 2c 에서 이미 했다.** 여기서 `--dry-run` 을 되풀이하지
+않는다. Step 2c 가 `0` 이었다면 apt 와 sudo 는 막히지 않는다. `setup_env.sh` 는 시작할 때
+같은 점검을 한 번 더 하는데 그것은 안전망일 뿐이고, 그 사이에 sudo 상태가 바뀌어 거기서
+멈추면(종료코드 7, `/tmp/sboot_setup.log` 에 남는다) 그때는 Step 3 이 이미 지운 뒤이므로
+**Step 3 의 `removed` · `archived` 를 그대로 보고에 싣는다.** Step 2b 가 사전 점검을 건너뛰었는데
+여기서 문제가 나오면(정리가 환경을 바꿨다는 뜻이라 정상 흐름에는 없다) `setup_env.sh --dry-run`
+을 지금 하고, 종료코드 4·7 이면 Step 2c 처럼 멈추되 보고에 Step 3 이 지운 것을 싣는다.
 
 그 외에는 **18 분이 걸린다는 것을 알리고** `setup_env.sh` 를 **백그라운드**로 실행하고
 **진짜 PID** 를 보고한다.
@@ -255,7 +299,8 @@ cp "${CLAUDE_PLUGIN_ROOT}/scripts/inbox_readme.txt" \
 ## Step 6 — 완료 보고
 
 **지운 것은 경로와 크기로, 지우지 못한 것은 이유와 함께, 남긴 것은 한 줄로** 보고한다.
-Step 3 의 JSON 을 옮기고, 응답에만 있는 사실을 만들어 넣지 않는다.
+Step 0 의 `removed_detail` · `pycache_detail`(L1 은 Step 0 이 이미 지웠으므로 Step 3 의 JSON 에는
+다시 나오지 않는다)과 Step 3 의 JSON 을 옮기고, 응답에만 있는 사실을 만들어 넣지 않는다.
 
 ```
 == 환경 준비 완료 ==
@@ -295,7 +340,10 @@ Step 3 의 JSON 을 옮기고, 응답에만 있는 사실을 만들어 넣지 �
 - **작업 기록을 조용히 지우지 않는다.** L4 는 보고가 기본이고, `--wipe-workspaces` 도 삭제가 아니라 이동이다.
 - **재구축은 시작 전에 알린다.** 18 분을 말없이 쓰지 않는다.
 - **비밀번호를 기다리는 백그라운드를 만들지 않는다.** `--dry-run` 이 종료코드 7 이면 설치를
-  띄우지 않고 사용자가 실행할 명령을 알려 준 뒤 끝낸다. 묻지 않고, 지우지도 않는다.
+  띄우지 않고 사용자가 실행할 명령을 알려 준 뒤 끝낸다. 묻지 않는다.
+- **막힐 일은 지우기 전에 확인한다.** 사전 점검(Step 2c)은 Step 3 의 삭제보다 앞선다. 정지
+  보고는 그때까지 **실제로 지운 것**(Step 0 의 옛 캐시, Step 3 이 돌았다면 그 `removed` · `archived`)
+  을 출력 그대로 옮기고, "아무것도 지우지 않았습니다" 라는 고정 문장을 쓰지 않는다.
 - **이 명령은 워크스페이스도 `INPUT.md` 도 만들지 않는다.** 그건 펌웨어를 받은
   `start` 의 일이다. 펌웨어 없이 만들면 무엇을 대상으로 하는지 없는 껍데기가 남는다.
   (워크스페이스의 `.sboot_version` 표지도 `start` 가 쓴다 — L4 가 옛 것을 가리는 근거다.)
