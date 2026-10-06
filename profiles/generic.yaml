@@ -63,10 +63,10 @@ chain:
 # Keyword sets used by scripts/stage_map.py to name a region from what it says
 # about itself. One line per stage kind, flow-style list.
 stage_hints:
-  first_stage: ["loading", "rx done", "header fail", "preloader", "bl1", "epbl"]
+  first_stage: ["loading", "rx done", "header fail", "preloader", "bl1"]
   dram_init: ["dmc", "dram", "mif", "lpddr", "ddr", "training", "leveling"]
   bootloader: ["autoboot", "following commands", "fastboot", "boot linux", "board_"]
-  secure_os: ["teegris", "sec_os", "trusty", "tzsw", "secure os"]
+  secure_os: ["sec_os", "trusty", "tzsw", "secure os"]
   el3_monitor: ["runtime service", "smc_handler", "esr_el1", "synchronous exception"]
   crypto: ["cryptomanager", "crypto_operation", "rpmb", "aes", "sha256"]
   power_fw: ["enter_wfi", "nvic", "acpm", "dvfs", "hotplug"]
@@ -75,7 +75,7 @@ surface:
   # The interactive surface is DERIVED before any goal is set. A command table
   # that no dispatcher walks is an island, not a surface.
   candidates: ["shell", "fastboot"]
-  prompt_candidates: ["S-BOOT # ", "# ", "> "]
+  prompt_candidates: ["# ", "> "]
   notes:
     - check the UART driver for a receive path (RBR read / rx polling) before
       assuming a shell exists
@@ -83,7 +83,7 @@ surface:
 
 verified_boot:
   # Where the bootloader's own verification lives, and what it verifies against.
-  keywords: [avb, vbmeta, libavb, hashtree, rollback, keystorage, "public key"]
+  keywords: [avb, vbmeta, libavb, hashtree, rollback, "public key"]
   notes:
     - if the hash/RSA implementation is software inside the bootloader, TCG runs
       it as-is and no crypto accelerator model is needed

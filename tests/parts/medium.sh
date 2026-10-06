@@ -412,6 +412,90 @@ PY
 chk "source 풀이: 전체 일치만 인정"             "$PN" "['param', 'up_param', 'Param', None, None, None, None]"
 
 # =============================================================================
+# 7. --family (CC1): 벤더 기본 이름과 "param" 폴백은 exynos 에만 — 다른 계열은 중립 기본값
+# 매니페스트가 이름을 정하면 --family 는 아무것도 바꾸지 않는다. 바꾸는 것은 매니페스트가 없을 때의
+# 기본 배치와, plan 이 침묵할 때의 커맨드라인 대상뿐이다.
+FW_="$MD/family"; rm -rf "$FW_"; mkdir -p "$FW_/fw" "$FW_/02_unpacked"; python3 "$MD/mkfix.py" "$FW_"
+for _n in keystorage param up_param; do head -c 4096 /dev/zero > "$FW_/02_unpacked/$_n.bin"; done
+fam_names() {   # $1 = --family 값 ("" 이면 안 줌) -> 기본 배치의 파티션 이름
+  local out
+  if [ -n "$1" ]; then out=$(python3 "$BLU" "$FW_" --out "$FW_/fw/lu_f.img" --medium ufs --family "$1" 2>/dev/null)
+  else out=$(python3 "$BLU" "$FW_" --out "$FW_/fw/lu_f.img" --medium ufs 2>/dev/null); fi
+  echo "$out" | md_get '[p["name"] for p in d["partitions"]]'
+}
+chk "기본 배치 + exynos: 벤더 기본 이름이 남는다 (예전과 같음)" "$(fam_names exynos)" "['boot', 'vbmeta', 'keystorage', 'param', 'up_param']"
+chk "기본 배치 + 계열 없음: 예전 동작 그대로 (Exynos 이름 포함)" "$(fam_names '')" "['boot', 'vbmeta', 'keystorage', 'param', 'up_param']"
+chk "기본 배치 + mediatek: 벤더 이름 없는 중립 배치" "$(fam_names mediatek)" "['boot', 'vbmeta']"
+chk "기본 배치 + generic: 벤더 이름 없는 중립 배치" "$(fam_names generic)" "['boot', 'vbmeta']"
+chk "기본 배치 + 이름만 있는 다른 계열도 중립 배치" "$(fam_names qualcomm)" "['boot', 'vbmeta']"
+chk "  계열 이름은 대소문자를 가리지 않는다" "$(fam_names EXYNOS)" "['boot', 'vbmeta', 'keystorage', 'param', 'up_param']"
+FJ=$(python3 "$BLU" "$FW_" --out "$FW_/fw/lu_f.img" --medium ufs --family mediatek 2>/dev/null)
+chk "  중립 배치도 이름을 도출하지 않았다고 밝히고, 왜 뺐는지 계열을 댄다" \
+    "$(echo "$FJ" | md_get '(d["names_derived"], "mediatek" in d["warning"], "Exynos" in d["warning"])')" "(False, True, True)"
+chk "  --family 를 줬으면 warning_family 는 없다" "$(echo "$FJ" | md_get '"warning_family" in d')" "False"
+FJ=$(python3 "$BLU" "$FW_" --out "$FW_/fw/lu_f.img" --medium ufs --family exynos 2>/dev/null)
+chk "exynos 도 --family 를 줬으면 warning_family 는 없다" "$(echo "$FJ" | md_get '"warning_family" in d')" "False"
+FJ=$(python3 "$BLU" "$FW_" --out "$FW_/fw/lu_f.img" --medium ufs 2>/dev/null)
+chk "--family 를 안 주면 warning_family 가 선다 (문구 고정)" "$(echo "$FJ" | md_get 'd.get("warning_family")')" "family not given; Exynos defaults applied"
+FJ=$(python3 "$BLU" "$FW_" --out "$FW_/fw/lu_f.img" --medium ufs --family '' 2>/dev/null)
+chk "빈 --family 는 거부 (조용히 예전 동작으로 가지 않는다)" "$(echo "$FJ" | md_get 'd["ok"]')" "False"
+
+# 매니페스트가 이름을 정하면 계열은 그 이름을 건드리지 않는다
+FM="$MD/family_man"; rm -rf "$FM"; mkdir -p "$FM/fw" "$FM/02_unpacked"; python3 "$MD/mkfix.py" "$FM"
+head -c 4096 /dev/zero > "$FM/02_unpacked/param.bin"
+printf '{"medium":"ufs","partitions":[{"name":"boot","source":"fw/boot.img"},{"name":"param","source":"02_unpacked/param.bin"}]}\n' > "$FM/lu_manifest.json"
+FJ=$(python3 "$BLU" "$FM" --out "$FM/fw/lu_f.img" --family mediatek 2>/dev/null)
+chk "매니페스트의 param 은 mediatek 이어도 그대로 놓인다" "$(echo "$FJ" | md_get '(d["names_derived"], [p["name"] for p in d["partitions"]])')" "(True, ['boot', 'param'])"
+
+# 커맨드라인: plan 이 침묵할 때 "param" 폴백은 exynos 에만
+printf '{"uart":"console=ttyX0,115200n8"}\n' > "$FM/cmdline_plan.json"
+fam_cmd() {   # $1 = --family 값 ("" 이면 안 줌) -> 결과 JSON (원본 param 이 그대로인지도 본다)
+  if [ -n "$1" ]; then python3 "$BLU" "$FM" --out "$FM/fw/lu_c.img" --family "$1" 2>/dev/null
+  else python3 "$BLU" "$FM" --out "$FM/fw/lu_c.img" 2>/dev/null; fi
+}
+FJ=$(fam_cmd exynos)
+chk "plan 침묵 + exynos: param 폴백 (근거 legacy_default, 추측 경고 포함)" \
+    "$(echo "$FJ" | md_get '(d["cmdline_written"], d["cmdline_target"]["partition"], d["cmdline_target"]["basis"], "warning_cmdline_target" in d)')" "(True, 'param', 'legacy_default', True)"
+FJ=$(fam_cmd '')
+chk "plan 침묵 + 계열 없음: 예전 동작 (param 폴백) + warning_family" \
+    "$(echo "$FJ" | md_get '(d["cmdline_written"], d["cmdline_target"]["basis"], "warning_family" in d)')" "(True, 'legacy_default', True)"
+for _f in mediatek generic; do
+  FJ=$(fam_cmd $_f)
+  chk "plan 침묵 + $_f: 폴백 없음 — 쓰지 않고 이유를 밝힌다" \
+      "$(echo "$FJ" | md_get '(d["ok"], d["cmdline_written"], d["cmdline_target"], "warning_cmdline" in d, "warning_cmdline_target" in d)')" "(True, False, None, True, False)"
+  chk "  경고가 \"partition 으로 적으라\"고 안내하고 계열을 댄다" \
+      "$(echo "$FJ" | md_get '("partition" in d["warning_cmdline"], "'"$_f"'" in d["warning_cmdline"])')" "(True, True)"
+  chk "  param 은 원본 그대로 (덮어쓰지 않음)" \
+      "$(python3 "$MD/region.py" "$FM/fw/lu_c.img" "$(python3 "$MD/gpt_inspect.py" "$FM/fw/lu_c.img" 4096 | md_get "[p['start'] for p in d['parts'] if p['name']=='param'][0]*4096")" 4096)" "zero"
+done
+# plan 이나 매니페스트가 이름을 대면 계열과 무관하게 쓴다
+printf '{"uart":"console=ttyX0,115200n8","partition":"param"}\n' > "$FM/cmdline_plan.json"
+FJ=$(fam_cmd mediatek)
+chk "plan.partition 이 있으면 mediatek 도 쓴다 (근거 plan.partition, 추측 경고 없음)" \
+    "$(echo "$FJ" | md_get '(d["cmdline_written"], d["cmdline_target"]["basis"], "warning_cmdline_target" in d, "warning_cmdline" in d)')" "(True, 'plan.partition', False, False)"
+printf '{"uart":"console=ttyX0,115200n8"}\n' > "$FM/cmdline_plan.json"
+python3 - "$FM" <<'PY'
+import json, os, sys
+p = os.path.join(sys.argv[1], "lu_manifest.json")
+d = json.load(open(p)); d["cmdline_partition"] = "param"
+json.dump(d, open(p, "w"))
+PY
+FJ=$(fam_cmd generic)
+chk "매니페스트 cmdline_partition 이 있으면 generic 도 쓴다" \
+    "$(echo "$FJ" | md_get '(d["cmdline_written"], d["cmdline_target"]["basis"])')" "(True, 'manifest.cmdline_partition')"
+# 같은 입력에서 --family exynos 의 이미지는 계열을 안 준 이미지와 바이트 단위로 같다 (예전 이미지 보존)
+python3 "$BLU" "$GW" --out "$GW/fw/fam_none.img" >/dev/null 2>&1
+python3 "$BLU" "$GW" --out "$GW/fw/fam_exy.img" --family exynos >/dev/null 2>&1
+chk "--family exynos 의 이미지는 계열 없음의 이미지와 같다 (기존 호출 보존)" "$(python3 "$MD/sha.py" "$GW/fw/fam_exy.img")" "$(python3 "$MD/sha.py" "$GW/fw/fam_none.img")"
+chk "  그 해시는 v0.27.0 의 것" "$(python3 "$MD/sha.py" "$GW/fw/fam_exy.img")" "$GOLD4096"
+# 매체를 정하지 못한 기본값(ufs)은 계열을 바꾸지 않는다 — 다만 그 기본값이 계열과 무관하다고 말한다
+FJ=$(python3 "$BLU" "$GW" --out "$GW/fw/fam_med.img" --family mediatek 2>/dev/null)
+chk "매체 미정 기본값은 mediatek 이어도 ufs(4096) 그대로, warning_medium 은 선다" \
+    "$(echo "$FJ" | md_get '(d["ok"], d["medium"], d["medium_source"], d["block_size"], "warning_medium" in d)')" "(True, 'ufs', 'default', 4096, True)"
+chk "  그 경고는 기본값이 계열과 무관한 이전 호환 값이라고 밝힌다" \
+    "$(echo "$FJ" | md_get '("계열과 무관한" in d["warning_medium"], "도출한 것이 아닙니다" in d["warning_medium"], "detect_medium.py" in d["warning_medium"])')" "(True, True, True)"
+
+# =============================================================================
 hdr "매체 종류 판정 — detect_medium.py"
 
 dm() { python3 "$DET" "$@" 2>/dev/null; }

@@ -671,6 +671,80 @@ chk "UART 불변이어도 커널이 깊어진 변경은 futile 로 세지 않음
 OB_J=$(ob_sc_run "$OB/sc5")
 chk "UART 도 커널도 안 움직인 변경은 futile" "$(echo "$OB_J" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["futile_changes"])')" "1"
 
+# 검문이 되돌린 fixer-general 의 변경도 시도로 센다. 범위 제한이 없는 fixer 는 "시도할 변경 없음" 을
+# 거의 말하지 않으므로(fixer_no_new_change=false), 지문을 못 움직인 변경을 세는 것이 소진·계층 재검토에
+# 닿는 유일한 길이다. 되돌려진 변경(effect=reverted)을 세지 않으면 검문이 계속 반려하는 실행은 런타임 한계까지
+# 간다. 전문 fixer 의 반려는 세지 않는다 (전문가는 접을 수 있고 supervisor 가 다른 곳으로 돌린다).
+ob_sg_row() {   # $1=회차 $2=fixer $3=effect $4=analyst_new_facts [$5=fp_uniq, 기본 2] -> 같은 지문의 한 줄
+    echo "{\"round\":$1,\"fp_exc\":0,\"fp_far\":\"none\",\"fp_elr\":\"none\",\"fp_origin_esr\":\"none\",\"fp_origin_far\":\"none\",\"fp_origin_elr\":\"none\",\"fp_milestone\":\"none\",\"fp_bytes\":45,\"fp_uniq\":${5:-2},\"fixer\":\"$2\",\"effect\":\"$3\",\"analyst_new_facts\":$4,\"fixer_no_new_change\":false}"
+}
+ob_sg_run() {   # $1 = 작업 폴더 -> "<stop_reason> <futile_changes> <needs_layer_review> <moves_exhausted>"
+    python3 "$S/stop_conditions.py" "$1" 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["stop_reason"], d["futile_changes"], d["needs_layer_review"], d["moves_exhausted"])'
+}
+mkdir -p "$OB/sg1" "$OB/sg2" "$OB/sg3" "$OB/sg4" "$OB/sg5" "$OB/sg6"
+for i in 1 2 3 4 5 6 7 8 9; do ob_sg_row $i fixer-general reverted 0; done > "$OB/sg1/rounds.jsonl"
+chk "[소진] 검문이 되돌린 fixer-general 변경이 지문을 못 움직이면 futile 로 세어 EXHAUSTED" \
+    "$(ob_sg_run "$OB/sg1")" "EXHAUSTED 8 True True"
+for i in 1 2 3 4 5 6 7 8 9; do ob_sg_row $i fixer-storage reverted 0; done > "$OB/sg2/rounds.jsonl"
+chk "[소진] 전문 fixer 의 반려(reverted)는 futile 로 세지 않는다 (계속한다)" \
+    "$(ob_sg_run "$OB/sg2")" "None 0 False False"
+for i in 1 2 3; do ob_sg_row $i fixer-general reverted 0; done > "$OB/sg3/rounds.jsonl"
+chk "[소진] 되돌려진 general 변경 둘이면 계층 재검토 (needs_layer_review), 아직 소진은 아님" \
+    "$(ob_sg_run "$OB/sg3")" "None 2 True False"
+{ ob_sg_row 1 fixer-general reverted 0; ob_sg_row 2 fixer-general reverted 0; ob_sg_row 3 fixer-general reverted 0 9; } > "$OB/sg4/rounds.jsonl"
+chk "[소진] 되돌려진 변경 뒤에 지문이 움직였으면 그 줄에서 끊긴다 (움직임은 futile 이 아님)" \
+    "$(ob_sg_run "$OB/sg4")" "None 0 False False"
+{ for i in 1 2 3 4 5 6 7 8; do ob_sg_row $i fixer-general reverted 0; done; ob_sg_row 9 fixer-general reverted 1; } > "$OB/sg5/rounds.jsonl"
+chk "[소진] 분석가가 새 사실을 내는 동안에는 소진이 아니다 (analyst_dry 가 필요하다)" \
+    "$(ob_sg_run "$OB/sg5")" "None 8 True False"
+for i in 1 2 3 4 5 6 7 8 9; do ob_sg_row $i fixer-general applied 0; done > "$OB/sg6/rounds.jsonl"
+chk "[소진] 회귀: 적용된(applied) 변경은 전과 같이 센다" \
+    "$(ob_sg_run "$OB/sg6")" "EXHAUSTED 8 True True"
+
+# ── 9b. CC3: 도출된 토큰 파일이 없으면 셸 표면은 도달로 세지 않는다 ─────────────
+# 벤더 배너를 코드에 두지 않는다. 배너가 콘솔에 실제로 나와도, 도출한 토큰이 없으면 그 칸을 판정하지
+# 않고 이유를 말한다 (거짓 도달도, 말없는 미도달도 아니다). 문자열은 전부 시험이 지어낸 것이다.
+chk "run_full.sh 에 벤더 배너 문자열이 없다 (S-BOOT · Following commands)" \
+    "$(grep -c 'S-BOOT\|Following commands' "$S/run_full.sh")" "0"
+ob_ns_run() {   # $1 이름 $2 표면 $3 토큰 파일 본문 ("-" 이면 파일 없음) $4 콘솔 본문 -> 작업 폴더
+    local wd="$OB/$1"; rm -rf "$wd"; mkdir -p "$wd/06_machine" "$wd/07_logs" "$wd/fw" "$OB/bin_ns"
+    printf '### 우회1\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: s\n' > "$wd/06_machine/bypasses.md"
+    printf 'container' > "$wd/bl.bin"
+    if [ "$3" != "-" ]; then printf '%s' "$3" > "$wd/milestone_tokens.txt"; fi
+    printf '%b' "$4" > "$OB/ns_console.txt"; printf 'boot\n' > "$OB/ns_trace.txt"
+    cat > "$OB/bin_ns/fake-qemu" <<FQNS
+#!/usr/bin/env bash
+LOG=""
+while [ \$# -gt 0 ]; do case "\$1" in -D) LOG="\$2"; shift 2;; *) shift;; esac; done
+[ -n "\$LOG" ] && cat "$OB/ns_trace.txt" > "\$LOG"
+cat "$OB/ns_console.txt"
+FQNS
+    chmod +x "$OB/bin_ns/fake-qemu"
+    QEMU="$OB/bin_ns/fake-qemu" TIMEOUT=4 TIMEOUT_PROBE=0 bash "$S/run_full.sh" "$wd" m "$wd/bl.bin" help 1 "$2" "$2" >/dev/null 2> "$wd/err.txt"
+    echo "$wd"
+}
+NS_CON='S-BOOT # \nFollowing commands are supported\n'
+NSW=$(ob_ns_run ns_none shell - "$NS_CON")
+chk "[표면] 토큰 파일이 없으면 셸 배너가 콘솔에 있어도 도달로 세지 않는다" \
+    "$(ob_jget "$NSW/fingerprint.json" "d['milestone'], d['milestones_reached'], d['source_gate']['injected']")" "none [] False"
+chk "  이유가 지문에 실린다 (no derived token file)" "$(ob_jget "$NSW/fingerprint.json" "d['surface_not_credited']")" "no derived token file"
+chk "  회차 stderr 에도 같은 이유" "$(grep -c 'no derived token file' "$NSW/err.txt")" "1"
+NSW=$(ob_ns_run ns_empty shell "" "$NS_CON")
+chk "[표면] 빈 토큰 파일도 같다 (도출한 것이 없다)" \
+    "$(ob_jget "$NSW/fingerprint.json" "d['milestone'], d['surface_not_credited']")" "none no derived token file"
+NSW=$(ob_ns_run ns_tok shell $'shell\tS-BOOT # \n' "$NS_CON")
+chk "[표면] 도출한 토큰이 있으면 그 토큰으로 도달 (대조군)" \
+    "$(ob_jget "$NSW/fingerprint.json" "d['milestone'], 'surface_not_credited' in d")" "shell False"
+NSW=$(ob_ns_run ns_other shell $'shell\tNO_SUCH_PROMPT\n' "$NS_CON")
+chk "[표면] 토큰 파일은 있으나 그 토큰이 안 나오면 미도달이되 '파일 없음' 이유는 붙지 않는다" \
+    "$(ob_jget "$NSW/fingerprint.json" "d['milestone'], 'surface_not_credited' in d")" "none False"
+NSW=$(ob_ns_run ns_fb fastboot - 'fastboot: processing commands\n')
+chk "[표면] fastboot 은 이 계약의 대상이 아니다 (예전 폴백 그대로)" \
+    "$(ob_jget "$NSW/fingerprint.json" "d['milestone'], 'surface_not_credited' in d")" "fastboot False"
+NSW=$(ob_ns_run ns_nosurf none - "$NS_CON")
+chk "[표면] 표면이 없으면(none) 판정할 칸이 없으니 이유도 붙이지 않는다" \
+    "$(ob_jget "$NSW/fingerprint.json" "d['milestone'], 'surface_not_credited' in d")" "none False"
+
 # ── 10. 하니스 곁채널: 시각 표지 · 호스트 로그 · 정지 파일 ───────────────────
 OBH="$OB/harness"; mkdir -p "$OBH"
 FAKE_RUN=6 FAKE_RESET_AFTER=0.3 python3 "$S/uart_harness.py" --console "$OBH/c.txt" --input-log "$OBH/i.txt" \
@@ -696,6 +770,30 @@ FAKE_RUN=6 python3 "$S/uart_harness.py" --console "$OBH/c2.txt" --input-log "$OB
     --summary "$OBH/s2.json" --timeout 1.2 -- python3 "$FQ" >/dev/null 2>&1
 chk "옵션이 없으면 요약에 곁채널 항목이 생기지 않음 (예전 요약 그대로)" \
     "$(ob_jget "$OBH/s2.json" "any(k in d for k in ('marks','host_lines','early_exit'))")" "False"
+# CC4: 도출한 게이트가 없으면 인터럽트를 보내지 않는다 (예전에는 CR 3 개가 기본값이었다)
+FAKE_RUN=6 python3 "$S/uart_harness.py" --console "$OBH/c4.txt" --input-log "$OBH/i4.txt" \
+    --summary "$OBH/s4.json" --timeout 1.2 -- python3 "$FQ" >/dev/null 2>&1
+chk "계획 파일이 없으면: 한 바이트도 보내지 않고 계획 출처는 absent" \
+    "$(ob_jget "$OBH/s4.json" "d['source'], d['bytes_sent'], d['supply_attempts'], d['input_offered'], d['plan_note']")" "absent 0 0 False no input_plan.json"
+printf '{"autoboot_interrupt":{"bytes":"\\r","count":4}}\n' > "$OBH/plan4.json"
+FAKE_RUN=6 python3 "$S/uart_harness.py" --console "$OBH/c5.txt" --input-log "$OBH/i5.txt" \
+    --summary "$OBH/s5.json" --timeout 1.2 --plan "$OBH/plan4.json" -- python3 "$FQ" >/dev/null 2>&1
+chk "도출한 계획이 있으면 그 개수만큼 보낸다 (대조군): 출처 derived" \
+    "$(ob_jget "$OBH/s5.json" "d['source'], d['count'], d['bytes_sent'] >= 4, 'plan_note' in d")" "derived 4 True False"
+chk "함수 단위: load_plan 은 없는 파일 · count 없는 게이트를 모두 absent 로 (기본 CR 개수가 없다)" \
+    "$(python3 - "$S" "$OBH/plan4.json" <<'PY'
+import json, os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import uart_harness as uh
+t = tempfile.mkdtemp()
+def put(obj):
+    p = os.path.join(t, "p.json"); json.dump(obj, open(p, "w")); return p
+rows = [uh.load_plan(None), uh.load_plan(os.path.join(t, "nope.json")),
+        uh.load_plan(put({"autoboot_interrupt": {"bytes": "\\r"}})),
+        uh.load_plan(put({"autoboot_interrupt": {"count": 3}}))]
+print([(r["source"], r["count"], r["byte"]) for r in rows], hasattr(uh, "DEFAULT_CR_COUNT"))
+PY
+)" "[('absent', 0, ''), ('absent', 0, ''), ('absent', 0, ''), ('absent', 0, '')] False"
 rm -f "$OBH/stop.flag"
 ( sleep 0.8; : > "$OBH/stop.flag" ) &
 FAKE_RUN=30 python3 "$S/uart_harness.py" --console "$OBH/c3.txt" --input-log "$OBH/i3.txt" \

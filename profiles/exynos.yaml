@@ -79,7 +79,7 @@ surface:
 
 verified_boot:
   scheme: avb
-  keywords: [libavb, avb_main, vbmeta, "PO_AVB_KEY", hashtree, rollback,
+  keywords: [libavb, avb_main, vbmeta, "PO_AVB_KEY", hashtree, rollback, keystorage,
              load_and_verify_hash_partition]
   companion_files:
     - keystorage.bin       # SLSI-magic key store; look for an `avbtool` string

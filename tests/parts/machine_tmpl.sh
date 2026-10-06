@@ -576,6 +576,80 @@ chk "예제 마일스톤: 탭·개행 외 제어 문자와 NUL 이 없다 (펌�
 chk "예제 마일스톤: 검증 우회 주의가 적혀 있다"            "$(grep -c 'verify_ok 줄은 검증을 우회한 상태에서 찍혔다' "$MT_EX/EXPECTED_MILESTONES.txt")" "1"
 
 # ---------------------------------------------------------------------------
+# storage_hci.c.tmpl: Exynos UFS 골격 — 값은 자리표시자, 이름표는 중립 (CC5)
+# ---------------------------------------------------------------------------
+MT_T_STO="$REPO/templates/storage_hci.c.tmpl"
+mt_sto_code() {   # 주석을 뺀 코드만
+    python3 -c 'import re,sys; print(re.sub(r"/\*.*?\*/", "", open(sys.argv[1], encoding="utf-8").read(), flags=re.S))' "$MT_T_STO"
+}
+chk "storage: 머리 주석이 Exynos UFS 골격이고 UFS 전용이라고 말한다" \
+    "$(head -12 "$MT_T_STO" | grep -c 'Exynos UFS 골격 (UFS 전용')" "1"
+chk "storage: 머리 주석이 창 이름·반환값은 도출할 예시라고 말한다" \
+    "$(head -24 "$MT_T_STO" | tr '\n' ' ' | grep -c '벤더 창 이름.*전부 "예시"다.*도출한다')" "1"
+chk "storage: '모든 ready 비트'·all-ones 반환값이 코드에 박혀 있지 않다" \
+    "$(mt_sto_code | grep -ciE 'return +0x0*f;|return +0xffffffff;')" "0"
+chk "storage: ready 상태·PHY 완료 값은 자리표시자다" \
+    "$(mt_sto_code | grep -c 'return {{HCS_READY_VALUE}};\|return {{PHY_CAL_DONE_VALUE}};')" "2"
+chk "storage: 벤더 창 이름은 코드에 문자열로 박혀 있지 않고 자리표시자다" \
+    "$(mt_sto_code | grep -c '"phy"\|"uni"\|"pcs"')/$(mt_sto_code | grep -c '{{PHY_WIN_NAME}}\|{{UNI_WIN_NAME}}')" "0/2"
+chk "storage: 코드에 SoC·제조사 이름표(e2400 · Exynos · eufs_ · ExynosUfs)가 없다" \
+    "$(mt_sto_code | grep -c 'e2400\|[Ee]xynos\|[Ss]amsung\|eufs_\|EufsWin')" "0"
+chk "storage: 환경변수 이름은 export 키트와 같다 (바꾸면 키트가 매체를 못 찾는다)" \
+    "$(grep -c 'EUFS_LU_IMAGE' "$MT_T_STO" | awk '{print ($1>=1)?"t":"f"}')$(grep -c 'EUFS_LBS' "$MT_T_STO" | awk '{print ($1>=1)?"t":"f"}')$(grep -c 'EUFS_LU_IMAGE' "$S/make_export.sh" | awk '{print ($1>=1)?"k":"x"}')" "ttk"
+chk "storage: 기본 논리 블록 크기도 박지 않는다 (합성 매체의 block_size 에서 도출)" \
+    "$(mt_sto_code | grep -c 'atoi(getenv("EUFS_LBS")) : {{LU_BLOCK_SIZE}}')/$(mt_sto_code | grep -c ': 4096')" "1/0"
+if command -v cc >/dev/null 2>&1; then
+    # 채운 골격이 문법상 맞는가: QEMU 헤더 대신 합성 스텁 헤더로 구문만 본다 (실제 QEMU 로 컴파일한 것은 아니다)
+    MT_ST="$MT_DIR/storage"; mkdir -p "$MT_ST/qemu" "$MT_ST/hw" "$MT_ST/system"
+    cat > "$MT_ST/qemu/osdep.h" <<'MT_STUB_EOF'
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/types.h>
+typedef uint64_t hwaddr;
+typedef struct MemoryRegion { int unused; } MemoryRegion;
+typedef struct IrqState *qemu_irq;
+void qemu_set_irq(qemu_irq irq, int level);
+typedef struct MemoryRegionOps {
+    uint64_t (*read)(void *, hwaddr, unsigned);
+    void (*write)(void *, hwaddr, uint64_t, unsigned);
+    int endianness;
+} MemoryRegionOps;
+#define DEVICE_LITTLE_ENDIAN 1
+#define MEMTXATTRS_UNSPECIFIED 0
+extern int address_space_memory;
+int dma_memory_read(int *as, uint64_t addr, void *buf, uint64_t len, int attrs);
+static inline uint32_t ldl_le_p(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+MT_STUB_EOF
+    : > "$MT_ST/qemu/log.h"; : > "$MT_ST/hw/irq.h"; : > "$MT_ST/system/dma.h"
+    cat > "$MT_ST/stub_ufs_hci.h" <<'MT_STUB_EOF'
+typedef struct UfsHci { uint32_t reg[64]; qemu_irq irq; int backing_fd; off_t lu_size; int lbs; } UfsHci;
+typedef struct UfsHciWin { UfsHci *u; const char *name; } UfsHciWin;
+#define UFS_HCI_MEM_REGS 64
+void ufs_hci_uiccmd(UfsHci *u, uint32_t cmd);
+void ufs_hci_ring_doorbell(UfsHci *u, uint32_t slots);
+uint32_t ufs_hci_unipro_attr(uint32_t attr);
+uint32_t ufs_hci_vendor_val(UfsHci *u, const char *win, hwaddr off);
+void ufs_hci_reply_nop(UfsHci *u, uint64_t ucd);
+void ufs_hci_handle_query(UfsHci *u, uint64_t ucd, const uint8_t *upiu);
+void ufs_hci_handle_scsi(UfsHci *u, uint64_t ucd, const uint8_t *upiu);
+MT_STUB_EOF
+    sed 's/{{STORAGE_HCI_HEADER}}/stub_ufs_hci.h/g' "$MT_T_STO" > "$MT_ST/tmpl.in"
+    mt_fill "$MT_ST/tmpl.in" "$MT_ST/storage_hci.c"
+    if ( cd "$MT_ST" && cc -std=gnu11 -fsyntax-only -Werror=implicit-function-declaration -I. storage_hci.c ) >"$MT_ST/cc.log" 2>&1; then
+        ok "storage: 채운 골격이 스텁 헤더로 구문 검사를 통과한다 (이름을 바꾸다 남긴 옛 이름이 없다)"
+    else
+        bad "storage: 채운 골격이 스텁 헤더로 구문 검사를 통과한다" "$(grep -m3 'error' "$MT_ST/cc.log")"
+    fi
+    chk "storage: 채우지 않은 자리표시자가 코드에 남지 않았다 (시험의 채움이 빠뜨린 것 없음)" \
+        "$(python3 -c 'import re,sys; print(len(re.findall(r"\{\{[A-Z0-9_]+\}\}", re.sub(r"/\*.*?\*/", "", open(sys.argv[1]).read(), flags=re.S))))' "$MT_ST/storage_hci.c")" "0"
+else
+    printf '  \033[2mSKIP\033[0m storage 골격 구문 검사 (cc 없음)\n'
+fi
+
+# ---------------------------------------------------------------------------
 # 정리 + 문법
 # ---------------------------------------------------------------------------
 chk "patch_qemu_core.py 문법"                           "$(python3 -c "import ast,sys; ast.parse(open('$MT_PQ').read()); print('ok')" 2>&1)" "ok"

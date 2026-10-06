@@ -620,6 +620,88 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# CC2: carve_check 의 잣대는 아키텍처가 아니라 계열(--family)에 딸린다. 입력은 전부 합성이다.
+hdr "carve_disasm.py --family: 계열이 잣대를 고른다 (판정 못 하면 null, 거짓이 아니다)"
+export PYTHONDONTWRITEBYTECODE=1      # carve_disasm.py 가 stage_map 을 읽어 가져온다: 저장소에 바이트코드를 남기지 않는다
+if python3 -c "import capstone" 2>/dev/null; then
+  python3 - "$SMA" <<'PYCF'
+import struct, sys
+d = sys.argv[1]
+def mtk(total, payload):          # 매직 · 페이로드 크기 · 확장 헤더 (페이로드 시작은 0x200)
+    b = bytearray(total)
+    struct.pack_into("<I", b, 0, 0x58881688)
+    struct.pack_into("<I", b, 4, payload)
+    struct.pack_into("<I", b, 0x30, 0x58891689)
+    struct.pack_into("<I", b, 0x34, 0x200)
+    return bytes(b)
+def stamped(total, words):
+    b = bytearray(total)
+    for i, w in enumerate(words):
+        b[0x100 + 0x40 * i:0x100 + 0x40 * i + len(w)] = w
+    return bytes(b)
+open(d + "/cf_a64.bin", "wb").write(stamped(4 * 1024 * 1024, [b"S-BOOT", b"autoboot", b"Following commands"]))
+open(d + "/cf_a32.bin", "wb").write(stamped(600 * 1024, [b"Little Kernel", b"lk build"]))
+open(d + "/cf_plain.bin", "wb").write(b"plain bytes with no header at all\n")
+open(d + "/cf_hdr_full.img", "wb").write(mtk(0x20000, 0x10000))
+open(d + "/cf_hdr_cut.img", "wb").write(mtk(0x8000, 0x10000))
+PYCF
+  sm32_cc() {   # $1 = 이미지, 나머지 = carve_disasm 인자 -> "is_full|basis"
+    local img="$1"; shift
+    local out; out="$(python3 "$S/carve_disasm.py" "$@" carve_check "$img" 2>/dev/null)"
+    printf '%s|%s' "$(printf '%s\n' "$out" | sed -n 's/^is_full: //p')" "$(printf '%s\n' "$out" | sed -n 's/^is_full_basis: //p')"
+  }
+  chk "[계열 없음] 예전 동작: arm64 가 S-Boot 잣대를 쓴다" "$(sm32_cc "$SMA/cf_a64.bin" --arch arm64)" "True|문자열 기준"
+  chk "[계열 없음] 예전 동작: arm64 로 보면 LK 는 carve 오탐 (그래서 계열이 잣대를 골라야 한다)" "$(sm32_cc "$SMA/cf_a32.bin" --arch arm64)" "False|"
+  chk "[계열 없음] 예전 동작: 계열 줄이 출력에 없다" \
+      "$(python3 "$S/carve_disasm.py" --arch arm64 carve_check "$SMA/cf_a64.bin" 2>/dev/null | grep -c '^family:\|^yardstick:')" "0"
+  chk "exynos: 아키텍처가 arm32 여도 S-Boot 잣대" "$(sm32_cc "$SMA/cf_a64.bin" --family exynos --arch arm32)" "True|문자열 기준"
+  chk "mediatek: 아키텍처가 arm64 여도 LK 잣대" "$(sm32_cc "$SMA/cf_a32.bin" --family mediatek --arch arm64)" "True|문자열 기준"
+  chk "exynos: 잣대에 못 미치면 False (잣대가 말한다)" "$(sm32_cc "$SMA/cf_a32.bin" --family exynos --arch arm64)" "False|"
+  chk "mediatek: 잣대에 못 미치면 False" "$(sm32_cc "$SMA/cf_plain.bin" --family mediatek --arch arm32)" "False|"
+  chk "generic: 잣대도 헤더도 없으면 null (S-Boot 이미지여도 판정하지 않는다)" "$(sm32_cc "$SMA/cf_a64.bin" --family generic --arch arm64)" "null|"
+  chk "generic: 문자열이 하나도 없어도 null — carve 라고 말하지 않는다" "$(sm32_cc "$SMA/cf_plain.bin" --family generic --arch arm64)" "null|"
+  chk "잣대가 없는 계열(이름만 있는 다른 계열)도 null" "$(sm32_cc "$SMA/cf_a32.bin" --family unmeasured --arch arm32)" "null|"
+  chk "  null 에는 이유(is_full_note)가 붙고 근거(is_full_basis)는 없다" \
+      "$(python3 "$S/carve_disasm.py" --family generic carve_check "$SMA/cf_plain.bin" 2>/dev/null | grep -c '^is_full_note: .*yardstick')/$(python3 "$S/carve_disasm.py" --family generic carve_check "$SMA/cf_plain.bin" 2>/dev/null | grep -c '^is_full_basis')" "1/0"
+  chk "generic: 컨테이너 헤더가 선언한 만큼 있으면 True (근거 = 컨테이너 헤더)" "$(sm32_cc "$SMA/cf_hdr_full.img" --family generic --arch arm32)" "True|컨테이너 헤더"
+  chk "generic: 헤더가 선언한 것보다 짧으면 False — 헤더가 말하므로 (null 이 아니다)" "$(sm32_cc "$SMA/cf_hdr_cut.img" --family generic --arch arm32)" "False|"
+  chk "mediatek: 잘린 헤더는 잣대와 무관하게 False" "$(sm32_cc "$SMA/cf_hdr_cut.img" --family mediatek --arch arm32)" "False|"
+  chk "계열 이름은 대소문자를 가리지 않는다" "$(sm32_cc "$SMA/cf_a64.bin" --family EXYNOS)" "True|문자열 기준"
+  chk "--family 뒤에 이름이 없으면 종료코드 1" "$(python3 "$S/carve_disasm.py" carve_check "$SMA/cf_a64.bin" --family >/dev/null 2>&1; echo $?)" "1"
+  chk "  빈 이름도 거부" "$(python3 "$S/carve_disasm.py" --family '' carve_check "$SMA/cf_a64.bin" >/dev/null 2>&1; echo $?)" "1"
+else
+  ok "capstone 없음 - carve_check --family 시험 건너뜀"
+fi
+
+# ---------------------------------------------------------------------------
+# B6: Exynos 전용 힌트(epbl · teegris · S-BOOT 프롬프트 · keystorage)는 exynos.yaml 에만 있다
+hdr "profiles: generic 은 중립, Exynos 전용 힌트는 exynos.yaml 에 (옮겼지 잃지 않았다)"
+chk "generic.yaml 에 Exynos 전용 낱말(epbl · teegris · S-BOOT · keystorage)이 없다" \
+    "$(grep -ci 'epbl\|teegris\|S-BOOT\|keystorage' "$REPO/profiles/generic.yaml")" "0"
+chk "exynos.yaml 은 그 낱말을 모두 가진다" \
+    "$(for w in epbl teegris 'S-BOOT # ' keystorage; do grep -qi -- "$w" "$REPO/profiles/exynos.yaml" && echo y; done | wc -l | tr -d ' ')" "4"
+chk "generic 의 표면 프롬프트 후보는 중립(# · >)이다" \
+    "$(sed -n 's/^  prompt_candidates: //p' "$REPO/profiles/generic.yaml")" '["# ", "> "]'
+chk "stage_map 이 읽는 generic 힌트: first_stage 에 epbl 이, secure_os 에 teegris 가 없다" \
+    "$(REPO="$REPO" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYP'
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["REPO"], "scripts"))
+import stage_map as sm
+h = sm.load_profile_hints("generic")
+print(any("epbl" in k for k in h["first_stage"]), any("teegris" in k for k in h["secure_os"]))
+PYP
+)" "False False"
+chk "stage_map 이 읽는 exynos 힌트는 둘 다 가진다 (exynos 실행은 달라지지 않는다)" \
+    "$(REPO="$REPO" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYP'
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["REPO"], "scripts"))
+import stage_map as sm
+h = sm.load_profile_hints("exynos")
+print(any("epbl" in k for k in h["first_stage"]), any("teegris" in k for k in h["secure_os"]))
+PYP
+)" "True True"
+
+# ---------------------------------------------------------------------------
 hdr "실제 이미지 (SBOOT_FIXTURES 가 있을 때만)"
 SM_FX="${SBOOT_FIXTURES:-}"
 if [ -n "$SM_FX" ] && [ -f "$SM_FX/lk-verified.img" ] && [ -f "$SM_FX/preloader.img" ]; then

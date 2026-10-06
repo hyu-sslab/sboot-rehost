@@ -11,6 +11,11 @@ Round count and elapsed time are never stop reasons; there is no round limit.
                 AND the static-analyzer escalation produced zero new facts
                 AND every assigned fixer reported "no new change to try"
 
+Not moving is also measured on the changes themselves: a change that left the
+fingerprint untouched is not an attempt (futile_changes). That is what keeps the
+last-resort fixer, which has no domain and rarely says "nothing to try", from running to
+the runtime cap - and its change that the change gate rolled back counts the same way.
+
 Channel-aware: a stall is "the boot did not move", and the UART is not the only place a
 boot shows movement. A round that carries a kernel-channel measurement (fp_kuniq /
 fp_klast, from the memory-dump log) is also compared on how deep the kernel got, so a
@@ -35,6 +40,9 @@ import sys
 
 FINGERPRINT_KEYS = ("fp_exc", "fp_far", "fp_elr", "fp_milestone", "fp_bytes")
 ORIGIN_KEYS = ("fp_origin_esr", "fp_origin_far", "fp_origin_elr")
+# The last-resort fixer: no domain boundary, so it can nearly always answer "I have another
+# idea" and its rows rarely carry fixer_no_new_change. Its name is how a row says so.
+GENERAL_FIXER = "fixer-general"
 
 
 def read_jsonl(path):
@@ -174,8 +182,25 @@ def is_oscillating(fingerprints):
     return a == c and b == d and a != b
 
 
+def attempted_change(row):
+    """Did this round try a change that may be judged by the next fingerprint?
+
+    `applied` always. `reverted` (the change gate rolled the edit back, so the tree is
+    the one the round already measured) only for the last-resort fixer: it is the one
+    fixer that is not bounded by a domain, and a run of its rejected changes (an empty
+    change, a record the gate refuses) is the run that never says "nothing to try" and
+    never moves the fingerprint. Left uncounted, that run reaches neither the layer
+    review nor EXHAUSTED and goes on until the runtime cap. A specialist's rejected
+    change stays uncounted: a specialist can decline, and the supervisor routes past it.
+    """
+    effect = row.get("effect")
+    if effect == "applied":
+        return True
+    return effect == "reverted" and row.get("fixer") == GENERAL_FIXER
+
+
 def futile_changes(rows, fingerprints, advances=None):
-    """Trailing count of applied changes that left the fingerprint untouched.
+    """Trailing count of changes (see attempted_change) that left the fingerprint untouched.
 
     A change recorded in round i shows its effect in round i+1's fingerprint. If
     the fingerprint is identical, that treatment did nothing. This is the
@@ -185,7 +210,7 @@ def futile_changes(rows, fingerprints, advances=None):
     """
     count = 0
     for i in range(len(rows) - 2, -1, -1):
-        if rows[i].get("effect") != "applied":
+        if not attempted_change(rows[i]):
             continue
         if fingerprints[i + 1] == fingerprints[i] and not (advances and advances[i + 1]):
             count += 1
@@ -247,9 +272,11 @@ def main():
     parser.add_argument("--dry-window", type=int, default=3,
                         help="how many trailing rounds must all be dry before exhaustion")
     parser.add_argument("--futile-threshold", type=int, default=2,
-                        help="applied changes that moved nothing before a layer review is due")
+                        help="changes that moved nothing (applied, or the last-resort fixer's rolled back) "
+                             "before a layer review is due")
     parser.add_argument("--futile-exhaust", type=int, default=6,
-                        help="applied changes that moved nothing before they stop counting as moves")
+                        help="changes that moved nothing (applied, or the last-resort fixer's rolled back) "
+                             "before they stop counting as moves")
     parser.add_argument("--kernel-advance-pct", type=float, default=10.0,
                         help="how much deeper than ever before the kernel log must get "
                              "(last time or distinct lines) to count as the boot moving")

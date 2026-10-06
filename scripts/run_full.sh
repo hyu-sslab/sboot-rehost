@@ -283,8 +283,8 @@ if [ -s "$WORKDIR/milestone_tokens.txt" ]; then
     PROMPT_TOKEN=$(awk -F'\t' -v s="$SURFACE" 'NF>1 && $1==s {print $2; exit}' \
                    "$WORKDIR/milestone_tokens.txt")
 fi
-# An array, not ${VAR:+...}: a prompt token contains spaces ("S-BOOT # ") and the
-# unquoted form word-splits it, so the harness would look for the wrong string.
+# An array, not ${VAR:+...}: a prompt token contains spaces (a shell prompt ends in one)
+# and the unquoted form word-splits it, so the harness would look for the wrong string.
 PROMPT_ARGS=()
 [ -n "$PROMPT_TOKEN" ] && PROMPT_ARGS=(--prompt-token "$PROMPT_TOKEN")
 
@@ -494,8 +494,8 @@ fp_run_verdict "$RUN_RC" "$LOG" "$CSZ" "$ERRF"
 # The tokens are data, not a constant: a UART shell prints a prompt and a command
 # list, while a fastboot surface prints its own dispatch lines. Encoding one
 # vendor's banner here would strand every other bootloader. static-analyzer
-# derives the real strings and writes them to milestone_tokens.txt; the built-in
-# lists below are only a fallback.
+# derives the real strings and writes them to milestone_tokens.txt. Without that file a
+# shell surface is NOT credited at all (no banner of ours decides it); see below.
 #
 # Injection is dominant: if ANY milestone token also lives in the machine source,
 # the console is contaminated and nothing is credited, even when another token
@@ -515,6 +515,7 @@ SRC_DIR="$WORKDIR/06_machine"
 # only ever looked for on its own channel: a kernel line quoted on the UART by the
 # bootloader is not the kernel running, and a UART string is not in a RAM dump.
 REACHED=""
+SURFACE_NOTE_FIELD=""     # set when the surface rung could not be judged (no derived token file)
 TAB="$(printf '\t')"
 
 scan_token() {   # $1 = milestone, $2 = console token
@@ -551,10 +552,15 @@ elif [ "$SURFACE" = "fastboot" ]; then
     for t in "fastboot: processing commands" "fastboot_init(" "command buf"; do
         scan_token "$SURFACE" "$t"
     done
-else
-    for t in "S-BOOT" "Following commands"; do
-        scan_token "$SURFACE" "$t"
-    done
+elif [ "$SURFACE" = "shell" ]; then
+    # No derived token file, so nothing says what this bootloader's shell prints. A banner
+    # written here would be one bootloader's string deciding every other one's surface rung
+    # (and, found by accident, a "reached" that nobody derived). The rung is reported as
+    # not credited, with the reason, instead of being guessed either way. The round still
+    # runs and every other measurement stands; the fix is for static-analyzer to write
+    # milestone_tokens.txt (STATIC.md says which strings and where they were found).
+    SURFACE_NOTE_FIELD=$',\n  "surface_not_credited": "no derived token file"'
+    echo "run_full: 표면 칸(${SURFACE})을 도달로 세지 않았습니다 — no derived token file (milestone_tokens.txt 가 없거나 비어 있음). 관측 문자열은 static-analyzer 가 도출해 그 파일에 쓰며, 이 스크립트는 벤더 배너를 두지 않습니다." >&2
 fi
 
 # memdump-channel tokens, judged against the merged kernel log in one pass. The
@@ -855,7 +861,7 @@ cat > "$WORKDIR/fingerprint.json" <<JSON
   "summary": "${SUM}",
   "trace": "${LOG}",
   "kernel_log": ${KLOG_JSON},
-  "host_log": ${HOST_JSON}
+  "host_log": ${HOST_JSON}${SURFACE_NOTE_FIELD}
 }
 JSON
 

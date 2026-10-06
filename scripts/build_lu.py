@@ -20,7 +20,16 @@ So this writes a real GPT disk - protective MBR, primary and backup headers, a
 
 Usage:
   build_lu.py <workdir> [--out <img>] [--block-size 4096|512] [--manifest <json>]
-                        [--medium emmc|ufs]
+                        [--medium emmc|ufs] [--family exynos|mediatek|generic]
+
+--family says whose bootloader this medium is for, and with it which DEFAULTS may apply
+(a manifest is never touched by it). The vendor default layout names (keystorage, param,
+up_param) and the "param" command-line fallback are Exynos guesses: with --family exynos
+they stay, with any other family (mediatek, generic, one not listed) the default layout
+carries no vendor names and the command line is written ONLY to the partition the plan or
+the manifest names (else warning_cmdline). Without --family the previous behaviour is kept
+- Exynos defaults - and the result says so (warning_family): a caller that does not know
+the family must not get Exynos guesses silently.
 
 Manifest (angle brackets mark values the agent derives from the firmware):
   {
@@ -109,7 +118,9 @@ TRUST_ORDER = ("firmware", "modified", "zero", "synthesized", "forged")
 MEDIA = ("emmc", "ufs")
 MEDIUM_BLOCK = {"emmc": 512, "ufs": 4096}
 
-# Used only when no manifest exists. Reported as defaults, never as derived.
+# Used only when no manifest exists. Reported as defaults, never as derived. Entries up to
+# "vbmeta" and from "system" on are Android partition names; the three in the middle are
+# Samsung/Exynos names (VENDOR_DEFAULT_NAMES) and apply only where the family says so.
 DEFAULT_LAYOUT = [
     ("boot", ["fw/boot.img", "02_unpacked/boot.img"]),
     ("recovery", ["fw/recovery.img"]),
@@ -123,9 +134,20 @@ DEFAULT_LAYOUT = [
     ("super", ["fw/super.img"]),
 ]
 # Names in the list above that come from a Samsung/Exynos bootloader. They are a
-# guess for any other bootloader, so an eMMC build without a manifest leaves them out
-# (the result says names were not derived either way).
+# guess for any other bootloader, so a build without a manifest leaves them out for eMMC
+# and for every family but exynos (the result says names were not derived either way).
 VENDOR_DEFAULT_NAMES = ("keystorage", "param", "up_param")
+# The one family whose default names those are. None (family not given) keeps the
+# previous behaviour, which is the same family.
+VENDOR_DEFAULT_FAMILY = "exynos"
+
+
+def vendor_defaults_apply(family):
+    """True when the Exynos default names / legacy "param" fallback may be used.
+
+    family None = --family not given: the previous behaviour (they apply). An explicit
+    family that is not exynos gets the neutral defaults."""
+    return family is None or family == VENDOR_DEFAULT_FAMILY
 
 
 class LayoutError(Exception):
@@ -284,12 +306,14 @@ def partition_named_by(text, names):
     return None
 
 
-def pick_cmdline_target(plan, manifest, placed):
+def pick_cmdline_target(plan, manifest, placed, family=None):
     """Where the command line goes: (entry, basis, offset, problem).
 
     entry is the placed partition (or None with `problem` saying why). `basis` is
     which statement decided it, so the result and lu_provenance.json can show how
-    firmware bytes came to be overwritten."""
+    firmware bytes came to be overwritten. `family` only matters when the plan and the
+    manifest name nothing: the "param" fallback is an Exynos guess and is taken only
+    where vendor_defaults_apply(family)."""
     names = [p["name"] for p in placed]
     by_lower = {}
     for p in placed:
@@ -315,11 +339,17 @@ def pick_cmdline_target(plan, manifest, placed):
         wanted, basis = named, "plan.source"
     elif _nonempty_str((manifest or {}).get("cmdline_partition")):
         wanted, basis = manifest["cmdline_partition"].strip(), "manifest.cmdline_partition"
-    else:
+    elif vendor_defaults_apply(family):
         # The plan names nothing. Before this tool read the plan's own statement it
-        # always used the partition called "param" (an S-Boot name); that stays only so
+        # always used the partition called "param" (an Exynos name); that stays only so
         # a plan written without the field keeps working, and the caller reports it.
         wanted, basis = "param", "legacy_default"
+    else:
+        return None, None, offset, (
+            f'cmdline_plan.json 이 어느 파티션인지 말하지 않고 매니페스트에도 cmdline_partition 이 '
+            f'없습니다(매체 파티션: {names}) — 계열 "{family}" 에는 기본 파티션 이름을 추측하지 '
+            "않으므로 커맨드라인을 쓰지 않았습니다. 부트로더가 커맨드라인을 읽는 파티션을 plan 의 "
+            "partition 으로 적으십시오")
 
     entry = by_lower.get(wanted.lower())
     if entry is None:
@@ -354,11 +384,12 @@ def entry_errors(p):
     return [f"{label}: {e}" for e in errs]
 
 
-def resolve(workdir, manifest, medium="ufs"):
+def resolve(workdir, manifest, medium="ufs", family=None):
     """Return (partitions, derived, missing, sparse, errors).
 
     Missing sources are skipped loudly; sparse ones stop the build outright; an
-    entry that is malformed is an error, not something to guess around."""
+    entry that is malformed is an error, not something to guess around. `family`
+    matters only for the default layout (no manifest): see vendor_defaults_apply."""
     parts, missing, sparse, errors = [], [], [], []
     if manifest:
         for p in manifest.get("partitions") or []:
@@ -385,7 +416,8 @@ def resolve(workdir, manifest, medium="ufs"):
         return parts, True, missing, sparse, errors
 
     for name, candidates in DEFAULT_LAYOUT:
-        if medium == "emmc" and name in VENDOR_DEFAULT_NAMES:
+        if name in VENDOR_DEFAULT_NAMES and (
+                medium == "emmc" or not vendor_defaults_apply(family)):
             continue
         for rel in candidates:
             src = os.path.join(workdir, rel)
@@ -423,7 +455,8 @@ def pick_medium(cli, manifest):
         # block size, so the result flags it.
         what = ('매니페스트 medium 이 "unknown" 입니다' if declared
                 else "매니페스트에 medium 이 없습니다")
-        note = f"{what} — 정하지 못한 채 기본값 ufs(4096 B)로 만들었습니다. {MEDIUM_DECIDER}"
+        note = (f"{what} — 정하지 못한 채 계열과 무관한 기본값 ufs(4096 B)로 만들었습니다 "
+                f"(이전 호환 값이며 이 펌웨어에서 도출한 것이 아닙니다). {MEDIUM_DECIDER}")
         return "ufs", "default", note
     return None, "manifest", f'매니페스트 medium "{declared}" 는 {"|".join(MEDIA)} 중 하나여야 합니다'
 
@@ -485,7 +518,15 @@ def main():
     ap.add_argument("--medium", default=None, choices=MEDIA,
                     help="emmc = 512 B logical blocks; ufs (default) = 4096 B; "
                          "taking the default is reported as warning_medium")
+    ap.add_argument("--family", default=None,
+                    help="exynos | mediatek | generic (any other name is treated like generic): "
+                         "the vendor default names and the \"param\" command-line fallback "
+                         "apply only to exynos; omitted = previous behaviour, reported as "
+                         "warning_family")
     args = ap.parse_args()
+    family = args.family.strip().lower() if args.family is not None else None
+    if args.family is not None and not family:
+        return fail("--family 에는 계열 이름이 필요합니다 (exynos|mediatek|generic ...)")
 
     wd = args.workdir
     manifest, manifest_path = load_manifest(wd, args.manifest)
@@ -498,7 +539,7 @@ def main():
                     hint="--block-size / 매니페스트 block_size 를 빼거나 medium 을 바로잡으십시오.")
     out = args.out or os.path.join(wd, "fw", "lu0.img")
 
-    parts, derived, missing, sparse, errors = resolve(wd, manifest, medium)
+    parts, derived, missing, sparse, errors = resolve(wd, manifest, medium, family)
     if errors:
         return fail("매니페스트 항목이 올바르지 않습니다", errors=errors, manifest=manifest_path)
     if sparse:
@@ -541,7 +582,7 @@ def main():
                            "(부트로더 기본값이 이미 UART 로 가는지는 STATIC.md 의 도출을 보십시오)")
     elif cmdline:
         target, target_basis, target_offset, cmdline_problem = pick_cmdline_target(
-            plan, manifest, placed)
+            plan, manifest, placed, family)
         if target is not None and (
                 target_offset + len(cmdline.encode()) + 1 > target["lbas"] * block):
             cmdline_problem = (
@@ -664,8 +705,13 @@ def main():
         if medium == "emmc":
             result["warning"] += (f" (eMMC: Exynos 기본 이름 {list(VENDOR_DEFAULT_NAMES)} 은 "
                                   "추측이라 뺐습니다)")
+        elif not vendor_defaults_apply(family):
+            result["warning"] += (f' (계열 "{family}": Exynos 기본 이름 {list(VENDOR_DEFAULT_NAMES)} 은 '
+                                  "다른 계열에는 추측이라 뺐습니다)")
     if medium_note:
         result["warning_medium"] = medium_note
+    if family is None:
+        result["warning_family"] = "family not given; Exynos defaults applied"
     dup = sorted({p["name"] for p in placed if sum(q["name"] == p["name"] for q in placed) > 1})
     if dup:
         result["warning_duplicate_names"] = (
