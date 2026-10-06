@@ -9,12 +9,12 @@ disable-model-invocation: true
 ## 읽을 것
 
 - `WORKROOT = <cwd>/rehost_workspaces`. 그 밑 각 `<id>/` = 한 펌웨어 워크스페이스.
-  `WORKROOT/.active` = 현재 active id.
+  `WORKROOT/.active` = 현재 active id (`start` 가 쓴다. 없으면 active 표시를 하지 않는다).
 - 각 워크스페이스에서:
 
 | 파일 | 무엇을 |
 |---|---|
-| `INPUT.md` | model / target / 계열(`soc_family`) |
+| `INPUT.md` | `start` 가 쓴 슬롯표: `model` · `build` · `target` · `has_super` · `arch` · `bl_surface` · `soc_family` (+ 각 근거 행). `arch` · `bl_surface` 가 `unknown` 이면 그대로 `unknown` 이라고 적는다 (도출은 `STATIC.md`). **파일이나 슬롯이 없으면**(옛 `start` 가 만든 워크스페이스) 워크스페이스 이름 `<model>_<build>` 와 `PROGRESS.md` 머리말의 `목표 등급` 으로 대신하고, 대신했다고 표시한다 |
 | `.sboot_version` | 이 워크스페이스를 만든 플러그인 버전 (없으면 "표지 없음") |
 | `PROGRESS.md` | 회차 한 줄 이력 |
 | `VERIFICATION.md` | 판정(`VERIFIED` / `UNVERIFIED`) + 게이트 3항 + **검증 우회 건수** |

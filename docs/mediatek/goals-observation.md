@@ -227,14 +227,15 @@ D1 의 이유: 정적으로 "입력 경로 없음"을 도출해 정지하면 MT 
 
 | 항목 | 구현 |
 |---|---|
-| 계획 파일 | `memdump_plan.json` 은 `region_base` · `region_size` · `console_size` 가 **셋 다 도출된 때만** 쓴다. 선택 키 **`reset_patterns`**(호스트 줄 정규식 목록)와 **`reset_window_s`** 를 더 읽는다 (리셋 신호용). 파일이 없으면 채널은 꺼지고 회차는 이전과 같다 |
+| 계획 파일 | `memdump_plan.json` 은 영역의 위치(`region_base`)와 크기(`region_size`)가 도출된 때만 쓴다. **`console_size`(링 용량)는 선택이다:** 어느 출처도 주지 않으면 0 이고 스캔은 영역 전체를 링으로 가정한다 (덤프 간격이 길어져 링이 한 바퀴 돌 수 있으므로 `STATIC.md` 에 미확정이라고 적는다). 파이프라인이 회차 뒤에 콘솔에서 자동으로 도출하는 경로는 이와 달리 `console_size` 도 찾았을 때만 계획을 쓴다 (링 용량을 추측하지 않으려는 결정. 분석가가 쓰는 계획과 어긋나는 점은 [status](status.md) §11-D D7). 선택 키 **`reset_patterns`**(호스트 줄 정규식 목록)와 **`reset_window_s`** 를 더 읽는다 (리셋 신호용). 파일이 없으면 채널은 꺼지고 회차는 이전과 같다 |
 | 도출 | `memdump_observe.py derive` 가 부트로더 로그의 pstore·ramoops 줄과 커맨드라인 `ramoops.*` 토큰에서 영역을 정한다. **서로 어긋나면 만들지 않는다.** DTB `reserved-memory` 노드에서의 도출은 구현하지 않았다 (계획의 `source` 에 `dtb` 를 받을 수는 있다) |
 | 간격 | `0.5 ×` 링 용량 ÷ 최근 최대 로그 생성 속도, 바닥 2초 · 천장 12초(조절 가능). `kernel_entry` 토큰이 콘솔에 나온 뒤 시작하고 시한 직전에 마지막 덤프를 찍는다. 원본 스냅샷은 워크스페이스가 아니라 `$TRACE_DIR/memdump_N` 에 둔다 (`TRACE_KEEP` 로 정리) |
 | 병합 | 삭제만 한다 (헥스 줄, 덤프 끝에 잘린 줄). **링이 한 바퀴 돌 때 잘리는 한 줄은 복구하지 못하고** 유실 검출(1.5초 초과 간격)에도 잡히지 않는다 |
-| `kernel_alive` | `uart` 토큰은 문자열 일치(이전과 같음). `memdump` 토큰은 **커널 시각과 태스크 접두(`[pid:comm]`)가 붙은 줄이 있고 로그에 그런 줄이 둘 이상**이어야 인정한다. 접두 형식은 한 커널의 로그로만 확인했고 `KERNEL_TASK_REGEX` 로 바꾼다. 대체 토큰으로만 맞으면 증거에 "배너 미관측" |
+| `kernel_alive` | `uart` 토큰은 문자열 일치(이전과 같음). `memdump` 토큰은 **커널 시각과 태스크 접두(`[pid:comm]`)가 붙은 줄이 있고 로그에 그런 줄이 둘 이상**이어야 인정한다. 접두 형식은 한 커널의 로그로만 확인했고, 다른 형식이면 작업 폴더의 `kernel_task_regex.txt`(첫 비어 있지 않은 줄이 정규식 하나, 첫 캡처 그룹이 태스크 이름)로 바꾼다. 환경변수 `KERNEL_TASK_REGEX` 는 명시적 덮어쓰기로 남고 둘이 있으면 환경변수가 이긴다. 정규식은 줄 텍스트(타임스탬프 뒤)의 처음 64자에서 **검색**하며(고정하지 않는다), 올바르지 않으면 알리고 기본 형식으로 판정한다. 스캔 보고의 `task_regex` 가 어느 형식이 판정했는지 말한다. 대체 토큰으로만 맞으면 증거에 "배너 미관측" |
 | `kernel_alive_evidence` | 객체 또는 null (`channel` · `token` · `kernel_time` · `task` · `line` · `banner` · `via` · `note`). UART 만이면 `{channel: "uart", note}` |
 | 게스트 리셋 신호 | **내장 패턴이 없다.** 계획의 `reset_patterns` 나 `REHOST_RESET_PATTERNS` 에 든 정규식이 타임스탬프가 붙은 호스트 줄에 맞고, 그것이 하니스가 기록한 `kernel_entry` 시각으로부터 창 안일 때만 선다 |
-| 지문·정체 | 커널 채널이 켜져 있을 때만 `fingerprint.json` 에 `channels` · `kernel` · `guest_reset` 이 들어간다. 정체는 **마지막 커널 시각 또는 고유 줄 수가 이전 최고치보다 약 10% 이상 늘 때** 풀리고, 최고치 근처의 흔들림은 풀지 않는다. `timeout_bound` 프로브도 커널 채널의 고유 줄 수를 본다 |
+| 지문·정체 | 커널 채널이 켜져 있을 때만 `fingerprint.json` 에 `channels` · `kernel` · `guest_reset` 이 들어간다 (채널이 꺼져 있고 호스트 줄이 있던 회차는 `channels.host_lines` 만 싣는다). `kernel_log` · `host_log` 는 항상 싣는다 (없으면 null). 정체는 **마지막 커널 시각 또는 고유 줄 수가 이전 최고치보다 약 10% 이상 늘 때** 풀리고, 최고치 근처의 흔들림은 풀지 않는다. `timeout_bound` 프로브도 커널 채널의 고유 줄 수를 본다 |
 | 조기 종료 | `MAX_EXCEPTIONS`(기본 0 = 꺼짐)가 켜지면 `trace_filter.py` 가 정지 파일을 세우고 하니스가 따른다. 그 회차는 마지막 스냅샷이 없다 |
-| 호스트 줄 | 계획이 있거나 `REHOST_RESET_PATTERNS` 가 설정되면 QEMU 호스트 줄은 `07_logs/host_N.txt` 로 나뉘고 `console_N.txt` 는 게스트 줄만 남는다 |
+| 호스트 줄 | 회차가 `qemu-system-*:` 줄을 냈으면 **계획이나 `REHOST_RESET_PATTERNS` 와 무관하게** `07_logs/host_N.txt` 로 나뉘고 `console_N.txt` 는 게스트 줄만 남는다. 채널(계획 또는 리셋 패턴)이 켜져 있으면 줄이 없어도 빈 파일이 남고(켜져 있고 조용했다는 뜻), 꺼져 있고 줄도 없으면 파일을 만들지 않는다. `observation.json` 의 `host_log` · `kernel_log` 가 경로이고 파일이 없으면 null 이다 |
+| 쓰기 보호 영역 | 계획을 쓸 수 있으면 `run_full.sh` 가 `REHOST_MEMDUMP_REGION=<base>:<size>`(16진, `0x` 접두)를 QEMU 프로세스의 환경에 내보낸다. 머신이 호스트가 읽는 영역에 쓰지 않게 하는 보호다. 계획이 없거나 쓸 수 없으면 **설정하지 않고** 호출자 환경의 옛 값도 지운다. 값은 `memdump_observe.py region <계획>` 이 만들고 64비트를 넘는 범위는 거부한다. 계획의 키 이름은 설계 시점의 `base` · `size` 가 아니라 `region_base` · `region_size` 다 |
 | 미확인 | 실제 QEMU 모니터와의 대화(배너·프롬프트·에코, `pmemsave` 지연, `-serial stdio` 와의 공존)는 가짜 HMP 서버로만 시험했다. 설계 §12-1 의 가설은 그대로 미검증이다 |

@@ -61,11 +61,18 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
   사용자의 결정(`docs/mediatek/roadmap.md` Q3)은 받지 않았다 (설계 권고를 적용했다. `status.md` D2).
   그래서 정본에 **잠정**으로 적고 사용자가 반대하면 지운다. 문을 여는 선행 조건을 붙였다: 해시가
   하드웨어 엔진이라는 사실을 static-analyzer 가 `STATIC.md` 에 `hash_engine` 으로 도출해야 하고,
-  fixer 는 그 행을 쓰지 못한다. **그 조건의 기계 검사는 아직 없다** (`check_change.sh`, `status.md` D6)
-  — 구현되기 전에는 프롬프트로만 집행된다. (a) 의 실현 불가 판정은 기계가 하지 못한다.
+  fixer 는 그 행을 쓰지 못한다. **그 조건의 기계 검사는 처음에는 없었고, 2차 작업(아래)에서 행의 유무와 모양만
+  구현됐다** (`check_change.sh`, `status.md` D6). 행을 누가 썼는지와 (a) 의 실현 불가 판정은 기계가 하지 못해
+  프롬프트와 verifier 가 집행한다.
   `agents/fixer-secureboot.md` 가 같은 분기와 조건을 따른다.
 - **§14 · §15**: `init` 의 정리 범위와 인자, 환경 매니페스트, 디렉터리 도해의 `.sboot_version` ·
   `memdump_plan.json` · `lu_provenance.json`. 도해의 "6항목 측정" 오기를 고쳤다.
+- **2차 작업에서 더한 것 (같은 0.28.0 안):** §3 관측 채널(`REHOST_MEMDUMP_REGION` 내보내기, `kernel_task_regex.txt`,
+  호스트 줄을 계획과 무관하게 `host_N.txt` 로, `observation.json` 의 `kernel_log` · `host_log`), §3 커맨드라인은
+  "PARAM 파티션"이 아니라 계획이 이름 붙인 파티션, §4 스크립트 표(`--detect-arch`, `extract_boot_assets.sh`, 새 키),
+  §5 흐름(아키텍처 확정 · 커널 자산 적재가 Analyze 에), §10 정지 코드(`BLOCKED_ARCH` 의 `unknown` 처리, `BLOCKED_ASSET` 은
+  적재한 뒤에도 없을 때만, `BLOCKED_KO` 의 방출기, `init` 의 종료코드 7, 재개 때의 회차 번호), §11(`hash_engine` 행의
+  기계 검사 범위, 주소 창 표 참고 지표), §14(sudo 사전 점검, `start` 의 슬롯표), §15(`INPUT.md` 슬롯, `kernel_task_regex.txt`).
 
 ### 동작이 달라지는 곳
 
@@ -78,16 +85,32 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
 | 표지 없는 `~/qemu-build/qemu-10.2.2` | 그대로 재사용 | **지우지 않고 멈춘다.** `init --replace-unmarked` 로 옆으로 옮긴 뒤 새로 짓는다 |
 | `make_export.sh` | `run.sh` 가 컨테이너만 넘김, `-m` 없음, `-cpu cortex-a76` 고정, 시간 한도 20초 | 합성 매체를 `-drive` 로 넘기고 `-m 2G`(회차와 같음). 시간 한도는 회차가 쓴 값(기본 200초, `RUN_TIMEOUT_S` 로 덮음), `handoff_tick` 이 있는 머신은 `-accel tcg,thread=single`, `-cpu` 는 `CPU` 를 줄 때만(혼합 머신은 주지 않음). `BUNDLE_FIRMWARE=0` 은 펌웨어 없이 해시 기록만 둔다. `build.sh` 가 계열 패치 세트를 적용 |
 | 키트 완료 조건 | "6/6 REAL" | 게이트 3/3 + 목표 마일스톤 + 검증 우회 건수 명시. F2 의 최종 칸은 `kernel_alive` |
+| `INPUT.md` · `.active` (2차) | 쓰는 곳이 없었다. `status` · `export` 가 읽는 `model` · `target` · `build` 가 비었다 | `start` 가 언팩 뒤에 슬롯표를 쓰고(출처가 없으면 `unknown`) `.active` 를 쓴다. `status` · `export` 는 슬롯이 없으면 `PROGRESS.md` 머리말로 대신하고 표시한다 |
+| 아키텍처 (2차) | 스킬이 `arch` 를 넘기지 않고, 파이프라인 기본값 arm64 가 AArch32 이미지를 오류 없이 읽을 수 있었다 | `start` 가 `stage_map.py --detect-arch` 로 첫 컨테이너를 도출해 근거와 함께 기록하고 넘긴다. 파이프라인은 명시값을 따르고 `unknown` 이면 다시 묻고, 그래도 `unknown` 이면 임시 arm64 로 지도를 도출해 시그니처가 없을 때 근거와 함께 `BLOCKED_ARCH` |
+| 커널 자산 (2차) | static-analyzer 가 사용자에게 `extract_boot_assets.sh` 를 부르라고 했다 (기본 F2 실행이 사람을 기다리는 `BLOCKED_ASSET`) | 파이프라인이 F2 이상에서 Analyze 앞에 그 스크립트를 부른다. 종료코드 4(super 만 실패)는 부분 적재. `BLOCKED_ASSET` 은 적재한 뒤에도 없을 때만 |
+| 재개 (2차) | 회차 번호가 1 부터 다시 시작해 이전 회차의 로그를 덮고 `rounds.jsonl` 에 같은 번호가 생겼다 | 그 워크스페이스의 마지막 번호 다음부터 이어서 매긴다. `runtime_round_cap` 은 이번 실행의 회차만 센다 |
+| `BLOCKED_KO` (2차) | 정본이 말하는 정지 코드인데 세우는 코드가 없었다 | F2 이상에서 분석가의 `storage_driver.form=absent` 일 때 파이프라인이 세운다 |
+| 호스트 줄 (2차) | 메모리 덤프 계획이나 리셋 패턴이 있을 때만 `host_N.txt` 로 나뉘었다 | 회차가 `qemu-system-*:` 줄을 냈으면 항상. `observation.json` 에 `kernel_log` · `host_log` 경로 (없으면 null) |
+| 쓰기 보호 영역 · 태스크 형식 (2차) | 머신 템플릿이 읽는 `REHOST_MEMDUMP_REGION` 을 내보내는 곳이 없었고 태스크 형식은 환경변수로만 바꿀 수 있었다 | 계획이 쓸 수 있으면 `run_full.sh` 가 영역을 내보낸다(없으면 설정하지 않고 환경의 옛 값도 지운다). 형식은 작업 폴더의 `kernel_task_regex.txt`. 키트 `run.sh` 도 같다 |
+| 하드웨어 해시 우회 (2차) | `hash_engine` 행은 프롬프트로만 집행됐다 | 이번 회차의 표지 `F` 해시·다이제스트·서명 우회에 사용할 수 있는 `hardware` 행이 없으면 `check_change.sh` 가 반려한다. 보고에 `verify_bypass.hash_engine` 과 (혼합 아키텍처) 주소 창 표 상태 |
+| 커맨드라인 (2차) | `build_lu.py` 가 항상 `param` 이라는 파티션에 썼다 (S-Boot 이름) | 계획이 이름 붙인 파티션에만 쓰고, 파티션에서 오지 않으면 쓰지 않고 `warning_cmdline`. 매체 종류의 근거가 없으면 `warning_medium` |
+| `init` (2차) | sudo 가 비밀번호를 요구하면 백그라운드 `apt-get` 이 아무도 모르게 영원히 기다렸다 | 설치·삭제 전에 `sudo -n true` 로 시험하고 실패하면 종료코드 7(`BLOCKED_ENV`)과 사용자가 실행할 `apt-get` 줄을 내며 멈춘다 |
 
 ### 커버리지
 
-영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행해 **1,376 통과 / 0 실패**
-(`family_kit` 74 · `init_clean` 154 · `integration` 70 · `machine_tmpl` 122 · `medium` 87 ·
-`observe` 110 · `pipeline_family` 209 · `stage_map_arm32` 145 · `verify_gates` 157 · `canon` 248).
-**전체 `tests/smoke.sh` 는 통합 단계에서 1,534 통과 / 0 실패** (영역별 시험을 포함한다).
+영역별 시험 `tests/parts/*.sh` 를 파일별로 단독 실행한 값 (2차 작업 뒤, 최종 점검 2026-10-06):
+`family_kit` 133 · `init_clean` 184 · `integration` 104 · `machine_tmpl` 143 · `medium` 141 ·
+`observe` 187 · `pipeline_family` 556 · `stage_map_arm32` 228 · `verify_gates` 261 · `canon` 413
+(합계 2,350). 통합 단계에서 처음 재었을 때의 값은 1,376(`family_kit` 74 · `init_clean` 154 ·
+`integration` 70 · `machine_tmpl` 122 · `medium` 87 · `observe` 110 · `pipeline_family` 209 ·
+`stage_map_arm32` 145 · `verify_gates` 157 · `canon` 248)이고 늘어난 것은 2차 작업의 시험이다.
+**전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다: 2,557 통과 / 0 실패** (통합 단계의 값은 1,534 / 0).
+`tests/uart_harness_test.py` 는 `smoke.sh` 가 부르지 않아 따로 돌렸고 통과했다. 전부 가짜 QEMU 와 합성 입력으로 돈 것이고
+`stage_map_arm32` 의 실제 이미지 시험(`SBOOT_FIXTURES`)은 이 환경에서 건너뛰었다.
 스테이지 지도와 매체 합성은 구현을 일부러 깨 보는 변이 시험으로 시험이 실패하는 것을 확인했고,
-통합 시험(`integration`)과 파이프라인 시험(`pipeline_family`)도 같은 방식으로 확인했다.
-`canon` 의 키트 시험(회차와 `run.sh` 의 QEMU 인자 비교)과 정본 문구 시험도 옛 동작으로 되돌린 사본에서
+통합 시험(`integration`)과 파이프라인 시험(`pipeline_family`)도 같은 방식으로 확인했다. 2차 작업의 각 영역도
+수정을 되돌린 사본에서 시험이 실패하는 것을 확인했다고 담당자가 보고했다 (이 정리 작업에서 다시 돌리지는 않았다).
+`canon` 의 키트 시험(회차와 `run.sh` 의 QEMU 인자 비교, 환경 전달)과 정본 문구 시험도 옛 동작으로 되돌린 사본에서
 실패하는 것을 확인했다.
 
 ### 통합 단계에서 맞춘 것
@@ -120,10 +143,36 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
   QEMU 가 거부했다. 지금은 회차와 같은 조건이다. `canon.sh` 가 같은 워크스페이스로 `run_full.sh` 와
   `run.sh` 를 모두 돌려 QEMU 인자를 비교한다.
 - **`start` 가 `arch` 를 입력으로 넘기던 것.** 값을 정하는 규칙이 없고 파이프라인의 기본값이 arm64 라서
-  AArch32 이미지가 오류 없이 AArch64 `exec` 스테이지로 읽혔다. 스킬은 `arch` 를 넘기지 않고 도출한다고
-  적는다. **그 도출(`stage_map.py` 가 두 해석을 읽고 진입 시그니처가 있는 쪽을 채택, 없으면 종료코드 3)과
-  파이프라인 기본값 변경은 이 개정에 들어 있지 않다.** 해당 파일의 담당에게 넘겼다.
+  AArch32 이미지가 오류 없이 AArch64 `exec` 스테이지로 읽혔다. 리뷰 시점에는 스킬이 `arch` 를 넘기지 않고
+  도출한다고만 적었고 **그 도출은 들어 있지 않았다.** 2차 작업이 `stage_map.py --detect-arch` 와 파이프라인의
+  도출 경로를 넣었다 (위 표의 "아키텍처").
 - **정본 §11 예외**: 위 "정본이 바뀐 곳" 의 서술을 규칙의 완화로 고쳐 적었다.
+
+### 2차 작업 — 감사에서 확인된 항목
+
+리뷰 뒤에 한 번 더, 코드와 문서가 "플러그인은 순서·근거·측정을 주고 에이전트가 수행한다. 사용자는 단계마다 프롬프트를
+넣지 않는다"는 원칙에서 벗어난 곳을 감사해 확인된 것을 영역별로 고쳤다. **버전은 올리지 않았다** (0.28.0 미배포).
+
+| 영역 | 변경 | 주요 파일 |
+|---|---|---|
+| `init` | sudo 가 비밀번호를 요구하면 설치·삭제 전에 종료코드 7 로 멈춘다 (`--dry-run` 이 같은 점검, 계획 JSON 의 `apt`). root 는 `sudo` 없이 `apt-get` | `scripts/setup_env.sh`, `skills/init/SKILL.md` |
+| `start` | 언팩 뒤에 `INPUT.md` 슬롯표(`model` · `build` · `target` · `bootloader_path` · `has_super` · `arch` · `bl_surface` · `soc_family` 와 근거)와 `.active` 를 쓴다. 값마다 출처가 있고 없으면 `unknown`. `arch` 는 첫 컨테이너의 `--detect-arch`. `status` · `export` 는 슬롯이 없으면 `PROGRESS.md` 로 대신하고 표시한다. 커맨드라인은 계획이 이름 붙인 파티션에 쓴다고 정정 | `skills/start/SKILL.md` · `skills/status/SKILL.md` · `skills/export/SKILL.md` |
+| 스테이지 지도 | `--detect-arch <경로>`: 한 줄 JSON(`arch` · `entry_signature` · `basis` · `confidence`), 구조적 시그니처가 있어야만 이름을 대고 `unknown` 이 정직한 답. `extract_boot_assets.sh` 는 비대화형 · 멱등 · 종료코드 0~4 · 고정 요약 줄 · `xxd` 불필요 · 잘린 boot.img 거부 | `scripts/stage_map.py`, `scripts/extract_boot_assets.sh` |
+| 파이프라인 | 아키텍처 입력 또는 도출(`unknown` 을 기본값으로 대신하지 않음), 커널 자산을 파이프라인이 적재, 재개 때 회차 번호 이어 매기기, `BLOCKED_KO` 방출(분석가의 `storage_driver`), 가이드 · 계열 자료 경로를 절대 경로로, 이미지별 `--detect-arch` 안내, `hash_engine` · 주소 창 표 보고, `kernel_log` · `host_log` | `workflows/pipeline.js` |
+| 관측 | `run_full.sh` 가 `REHOST_MEMDUMP_REGION` 을 내보내고(계획이 없으면 설정하지 않음) `kernel_task_regex.txt` 를 스캔에 넘긴다. 호스트 줄은 매 회차 `host_N.txt` 로. `observation.json` 에 `kernel_log` · `host_log`. `RESUME.md` 에 마지막 회차의 로그 경로. 환경변수 `KERNEL_TASK_REGEX` 가 틀린 정규식이면 모든 `memdump_observe.py` 명령이 죽던 것 | `scripts/run_full.sh`, `scripts/run_round.sh`, `scripts/fingerprint_lib.sh`, `scripts/memdump_observe.py`, `scripts/make_resume.py` |
+| 검증 | 이번 회차의 표지 `F` 해시·다이제스트·서명 우회에 `0x` 근거가 있는 `hardware` 행(`STATIC.md` 의 `hash_engine`)이 없으면 `check_change.sh` 가 반려(종료코드 2). 보고에 `verify_bypass.hash_engine`. 혼합 아키텍처 머신의 주소 창 표를 참고 지표(`address_windows`)로. 게이트는 셋 그대로 | `scripts/verify_gates.py`, `scripts/verify.py`, `scripts/check_change.sh`, `agents/verifier.md` |
+| 매체 | `medium` 키가 없을 때도 `warning_medium`(UFS 기본값은 이전 호환이지만 조용하지 않다). 커맨드라인은 계획의 `partition`(선택 `offset`) · `source` · 매니페스트 `cmdline_partition` 순으로 파티션을 정하고, 해당 없으면 쓰지 않고 `warning_cmdline` | `scripts/build_lu.py` |
+| 가이드 | 진행 가이드를 사다리 순서로 재정렬(S4 체인, S5 매체, S6 부트로더, S7 `kernel_alive`, S8 `userspace`, S9 `partitions_up`), 분류기 · supervisor 의 사다리 표를 `goalsFor()` 와 맞춤, 담당 열은 여섯 fixer 이름 또는 `build`, `hash_engine` 행의 모양(`static-analyzer.md` 14d), 장부 규칙은 "새로 쓰거나 고친 기록만"이라고 일곱 fixer 에 같은 문장 | `knowledge/runbook_mediatek.md`, `agents/*.md`, `fixers/registry.yaml`, `knowledge/faults_*.md` |
+| 키트 | `run.sh` 가 회차처럼 `REHOST_MEMDUMP_REGION` 을 내보내고 `kernel_task_regex.txt` 를 가져간다. 기본 CPU(`cortex-a76`)는 0.28.0 리뷰에서 이미 없앴고 `CPU` 를 줄 때만 `-cpu` 를 넘기는 것은 그대로다 | `scripts/make_export.sh` |
+| 기록 회전 (최종 점검) | `STATIC.md` 회전이 오래된 재도출 하위 절의 `hash_engine` 행과 주소 창 표를 보관 파일로 보내 검증의 `hash_engine` 상태가 `hardware` 에서 `absent` 로 바뀌었다 (다음 표지 `F` 해시 우회가 반려됐다). 정지점 행처럼 본문으로 올리되 `verify_gates.py` 의 같은 파서로 읽어 그대로 옮긴다 (파일 순서 유지: 마지막 행이 이긴다). 본문 정지점 표는 머리 줄이나 담당 열이 있는 첫 표로 찾아서, 옮겨 온 표가 그 표를 끊지 않는다 | `scripts/static_rotate.py` |
+
+**2차 작업이 닫지 못해 남긴 것** (담당 파일이 이 정리의 범위 밖이었다. 상세와 근거는 `docs/mediatek/status.md` §11):
+`scripts/derived_facts.py` 가 `hash_engine` 행을 "새 사실"로 세지 않는다 (C12), `agents/static-analyzer.md` 14a 가 `partition`
+키를 말하지 않는다 (C13), 가이드의 태스크 정규식 서술이 코드(검색, 처음 64자)와 다르다 (C14), 파이프라인이 분석가의
+`has_super` 를 되읽지 않는다 (A20), 링 용량이 없는 영역의 두 경로가 어긋난다 (D7), `agents/static-analyzer.md` 14d 와 에스컬레이션 프롬프트가
+`hash_engine` 행을 어느 절에 쓸지 말하지 않아, `## 해시 계산 위치` 를 파일 끝에 덧붙이면 그 뒤에 덧붙는 재도출 하위 절의 정지점 행이
+`## 도출된 정지점` 절 밖에 놓여 읽히지 않는다 (C16 의 ②. 회전이 `hash_engine` 행과 주소 창 표를 보관 파일로 보내던 ①은 최종 점검에서
+`scripts/static_rotate.py` 를 고쳐 닫았고 시험 `canon` 8b 가 잡는다).
 
 ### 확인하지 못한 것
 
@@ -148,9 +197,20 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
 - **하드웨어 해시 엔진 모델링이 가능한지는 시험하지 않았다.** 정본 §11 예외의 첫 단계는 실현 가능성이
   미검증이다.
 - **정본 §11 의 하드웨어 해시 예외는 사용자의 결정 없이 들어갔다.** 잠정이라고 적었고, 선행 조건(`STATIC.md`
-  의 `hash_engine` 도출 행)의 기계 검사는 구현되지 않았다. 사용자가 Q3 에 답해야 확정되거나 지워진다.
+  의 `hash_engine` 도출 행)의 기계 검사는 처음에는 없었고 2차 작업에서 행의 유무와 모양만 구현됐다. 사용자가 Q3 에
+  답해야 확정되거나 지워진다.
 - 실제 Linux · WSL 에서의 QEMU 18분 빌드와 GNU tar, 메모리 덤프의 `pmemsave` 지연,
   `console=ttyS0` 인데도 UART 가 침묵하는 원인은 확인하지 못했다.
+- **2차 작업도 QEMU 로 돌리지 않았다.** 파이프라인의 새 경로(아키텍처 도출, 커널 자산 적재, 회차 번호 재개, `BLOCKED_KO`)는
+  합성 에이전트와 실제 스크립트로만 시험했고 실제 워크플로 런타임 · 실제 LLM 으로는 돌리지 않았다.
+- `--detect-arch` 의 임계값은 **실제 AArch32 이미지 둘과 합성·무작위 입력**으로 맞췄다. **실제 AArch64 부트로더로는 맞추지
+  못했다.** 이 환경에서 실제 이미지 시험(`SBOOT_FIXTURES`)은 건너뛰었다.
+- **`INPUT.md` 슬롯표와 `.active` 는 스킬 지시를 읽은 에이전트가 쓴다.** 스크립트가 아니라서 시험은 지시 문구가 코드와
+  맞는지만 본다. 에이전트가 실제로 올바르게 쓰는지는 확인하지 못했다.
+- 하드웨어 해시 선행 조건의 기계 검사는 **행의 유무와 모양만** 본다. 행을 누가 썼는지, (a) 가 정말 불가능했는지,
+  `hash` · `digest` · `signature` 계열의 말이 없는 기록은 보지 못한다 (`docs/mediatek/status.md` D6).
+- 실제 Linux 에서 `init` 이 sudo 사전 점검을 지나 apt 설치까지 가는 경로, 키트 `run.sh` 가 낸 `REHOST_MEMDUMP_REGION` 을
+  실제 머신이 읽고 쓰기를 거부하는지는 확인하지 못했다 (가짜 `sudo` · 환경을 찍는 가짜 QEMU 로만).
 - `examples/a136u-mt6833/` 는 `.gitignore` 예외를 넣었으나 **커밋하지 않았다.**
 
 ---

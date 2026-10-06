@@ -101,8 +101,8 @@ QEMU 는 부트로더 컨테이너만 올리고 리셋 PC 를 **첫 실행 가�
 
 **SoC 계열은 추측하지 말고 매직으로 판별한다.** 판별은 이 단계(`start`)의 일이다 — `init`
 은 펌웨어를 모르므로 하지 않는다. 결과는 탐색 힌트(`profiles/`)와 계열 자료 묶음을 고르는
-데 쓰이고, 값 자체는 static-analyzer 가 대상에서 도출한다. **스테이지별 아키텍처는 판별이
-아니라 도출이다** (`stage_map.json` 의 `arch`).
+데 쓰이고, 값 자체는 static-analyzer 가 대상에서 도출한다. **아키텍처는 판별이 아니라 도출이다**
+(첫 컨테이너는 Step 3 의 `--detect-arch`, 스테이지별은 `stage_map.json` 의 `arch`).
 
 | 관찰 | 판정 |
 |---|---|
@@ -115,7 +115,7 @@ QEMU 는 부트로더 컨테이너만 올리고 리셋 PC 를 **첫 실행 가�
 
 | 어디에 | 무엇을 |
 |---|---|
-| `INPUT.md` | `soc_family` 와 `soc_family_evidence` (어떤 파일 이름·매직·구성품을 보고 골랐나) |
+| `INPUT.md` | `soc_family` 와 `soc_family_evidence` (어떤 파일 이름·매직·구성품을 보고 골랐나). 슬롯표는 언팩 뒤에 한 번에 쓴다 (Step 3) |
 | `STATIC.md` | 판별 근거 한 줄 (추가 전용 — 응답에만 있는 사실은 전달되지 않는다) |
 | `journal.sh <WS> decision` | `계열 <값> — <근거>` |
 
@@ -134,45 +134,106 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/py.sh" family_kit.py <soc_family>
 `note` 나 `missing` 이 있으면 `journal.sh decision` 에 남기고 진행한다 (중단하지 않는다).
 **계열 자료에는 값이 없다.** 예로 적힌 주소·번호를 차용하지 않는다.
 
-## Step 3 — 언팩
+## Step 3 — 언팩과 입력 슬롯표
 
 `tar.md5` → `lz4` 해제 → **sparse 이미지는 raw 로 푼다.**
 매직 `0xed26ff3a` 를 검사해 `simg2img` 를 돌리고, 도구가 없으면 **정지**한다.
 raw 로 착각해 그대로 복사하면 파일구조가 깨지고, 그 결함은 한참 뒤 AVB 실패로 나타난다.
+
+**커널 쪽 부팅 자산(`Image` · DTB · initrd · super)은 여기서 꺼내지 않는다.** 표준 boot image 언팩이라
+도출이 아니고, 파이프라인이 Analyze 앞에서 `02_unpacked/boot.img` 로 `scripts/extract_boot_assets.sh` 를
+돌려 `fw/` 에 둔다. 사용자에게 그 스크립트를 부르라고 하지 않는다 (F1 은 커널 쪽이 필요 없어 적재하지 않는다).
+
+### `INPUT.md` — 입력 슬롯표
+
+언팩이 끝나면 워크스페이스 루트에 `INPUT.md` 를 쓴다. **`status` · `export` · `analyze_run.py` 가 읽는
+표이고, 이것을 쓰는 곳은 여기뿐이다.** 새로 만든 워크스페이스에만 쓰고, **재개(이미 있는 워크스페이스)에서는
+값을 덮어쓰지 않는다** — 옛 `start` 가 만든 워크스페이스에 없는 슬롯만 아래 규칙으로 구해 덧붙인다.
+
+두 열 표(`| 슬롯 | 값 |`)이고 값 안에 `|` 를 쓰지 않는다. **값마다 출처가 있고, 출처가 없으면 `unknown`
+이라고 쓴다.** 추측으로 채우지 않는다 (정본 §7 규칙 3 · 4).
+
+| 슬롯 | 값 | 출처 |
+|---|---|---|
+| `model` | 기종 | 펌웨어 패키지 이름 (워크스페이스 이름 `<model>_<build>` 의 앞) |
+| `build` | 빌드 | 같은 이름의 뒤 |
+| `target` | `F1` · `F2` · `F3` | `start` 의 인자. 생략하면 `F2` |
+| `bootloader_path` | 부트로더 컨테이너 경로 | 위 언팩 결과 (체인의 출발점이 되는 이미지) |
+| `has_super` | `true` · `false` | 언팩한 구성품 목록. `02_unpacked/` 에 `super.img` 또는 `super.img.lz4` 가 있으면 `true`. **목록을 보고 쓴다** — 한 기기에서 `super` 를 없다고 오판한 기록이 있다 |
+| `has_super_evidence` | 파일 이름 | 위 목록에서 본 파일 이름 (없으면 "없음: 목록에 `super` 계열이 없다") |
+| `arch` | `arm32` · `arm64` · `unknown` | 아래 「아키텍처」 |
+| `arch_basis` | 한 줄 | `--detect-arch` 의 `entry_signature` · `confidence` · `basis` |
+| `bl_surface` | `shell` · `fastboot` · `none` · `unknown` | **시작 시점에는 `unknown`.** 표면은 static-analyzer 가 부트로더에서 도출하고 그 결과는 `STATIC.md` 에 있다 (이 행은 되쓰지 않는다). 사람이 알고 적은 값이 이미 있으면 그대로 |
+| `soc_family` | `exynos` · `mediatek` · `qualcomm` · `generic` | Step 2 의 판별 |
+| `soc_family_evidence` | 근거 | 같은 판별의 근거 (근거가 없으면 `soc_family` 는 `generic`) |
+
+**`has_super` 는 파이프라인이 되읽지 않는다.** static-analyzer 가 같은 사실을 보고하라는 지시가 있어도
+`workflows/pipeline.js` 는 `args.has_super === true` 만 읽어 사다리의 `super_mounted` 칸을 넣고 뺀다
+(분석가의 답은 반영되지 않는다). 그래서 이 슬롯이 틀리면 F3 의 등급 서술이 조용히 어긋난다.
+
+**아키텍처 (`arch`).** 입력이 아니라 **도출값**이다 — 스테이지마다 다를 수 있고(첫 스테이지가 AArch32 이고
+뒤가 AArch64 인 체인이 있다) 이 스킬이 추측할 근거도 없다. 첫 컨테이너로 도구에 묻는다:
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/scripts/py.sh" stage_map.py --detect-arch <bootloader_path>
+```
+
+종료코드 0 이면 한 줄 JSON `{arch, entry_signature, basis[], confidence}` 이고, `arch` 가 `arm32` · `arm64` ·
+`unknown` 이다. 종료코드 2 는 파일을 읽지 못한 것이고 (`unknown` 으로 기록하고 이유를 `arch_basis` 에),
+64 는 호출 오류다. **`unknown` 은 정직한 답이고 기본값으로 대신하지 않는다** (기본값(arm64)으로 대신하지 않는다:
+잘못 고르면 AArch32 이미지에서도 오류 없이 `exec` 스테이지가 나오고, 머신은 AArch64 전용 템플릿으로 만들어진다).
+`arch` 슬롯에 그 값을, `arch_basis` 에 근거를 적고, `STATIC.md` 에 한 줄(`아키텍처 <값> — <시그니처>, <확신>: <근거>`.
+`unknown` 이면 `아키텍처 미확정 — Analyze 에서 파이프라인이 다시 도출`)과 `journal.sh <WS> decision 아키텍처 <값> <근거>`
+를 남긴다. **여기서 정한 것은 첫 컨테이너의 것뿐이다.** 뒤의 이미지의 아키텍처는 static-analyzer 가 이미지마다
+같은 도구로 묻는다.
+
+**`.active`.** `<WORKROOT>/.active` 에 지금 진행하는 워크스페이스 id 를 한 줄로 쓴다 (새로 만들었든 재개든).
+`status` 의 "active" 표시와 `export` 의 대상 선택이 읽는 파일이고, 쓰는 곳은 여기뿐이다.
 
 ## Step 4 — 파이프라인 호출
 
 ```
 pipeline.js({
   workdir, model, target: 'F1'|'F2'|'F3',
-  bootloader_path, soc_family, bl_surface, has_super,
+  bootloader_path, soc_family,
+  arch,                     // INPUT.md 의 arch 슬롯 그대로: 'arm32' | 'arm64' | 'unknown'
+  has_super,                // INPUT.md 의 has_super 슬롯. 불리언 true | false (문자열은 false 로 읽힌다)
   invoked_with,             // 사용자 입력 원문 — 요약하지 말고 그대로
   plugin_dir: '${CLAUDE_PLUGIN_ROOT}',
 })
 ```
 
-파이프라인이 **정적 도출 → 매체 합성 → 머신 생성 → ninja → 회차 루프 → 검증 →
+파이프라인이 **커널 자산 적재 → 정적 도출 → 매체 합성 → 머신 생성 → ninja → 회차 루프 → 검증 →
 재현 키트**를 끝까지 자율 진행한다. 중간에 멈추지 않는다.
 
-**`arch` 는 넘기지 않는다.** 아키텍처는 입력이 아니라 **도출값**이다 — 스테이지마다 다를 수 있고
-(첫 스테이지가 AArch32 이고 뒤가 AArch64 인 체인이 있다), 이 스킬이 추측할 근거도 없다. 파이프라인의
-static-analyzer 가 `stage_map.py` 로 컨테이너의 첫 이미지를 AArch64 · AArch32 **두 해석으로 읽고
-진입 시그니처가 확인되는 쪽**을 채택하며, 그 결과가 `stage_map.json` 의 스테이지별 `arch` 다.
-기본값(arm64)으로 대신하지 않는다: 잘못 고르면 AArch32 이미지에서도 오류 없이 `exec` 스테이지가
-나오고(`entry_pc` 가 null, 기점은 명령어 워드), 머신은 AArch64 전용 템플릿으로 만들어진다.
-어느 해석에서도 시그니처가 없으면 `BLOCKED_ARCH` 다. 사람이 도출을 덮어써야 할 때만 `arch:
-'arm64'|'arm32'` 를 명시하고, 그 사실과 이유를 `journal.sh decision` 에 남긴다.
+**`arch` 는 INPUT.md 에 기록한 도출값을 그대로 넘긴다.** 기본값이 아니다.
 
-인자 보충. `bl_surface` 는 `shell` · `fastboot` · `none` 이다 (`none` 은 정지가 아니다).
-선택 인자는 `runtime_round_cap`(기본 120, 런타임 한계), `max_exceptions`(기본 0 = 끔, 예외가 이만큼
-쌓이면 그 회차를 끊는다), `negative_test`(기본 `true`, 검증 통과 뒤 한 비트를 훼손한 매체로 회차를
+- `arm32` · `arm64`: 파이프라인은 그것을 입력으로 받아 그대로 따르고 `journal.sh decision` 에 "입력으로
+  지정"이라고 남긴다 (Step 3 에서 `--detect-arch` 로 도출했다는 근거는 이미 `STATIC.md` · `INPUT.md` 에 있다).
+- `unknown`: 파이프라인이 같은 도구(`stage_map.py --detect-arch`)로 다시 도출한다. 그래도 `unknown` 이면
+  **기본값이 아니라 임시로** arm64 로 스테이지 지도를 도출해 보고, 진입 시그니처를 찾지 못하면 `BLOCKED_ARCH`
+  로 정지하며 `detect-arch` 의 근거를 함께 적는다. 시그니처를 찾으면 계속하고 그 사실을 `decision` 에 남긴다.
+- **재개**(INPUT.md 가 이미 있음)에서는 도출을 다시 하지 않고 그 슬롯을 그대로 넘긴다. 도출이 틀렸다고 사람이 판단하면
+  INPUT.md 의 `arch` 를 고치고 `arch_basis` 에 사람이 지정했다는 이유를 적은 뒤 같은 명령을 다시 부른다 (`/start` 의 인자는
+  등급뿐이다). `BLOCKED_ARCH` 가 선 뒤에 이어서 진행하는 길도 이것이다. 슬롯을 넘길 때는 `journal.sh decision` 에
+  `아키텍처 <값> — INPUT.md 의 슬롯 (<arch_basis>)` 로 남긴다.
+
+스테이지별 아키텍처는 이것과 별개로 `stage_map.json` 의 스테이지마다 `arch` 다 (뒤의 이미지는 static-analyzer 가
+이미지마다 `--detect-arch` 로 묻는다).
+
+인자 보충. `bl_surface` 는 `shell` · `fastboot` · `none` 이다 (`none` 은 정지가 아니다). **INPUT.md 의
+`bl_surface` 가 이 셋 중 하나일 때만 넘긴다.** `unknown` 이면 넘기지 않는다 — 그러면 파이프라인이 "선언 없음"으로 읽고
+static-analyzer 가 도출한 표면을 따른다. 선택 인자는 `runtime_round_cap`(기본 120, 런타임 한계. **이번 실행이 도는 회차만
+센다** — 재개하면 회차 번호는 그 워크스페이스의 마지막 번호 다음부터 이어서 매겨 이전 로그를 덮지 않는다), `max_exceptions`(기본 0
+= 끔, 예외가 이만큼 쌓이면 그 회차를 끊는다), `negative_test`(기본 `true`, 검증 통과 뒤 한 비트를 훼손한 매체로 회차를
 한 번 더 돈다 — 비용은 회차 1회 + 매체 복사 + `verify.py` 재측정이다. `false` 이면 보고가 "펌웨어의
 검증은 증명되지 않음"이라고 말한다), `input_wait_rounds` · `input_wait_min_polls`(표면이 없을 때
 `BLOCKED_NO_INPUT_PATH` 를 세우는 관측 기준).
 
 **사용자에게 끝 보고를 할 때** 결과의 `grade`(예: `F2 (verify_ok 우회 N건)`), `verify_bypass`
-(`count` · `unproven`), `negative_test`, 그리고 `reached_goals` 와 `passed_over` 를 **따로** 적는다.
-루프가 관측 없이 건너뛴 칸은 도달이 아니다.
+(`count` · `unproven`, 하드웨어 해시 우회가 있으면 `hash_engine`), `negative_test`, 그리고 `reached_goals` 와
+`passed_over` 를 **따로** 적는다. 루프가 관측 없이 건너뛴 칸은 도달이 아니다. 회차 수는 이번 실행의 것
+(`rounds_this_invocation`, 시작 번호 `round_start`)과 워크스페이스 누적(`rounds_run`)을 구분해 적는다.
 
 ---
 
@@ -206,10 +267,15 @@ static-analyzer 가 `stage_map.py` 로 컨테이너의 첫 이미지를 AArch64 
 
 부트로더가 기본으로 `console=ram` 을 고르면 **커널이 완벽히 떠도 시리얼에 한 줄도 안
 나온다.** 이때 침묵은 실패의 증거가 아니다. static-analyzer 가 `cmdline_plan.json` 에
-후보를 도출하고, `build_lu.py` 가 **PARAM 파티션에 UART 조합을 기록**한다.
-이건 우회가 아니라 부트로더의 정상 경로(`setup_param_info` → `sbl_set_bootargs`)다.
-커맨드라인이 UART 를 요청하는데도 침묵하는 경우는 UART 가 아니라 **메모리 덤프 채널**
-(`memdump_plan.json` 이 있을 때)로 판정한다. UART 침묵은 정지의 증거가 아니다.
+후보를 도출하고, `build_lu.py` 가 **계획이 이름 붙인 파티션에 UART 조합을 기록**한다. 그 파티션은
+계획의 `partition`, 없으면 `source` 가 파티션 이름 하나뿐일 때 그 이름이고, 계획에 둘 다 없을 때만 매니페스트의
+`cmdline_partition` 이다 (그것도 없고 `param` 이라는 파티션이 있으면 예전처럼 거기에 쓰되 그 이름은 추측이라
+`warning_cmdline_target` 으로 알린다). 이건 우회가 아니라 부트로더 자신의 경로를 쓰는 것이다 (어느 파티션이
+무엇인지는 펌웨어마다 도출한다. 예: Exynos S-Boot 는 PARAM 파티션을 `setup_param_info` →
+`sbl_set_bootargs` 로 읽는다. 이 이름은 한 부트로더의 예이지 규칙이 아니다).
+**커맨드라인이 파티션에서 오지 않으면**(부트로더에 내장, 부트 이미지 헤더 등) 쓰지 않고 `warning_cmdline`
+으로 이유를 알린다 — 값을 추측해 쓰지 않는다. 커맨드라인이 UART 를 요청하는데도 침묵하는 경우는 UART 가 아니라
+**메모리 덤프 채널**(`memdump_plan.json` 이 있을 때)로 판정한다. UART 침묵은 정지의 증거가 아니다.
 
 ---
 
@@ -219,17 +285,19 @@ static-analyzer 가 `stage_map.py` 로 컨테이너의 첫 이미지를 AArch64 
 |---|---|
 | `BLOCKED_VERSION` | 세션이 로드한 플러그인이 최신이 아님 (첫 게이트) |
 | `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치 |
-| `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 못 찾음. **아키텍처가 arm32 라는 이유로는 서지 않는다** |
+| `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 못 찾음. **아키텍처가 arm32 라는 이유로는 서지 않는다.** 아키텍처 자체가 `unknown` 이었고 임시 arm64 로도 스테이지 도출이 안 되면 그 근거와 함께 선다 |
 | `BLOCKED_CARVE` | 컨테이너가 부분 추출 |
 | `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로가 없음 (정적 도출만으로는 서지 않는다) |
-| `BLOCKED_ASSET` | F2 이상인데 커널 자산 없음 (F1 로 낮추면 진행 가능) |
-| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 |
+| `BLOCKED_ASSET` | F2 이상인데 파이프라인이 `02_unpacked` 에서 적재한 **뒤에도** 커널 자산이 없음 (패키지에 `boot.img` 가 없거나 추출 실패. F1 로 낮추면 진행 가능) |
+| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 (F2 이상에서 static-analyzer 가 `storage_driver` 를 `absent` 로 보고했을 때) |
 | `BLOCKED_BUILD` | ninja 실패 |
 | `BLOCKED_TEE` | 시큐어월드 — 설계상 범위 밖 |
 | `EXHAUSTED` | 시도 소진. **회차 수와 소요 시간은 정지 사유가 아니다** |
 
-정지하면 **`RESUME.md`** 가 자동 생성된다 — 어디까지 갔나, 무엇을 시도했고 각각이 지문을
-움직였나, 아직 안 써본 수단, 재개 명령. **정지는 포기가 아니라 인계이며 재개 가능하다.**
+정지하면 **`RESUME.md`** 가 자동 생성된다 — 어디까지 갔나(칸 단위), 무엇을 시도했고 각각이 지문을
+움직였나, 아직 안 써본 수단, 마지막 회차의 로그 경로(콘솔 · 커널 로그 · 호스트 줄), 재개 명령. 진행 가이드의
+**어느 단계인지는 적지 않는다** — 재개하면 가이드의 규칙 1 로 칸에서 다시 판단한다. **정지는 포기가 아니라 인계이며
+재개 가능하다.** 재개하면 회차 번호는 마지막 번호 다음부터 이어진다.
 
 ---
 

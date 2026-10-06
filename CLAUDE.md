@@ -72,8 +72,12 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
     않는다** — 커널 시각과 태스크 접두가 붙은 줄이 둘 이상 있어야 한다 (규칙 6).
 - **커널이 조용하면 커맨드라인부터 본다.** 부트로더가 `console=ram` 을 고르면 커널이
   완벽히 떠도 시리얼에 한 줄도 안 나온다. 침묵은 실패의 증거가 아니다.
-  static-analyzer 가 `cmdline_plan.json` 에 후보를 도출하고 `build_lu.py` 가 PARAM
-  파티션에 UART 조합을 기록한다 — 부트로더의 정상 경로이므로 우회가 아니다.
+  static-analyzer 가 `cmdline_plan.json` 에 후보를 도출하고 `build_lu.py` 가 **계획이
+  이름 붙인 파티션**(`partition`, 또는 `source` 가 파티션 이름 하나일 때 그 이름, 또는 매니페스트의
+  `cmdline_partition`)에 UART 조합을 기록한다 — 부트로더 자신의 경로이므로 우회가 아니다.
+  커맨드라인이 파티션에서 오지 않으면 쓰지 않고 `warning_cmdline` 으로 알린다. 계획이 파티션을
+  말하지 않을 때 `param` 이라는 파티션이 있으면 거기에 쓰되 그 이름은 추측이라 `warning_cmdline_target` 으로
+  알린다.
   커맨드라인이 UART 를 요청하는데도 침묵하는 경우가 관측됐다 (MediaTek 한 기기, 원인
   **미확인**). 그때는 UART 가 아니라 `memdump` 채널로 판정한다.
 - **F1 은 매체 모델 없이 도달 가능하다.** 첫 스테이지는 이전 단계가 남긴 함수 포인터로
@@ -109,7 +113,7 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 |---|---|---|
 | `uart` | 게스트 UART TX (`07_logs/console_N.txt`) | **예** |
 | `memdump` | 게스트 RAM 의 커널 로그 링(pstore 등)을 호스트가 읽어 복원한 `07_logs/kernel_N.log` | **예** — 호스트가 읽은 것이고 머신이 쓰지 않아야 한다 |
-| `host` | 머신의 `info_report` 등 QEMU 호스트 진단 (`07_logs/host_N.txt`) | **아니오** — 우리가 낸 것이다 |
+| `host` | 머신의 `info_report` 등 QEMU 호스트 진단 (`07_logs/host_N.txt`). 회차가 호스트 줄을 냈으면 계획과 무관하게 항상 쓴다 | **아니오** — 우리가 낸 것이다 |
 | `trace` | `-d` 트레이스 필터 결과 (스테이지 진입 PC 확인용) | 진입 PC 확인에만 |
 
 - **게스트 콘솔 = `uart` + `memdump`.** 호스트 줄이 섞이면 우회 설명 문자열이 머신 소스와
@@ -117,7 +121,18 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 - `memdump` 채널은 `memdump_plan.json`(영역 위치·크기)이 있을 때만 켜진다. 위치는 부트로더
   로그의 예약 메모리 표나 커널 커맨드라인에서 **도출**하고 근거를 `STATIC.md` 에 적는다.
   없으면 채널은 꺼져 있고 동작은 이전과 같다. 계획은 선택 키 `reset_patterns` ·
-  `reset_window_s`(게스트 리셋 신호용)도 가질 수 있다.
+  `reset_window_s`(게스트 리셋 신호용)도 가질 수 있다. 필수 키는 영역의 위치와 크기이고, 링 용량
+  (`console_size`)을 어느 출처도 주지 않으면 0 으로 두며 그때 스캔은 영역 전체를 링으로 가정한다.
+- 계획이 쓸 수 있으면 `run_full.sh` 는 같은 영역을 QEMU 프로세스의 `REHOST_MEMDUMP_REGION=<base>:<size>`
+  (16진, `0x` 접두)로 내보낸다. 머신이 호스트가 읽는 영역에 쓰지 않게 하는 쓰기 보호다. 계획이 없거나 쓸 수
+  없으면 이 변수는 **설정하지 않고** 호출자의 환경에 남은 값도 지운다.
+- 커널 줄의 태스크 접두(`[pid:comm]`)는 한 커널로만 확인했다. 다른 형식이면 static-analyzer 가 작업 폴더에
+  `kernel_task_regex.txt` 를 쓰고(첫 비어 있지 않은 줄이 정규식 하나), `run_full.sh` 가 읽어 스캔에 넘긴다.
+  환경변수 `KERNEL_TASK_REGEX` 를 명시하면 그것이 이긴다. 올바른 정규식이 아니면 알리고 기본 형식으로
+  판정한다.
+- 회차의 `observation.json` 은 `kernel_log` 와 `host_log`(각각 `07_logs/kernel_N.log`,
+  `07_logs/host_N.txt` 의 경로)를 싣고, 파일이 없으면 `null` 이다. 호스트 줄은 채널이 꺼져 있고 줄도 없었던
+  회차에만 파일이 없다 (채널이 켜져 있으면 줄이 없어도 빈 파일이 남는다). 없는 경로를 추측해 채우지 않는다.
 - 침묵한 정지와 **점프 직후 게스트 리셋**은 다르다. 호스트 줄의 리셋·워치독 접근이 점프
   직후에 관측되면 `guest_reset_signal` 이 선다 (정지점 이름 후보 `guest_reset_after_jump`,
   원인은 미확인 가설).
@@ -180,23 +195,24 @@ stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_
 | `check_version.sh` | **플러그인 버전 확인 (첫 게이트)** |
 | `check_env.sh` | 실행 환경 사전 점검 + 환경 매니페스트 비교 |
 | `family_kit.py` | 프로필의 `knowledge:` · `runbook:` 을 읽어 계열 자료 목록을 JSON 으로 (PyYAML 없이) |
-| `stage_map.py` | 스테이지 지도 도출 (엔트로피 · 진입 스텁 · 문자열 · 적재 주소). 스키마 v2: 스테이지별 `arch` · `origin` · `entry_pc` · `confidence`. arm32 는 컨테이너 헤더 · GFH · 두 앵커로 도출. 이미지마다 한 번씩 돌리고 `--merge` 로 사슬 순서에 맞춰 합친다 |
+| `stage_map.py` | 스테이지 지도 도출 (엔트로피 · 진입 스텁 · 문자열 · 적재 주소). 스키마 v2: 스테이지별 `arch` · `origin` · `entry_pc` · `confidence`. arm32 는 컨테이너 헤더 · GFH · 두 앵커로 도출. 이미지마다 한 번씩 돌리고 `--merge` 로 사슬 순서에 맞춰 합친다. `--detect-arch <경로>` 는 이미지 하나의 아키텍처를 한 줄 JSON(`arch` · `entry_signature` · `basis` · `confidence`)으로 낸다 — 시그니처가 없으면 `unknown` 이 정직한 답이다 |
 | `detect_medium.py` | 부팅 매체 종류(eMMC · UFS)를 부트로더 로그 → DTB 순으로 판정. 못 정하면 `unknown` |
-| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션). 항목별 `kind` · `lba` · `vendor`, 결과 `lu_provenance.json` |
+| `extract_boot_assets.sh` | 커널 부팅 자산(`Image` · DTB · initrd · super)을 `02_unpacked/boot.img` 에서 `fw/` 로 꺼냄. 표준 언팩이라 도출이 아니고, **파이프라인이 Analyze 앞에서 부른다**(F2 이상, 비대화형 · 멱등, 종료코드 0~4 는 스크립트 머리말) |
+| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션). 항목별 `kind` · `lba` · `vendor`, 결과 `lu_provenance.json`. 커맨드라인은 계획이 이름 붙인 파티션에만 쓰고, 매체 종류를 정한 근거가 없으면 `warning_medium` 으로 알린다 (UFS 기본값은 이전 호환이며 조용하지 않다) |
 | `run_round.sh` | 회차 1회 수행 → 관측 문서 1개 (`observation.json`) |
-| `run_full.sh` | QEMU 실행 → 지문 추출 · 출력 출처 검증 · 실행 실패 판정 |
+| `run_full.sh` | QEMU 실행 → 지문 추출 · 출력 출처 검증 · 실행 실패 판정. 메모리 덤프 계획이 있으면 `REHOST_MEMDUMP_REGION` 을 내보내고 `kernel_task_regex.txt` 를 스캔에 넘긴다. 호스트 줄은 매 회차 `host_N.txt` 로 나눈다 |
 | `uart_harness.py` | QEMU 외부에서 콘솔 입력 주입. `--surface none` 이면 입력을 주지 않고, 콘솔이 조용한데 수신 폴링이 계속 늘면 `waiting_for_input` 을 낸다 |
-| `memdump_observe.py` | 게스트 RAM 의 커널 로그를 호스트가 읽어 병합 (`memdump` 채널). 영역 도출 · 유실 검출 · 리셋 신호 |
+| `memdump_observe.py` | 게스트 RAM 의 커널 로그를 호스트가 읽어 병합 (`memdump` 채널). 영역 도출 · 유실 검출 · 리셋 신호. `region`(계획 → `<base>:<size>`) · `task-regex`(형식 검사) 보조 명령 |
 | `trace_filter.py` | 트레이스를 스트리밍으로 걸러 필요한 부분만 남김 (10 GB → 수 MB). 진입 PC 는 "본 것"과 "명령 줄로 실행된 것"을 따로 센다 |
 | `fingerprint_lib.sh` | 최초 예외 추출 · 콘솔 고유 줄 수 · 실행 실패 판정 |
 | `sync_machine.sh` | 워크스페이스 소스를 QEMU 트리에 반영. 워크스페이스에서 사라진 소스는 `qemu_targets.txt` 에서 뺀다 |
 | `patch_qemu_core.py` | QEMU 코어 패치 (멱등). 계열별 세트(`--family`)이고 건드린 파일을 트리 장부에 적는다 |
-| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록 4항목·부작용·표 행 대응) |
+| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록 4항목·부작용·표 행 대응 + 표지 `F` 해시 우회의 `hash_engine` 행, §11) |
 | `check_release.sh` | 버전을 올리지 않은 배포 차단 (`pre-push` 훅이 호출) |
 | `install_git_hooks.sh` | `pre-push` 릴리스 검문 활성화 |
 | `revert_change.sh` | 반증된 우회를 해당 회차 변경만 역패치 |
 | `stop_conditions.py` | 정지 조건 계산 |
-| `verify.py` | 게이트 3항 + 참고 지표 + 검증 우회 보고 측정. 게이트 논리는 `verify_gates.py` |
+| `verify.py` | 게이트 3항 + 참고 지표 + 검증 우회 보고 측정 (`hash_engine` 행의 유무, 주소 창 표 포함). 게이트 논리는 `verify_gates.py` |
 | `verify_prep.py` | 검증 증거 준비 (압축 해제 · 큰 파일 조각화 · 콘솔 정규화) |
 | `make_negative_image.py` | 음성 시험용 매체 사본 (vbmeta 1비트 훼손). 원본은 건드리지 않는다 |
 | `record.py` · `journal.sh` | 측정치·경위 기록 |
@@ -226,7 +242,11 @@ pip 최소 버전).
 
 ```
 start → [버전 확인] → [환경 확인] → [언팩·sparse 해제] → [계열 판별·자료 선택]
-   ↓                                                    → [static-analyzer 도출]
+        → [INPUT.md 슬롯표 · 첫 컨테이너의 --detect-arch · .active]
+   ↓
+[Analyze] 아키텍처 확정 (arch 입력 또는 도출) → 커널 자산 적재 (F2 이상, 파이프라인이)
+        → static-analyzer 도출
+   ↓
 [Build] QEMU 트리 복원 → 계열 코어 패치 + 머신 소스 생성 + 매체 합성 + ninja
         → (빌드 실패면 정지)
    ↓
@@ -384,12 +404,12 @@ EL 이다. 어느 쪽으로든 기본값을 두면 조용히 잘못된 EL 로 �
 | 코드 | 조건 | 감지 |
 |---|---|---|
 | `BLOCKED_VERSION` | 세션이 로드한 플러그인이 최신이 아님 | `check_version.sh` (첫 게이트) |
-| `BLOCKED_ENV` | 실행 환경 미비 (WSL·QEMU·ninja·capstone) 또는 환경 매니페스트 불일치 | `check_env.sh` |
+| `BLOCKED_ENV` | 실행 환경 미비 (WSL·QEMU·ninja·capstone) 또는 환경 매니페스트 불일치. `init` 에서는 apt 설치가 필요한데 sudo 가 비밀번호를 요구함 | `check_env.sh` · `setup_env.sh` 종료코드 7 |
 | `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함 | `stage_map.py` 종료코드 3 |
 | `BLOCKED_CARVE` | 컨테이너가 부분 추출 | static-analyzer 도출 |
 | `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로 없음 | 회차 관측 + static-analyzer 도출 |
-| `BLOCKED_ASSET` | F2 이상인데 커널 자산 없음 (F1 로 낮추면 진행 가능) | 파일 확인 |
-| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 | static-analyzer 도출 |
+| `BLOCKED_ASSET` | F2 이상인데 파이프라인이 적재한 **뒤에도** 커널 자산 없음 (F1 로 낮추면 진행 가능) | 적재 뒤 `fw/` 의 내용 (static-analyzer 의 `assets_ok`) |
+| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 | F2 이상에서 static-analyzer 가 `storage_driver.form=absent` 로 보고하면 파이프라인이 세움 |
 | `BLOCKED_BUILD` | ninja 실패 | 빌드 결과 |
 | `BLOCKED_TEE` | 시큐어월드 (TEE) | 수동 기록 — 설계상 범위 밖 |
 | `EXHAUSTED` | 시도 소진 | `stop_conditions.py` |
@@ -398,7 +418,13 @@ EL 이다. 어느 쪽으로든 기본값을 두면 조용히 잘못된 EL 로 �
   arm32 라는 이유로 정지하지 않는다. "스테이지가 없다"가 아니라 "도구가 못 찾았다"이고,
   이 구분을 흐리면 도구 결손이 펌웨어 판정으로 둔갑한다. 시그니처는 찾았지만 로드 베이스가
   독립된 앵커 둘로 수렴하지 않은 스테이지(`state: unconfirmed`)는 `BLOCKED_ARCH` 가 아니라
-  **실행 불가로 표시하고 재도출**한다 (종료코드 0).
+  **실행 불가로 표시하고 재도출**한다 (종료코드 0). 아키텍처 자체(`arch`)는 `stage_map.py --detect-arch` 로
+  도출한다 (`start` 가 첫 컨테이너를 `INPUT.md` 에 기록해 넘기고, `unknown` 이면 파이프라인이 다시 묻는다).
+  **`unknown` 을 기본값으로 대신하지 않는다:** 임시로 arm64 로 지도를 도출해 보고, 시그니처가 없으면 그 근거와
+  함께 `BLOCKED_ARCH` 로 선다 — 이때도 펌웨어의 한계가 아니라 도구의 결손이다.
+- **`BLOCKED_ASSET`** 의 커널 자산(`Image` · DTB · initrd · super)은 사람이 꺼내지 않는다. 표준 boot image
+  언팩이라 파이프라인이 Analyze 앞에서 `extract_boot_assets.sh` 로 `fw/` 에 적재하고, 적재한 뒤에도 필요한 자산이
+  없을 때만 선다. super 만 풀지 못한 경우(스크립트 종료코드 4)는 부분 적재이고 정지가 아니다.
 - **`BLOCKED_NO_INPUT_PATH`** 는 정적 도출만으로 서지 않는다. 표면이 `none` 인 부트로더가
   입력 없이 커널까지 가는 것을 막게 되기 때문이다. 입력 대기(콘솔이 프롬프트에서 멈춤 등)가
   관측되고 입력 경로가 없을 때 선다. 입력 대기는 **측정으로만** 센다: 표면이 `none` 인데
@@ -408,7 +434,8 @@ EL 이다. 어느 쪽으로든 기본값을 두면 조용히 잘못된 EL 로 �
 - **`BLOCKED_ENV`** 의 환경 비교는 `~/.sboot/env.json`(현재)을 플러그인의 `env_manifest.json`
   (요구)과 대조한다. 환경변수로 QEMU 바이너리를 직접 지정하면 이 비교는 건너뛰고 **건너뛰었다는
   사실을 보고에 `skipped` 로 남긴다** (시험·직접 설치용). 그때는 `init` 의 최신 환경 보장이
-  성립하지 않는다.
+  성립하지 않는다. `init` 은 apt 패키지가 실제로 필요한데 root 가 아니고 `sudo -n true` 가 실패하면
+  (비밀번호 필요) 설치도 삭제도 하기 전에 종료코드 7 로 `BLOCKED_ENV` 를 낸다 (§14).
 - 예외 수가 임계를 넘으면 실행을 일찍 끝내는 조기 종료(`MAX_EXCEPTIONS`)는 **기본으로 꺼져
   있다.** 켜면 그 회차의 관측은 거기서 끝난다.
 - 검증 우회가 필요한 지점에서 정지하는 **엄격 모드**는 설계에만 있다. 선택 경로와 정지
@@ -432,10 +459,14 @@ AND 담당 fixer 전원이 "시도할 변경 없음"
 **정지 판정은 에이전트가 뒤집을 수 없다.** `stop=true` 인데 supervisor 가 계속을 지시하면
 파이프라인이 강제 정지하고 모순을 기록한다.
 
-정지 시 `RESUME.md` 가 자동 생성된다: 도달 지점, 마지막 지문, 시도한 변경과 각각의 효과,
-아직 시도하지 않은 수단, 재개 명령. **정지는 중단이 아니라 인계이며 재개 가능하다.**
+정지 시 `RESUME.md` 가 자동 생성된다: 도달 지점, 마지막 지문과 마지막 회차의 로그 경로(`kernel_log` ·
+`host_log` 가 있으면 함께), 시도한 변경과 각각의 효과, 아직 시도하지 않은 수단, 재개 명령. 진행 가이드의 몇
+단계인지는 적지 않는다 (재개하면 칸 목록에서 다시 판단한다). **정지는 중단이 아니라 인계이며 재개 가능하다.**
 
-`runtime_round_cap`(기본 120)은 목표 판정이 아니라 런타임 한계다.
+`runtime_round_cap`(기본 120)은 목표 판정이 아니라 런타임 한계이고, **이번 실행이 도는 회차만** 센다. 재개하면
+회차 번호는 그 워크스페이스가 이미 가진 가장 높은 번호(`rounds.jsonl` 과 `07_logs` 중 큰 쪽, 음성 시험의 9000 번대
+제외) 다음부터 이어서 매겨, 이전 회차의 콘솔 · 커널 로그 · 트레이스를 덮지 않고 `rounds.jsonl` 에 같은 번호가
+두 번 생기지 않는다. 번호를 읽지 못하면 1 부터 시작하고 덮일 수 있다고 알린다.
 
 ---
 
@@ -473,6 +504,9 @@ QEMU 호스트 진단 줄(`qemu-system-…: `)은 게스트 증거가 아니므�
 - 검증 양방향은 훼손한 매체로 회차를 한 번 더 돌린 콘솔(`07_logs/avb_negative.txt`)을 입력으로
   한다. 돌린 적이 없으면 **"입증하지 못함"으로 보고하고 우회로 세지 않는다.**
 - 우회 기록은 줄 수가 아니라 **4항목 · 부작용 · 패치 표 행 대응**을 본다 (§7).
+- 혼합 아키텍처 머신(머신 소스에 핸드오프 틱이 있는 것)의 `STATIC.md` **주소 창 표**(`address windows`, 열 열 개)는
+  표가 있는지, 열이 모자라지 않는지, 창 수, `security_effect` 가 빈 행 수를 `address_windows` 로 **보고만 한다.**
+  판정과 게이트 수는 바뀌지 않는다.
 
 ### 항목 2 의 대조 범위
 
@@ -553,11 +587,13 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
 
 | 선행 조건 | 기록 | 기계가 확인하는가 |
 |---|---|---|
-| 해시가 하드웨어 엔진에서 계산된다 | static-analyzer 가 `STATIC.md` 의 표에 첫 칸이 `hash_engine`, 둘째 칸이 `hardware` 인 행을 쓴다. 근거 칸에는 해시 경로가 SMC 나 엔진 MMIO 로 나가는 지점(함수 주소 · SMC id)을 적는다. **fixer 는 이 행을 쓰지 못한다** | **미구현.** 설계는 `check_change.sh` 가 이 행 없이 쓰인 표지 `F` 우회를 반려하는 것이다 (`docs/mediatek/status.md` D6) |
+| 해시가 하드웨어 엔진에서 계산된다 | static-analyzer 가 `STATIC.md` 의 표에 첫 칸이 `hash_engine`, 둘째 칸이 `hardware` 인 행을 쓴다. 근거 칸에는 해시 경로가 SMC 나 엔진 MMIO 로 나가는 지점(함수 주소 · SMC id)을 적는다. **fixer 는 이 행을 쓰지 못한다** | **행의 유무와 모양만 확인한다 (구현됨).** 이번 회차에 새로 쓰거나 고친 우회 기록이 표지 `F` 이고 해시 · 다이제스트 · 서명 비교를 바꾸며 종류 `M` 이 아니면, `check_change.sh` 가(`verify_gates.py` 장부 검사, 문제 종류 `hash_engine_row_missing`) 사용할 수 있는 `hash_engine` 행이 없을 때 종료코드 2 로 반려하고 기록의 번호와 빠진 행의 모양을 알린다. 사용할 수 있는 행은 값이 `hardware` 이고, 근거 칸에 `0x` 주소(함수 주소 · SMC id)가 있고, 코드 펜스 밖에 있는 것이다. 형식은 표 행 말고 한 줄 `hash_engine: hardware (evidence: ...)` 도 읽는다. `STATIC.md` 는 추가 전용이라 **마지막으로 사용할 수 있는 행이 이긴다.** **확인하지 않는 것:** 누가 그 행을 썼는지(fixer 가 쓰지 못한다는 것), (a) 가 정말 불가능했는지, 해시 · 다이제스트 · 서명이라는 말이 없는 기록. 기계 검사의 범위는 `docs/mediatek/status.md` D6 |
 | (a) 가 안 된다 | fixer 가 우회 기록의 `이유` 에 시도한 모델링(회차 번호)과 막힌 지점을 적는다 | **아니오.** 기계는 (a) 의 실현 불가를 판정하지 못한다. verifier 가 `이유` 를 읽고 `VERIFICATION.md` 에 싣는다 |
 
-기계 검사가 구현되기 전에는 첫 조건도 `fixer-secureboot` 프롬프트로만 집행된다. 그동안 (b) 로
-만든 우회는 모두 `VERIFICATION.md` 첫 줄의 **검증 우회 N건**으로 드러난다. 이 표의 두 조건은
+첫 조건은 **행이 있고 쓸 만한 모양인가**만 기계가 확인한다. **그 행을 누가 썼는가**(fixer 는 쓰지 못한다)와
+**(a) 가 정말 불가능했는가**는 기계가 확인하지 못해 `fixer-secureboot` 프롬프트와 verifier 가 집행한다. (b) 로 만든
+우회는 모두 `VERIFICATION.md` 첫 줄의 **검증 우회 N건**으로 드러나고, 보고(`verify_bypass.hash_engine`)가 그
+우회가 기대는 행의 유무와 행이 없는 기록(`unbacked`)을 싣는다. 이 표의 두 조건은
 **필요 조건이지 충분 조건이 아니다** — 갖춰졌다고 해서 그 우회가 정당하다는 증명이 되지 않는다.
 
 - 이 예외는 **하드웨어 해시 경로에만** 적용한다. 소프트웨어 해시 펌웨어는 그대로 무패치로
@@ -652,6 +688,12 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
 - 지운 것은 **경로와 크기**, 지우지 못한 것은 **이유**를 보고한다. 재구축(약 18분)은
   시작 전에 알린다. `check_env.sh` 가 같은 비교를 하고 어긋나면 `BLOCKED_ENV` 로 `init` 을
   안내한다.
+- **sudo 사전 점검.** `init` 은 백그라운드로 돌아 비밀번호에 답할 사람이 없다. 그래서 `setup_env.sh` 는
+  설치든 삭제든 시작하기 **전에**, apt 패키지가 실제로 필요하고(`dpkg-query` 로 가린다) root 가 아니면
+  `sudo -n true` 로 시험한다. 실패하면 아무것도 설치하거나 지우지 않고 종료코드 **7**(`BLOCKED_ENV`)로 멈추며,
+  실제로 없는 패키지만 적은 `sudo apt-get update && sudo apt-get install -y …` 줄을 낸다. 사용자가 터미널에서 한
+  번 실행하고 `init` 을 다시 부르면 이어진다. 묻지 않는다. `--dry-run` 이 같은 점검을 하고, 계획 JSON 의 `apt`
+  (`needed` · `checked` · `missing` · `sudo`)로 알린다.
 
 `init` 을 분리해 둔 이유는 **QEMU 빌드가 18분**이기 때문이다. 실행 명령 안에 넣으면
 리호스팅을 시작한 줄 아는 사용자를 그만큼 기다리게 한다. 환경은 펌웨어가 몇 개든
@@ -663,7 +705,7 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
 |---|---|
 | 작업 폴더·의존성 없음 | `BLOCKED_ENV` 로 정지하고 **`init` 을 안내** |
 | `_inbox/` 비어 있음 | 펌웨어를 넣으라고 안내하고 **종료** |
-| 펌웨어 있음 | 인식 → 계열 판별 → 워크스페이스 → 끝까지 진행 |
+| 펌웨어 있음 | 인식 → 계열 판별 → 워크스페이스 → 언팩 → `INPUT.md` 슬롯표 → 끝까지 진행 |
 | 워크스페이스가 이미 있음 | 이어서 진행 (재개). `.sboot_version` 을 새로 쓰거나 덮어쓰지 않는다 |
 
 등급은 인자로만 받고 기본값은 **F2**. 질문하지 않는다.
@@ -682,10 +724,11 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
 ```
 <cwd>/rehost_workspaces/
 ├── _inbox/                      펌웨어 배치 위치
-├── .active                      기본 대상 id
+├── .active                      기본 대상 id (start 가 지금 진행하는 워크스페이스로 씀)
 └── <id>/
     ├── .sboot_version           이 워크스페이스를 만든 플러그인 버전 (표지)
-    ├── INPUT.md                 입력 슬롯 (계열 판별 결과와 근거 포함)
+    ├── INPUT.md                 입력 슬롯표 (start 가 씀: model · build · target · bootloader_path · has_super ·
+    │                            arch · bl_surface · soc_family 와 각 근거. 값마다 출처가 있고 없으면 unknown)
     ├── STATIC.md                도출 기록 (추가 전용)
     ├── stage_map.json           스테이지 지도 (도출, 스키마 v2)
     ├── PROGRESS.md              회차 이력 (사람)
@@ -699,17 +742,19 @@ VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypa
     ├── ANALYSIS.md              소요·비용·해결 경위 분석
     ├── milestone_tokens.txt     목표 단계별 관측 문자열 + 채널 (도출)
     ├── memdump_plan.json        메모리 덤프 채널의 영역 (도출, 있을 때만)
+    ├── kernel_task_regex.txt    커널 줄의 태스크 접두 형식 (도출, 다른 형식일 때만. 첫 비어 있지 않은 줄이 정규식)
     ├── input_plan.json          입력 게이트 패턴 (도출)
     ├── lu_manifest.json         매체 파티션 구성 (도출)
     ├── stage_rungs.json         칸 → 스테이지 → 진입 PC (파이프라인이 씀. 말이 없는 스테이지의 진입을 실행된 PC 로 인정하는 근거. 첫 스테이지는 머신이 CPU 를 놓은 자리라 제외)
     ├── status_tokens.txt        펌웨어 자신의 보안 상태 문자열 (도출, 검증 우회 보고가 찾는다. 없으면 찾지 않는다)
     ├── kernel_patch_sites.json  커널 패치 사이트 (도출, 없으면 패치하지 않는다)
     ├── 06_machine/              머신 소스 + bypasses.md
-    ├── 07_logs/                 회차별 로그: console_N(게스트 UART) · host_N(QEMU 호스트 줄) ·
+    ├── 07_logs/                 회차별 로그: console_N(게스트 UART) · host_N(QEMU 호스트 줄, 줄이 있었던 회차마다) ·
     │                            kernel_N.log(메모리 덤프 병합) · memdump_N.json · reset_N.json ·
     │                            요약·최초 예외·입력 로그 · avb_negative.txt(음성 시험 콘솔)
-    ├── 08_docs/                 분석 메모
-    ├── fw/                      부팅 자산 + 합성 매체 (lu0.img) + lu_provenance.json (파티션별 출처 종류)
+    ├── 08_docs/                 분석 메모 (커널 자산 적재 로그 assets_staging.txt 포함)
+    ├── fw/                      부팅 자산 (F2 이상은 파이프라인이 02_unpacked 에서 적재) + 합성 매체 (lu0.img) +
+    │                            lu_provenance.json (파티션별 출처 종류)
     └── 10_reproduce/            재현 키트
 ```
 

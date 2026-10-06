@@ -16,7 +16,7 @@
 | **P5** | **관측**: 메모리 덤프 채널, 토큰 채널 열, 커널 채널 지문, 적응형 덤프 간격, 게스트 리셋 신호 | [goals-observation](goals-observation.md) | P0 | 중 | 스크립트 |
 | **P6** | **스테이지 지도**: arm32 도출(키트 패치 입수), `origin`·`arch` 스키마, 두 앵커 교차, 컨테이너 헤더 파싱 | [stage-map](stage-map.md) | 자료 입수(§3), P2 | 대 | 스크립트 |
 | **P7** | **부팅 매체 합성기**: eMMC 판정 규칙, 매니페스트 `kind`, 변경 경로(build 계층) | [boot-medium](boot-medium.md) | P6 | 중 | 스크립트 |
-| **P8** | **머신 골격과 코어 패치**: `machine_mixed_arch.c.tmpl`(구조만), `cpu.c` 제한 해제, 런타임 패치 장부 형식(엔진은 첫 구현에서 한 기기로 시험), `STATIC.md` 의 "주소 창" 표와 첫 접근 기록 | [machine](machine.md) | P2, P6 | 중 | 템플릿 |
+| **P8** | **머신 골격과 코어 패치**: `machine_mixed_arch.c.tmpl`(구조만), `cpu.c` 제한 해제, 런타임 패치 장부 형식(엔진은 첫 구현에서 한 기기로 시험), `STATIC.md` 의 "주소 창" 표와 첫 접근 기록 (2차: 표의 유무와 열은 `verify.py` 가 참고 지표로 보고) | [machine](machine.md) | P2, P6 | 중 | 템플릿 |
 | **P9** | **정책·정본**: 사다리 개정, 우회 정책, `CLAUDE.md` 개정 | [goals-observation](goals-observation.md), [bypass-policy](bypass-policy.md) | 결정(§4) | 중 | 정본 |
 | **P10** | **자동 경로 종단 시험**: 플러그인 `start` 로 A136U 를 처음부터 진행하고 키트(수작업)와 대조 | 전체 | P1~P9 | 대 | 시험 |
 
@@ -28,7 +28,7 @@
 |---|---|
 | **F1** (스테이지 진입) | P2, P3, P6, P8 (+ P1 으로 깨끗한 환경) |
 | **F2** (`kernel_alive`) | + P5, P7, P4 (정직한 판정) |
-| **F3** (`userspace`, `partitions_up`) | + 가이드 S9 |
+| **F3** (`userspace`, `partitions_up`) | + 가이드 S8 · S9 |
 
 병행: P1, P2, P4, P5 는 서로 독립이다. P0 → P4 는 P4 의 시험이 P0 의 수정된 감시값을 쓰기 때문이다.
 **P0, P1, P4 는 MT 가 없어도 Exynos 에 가치가 있다.** 이 셋만 먼저 해도 옛 환경 사용과 `verify.py` 의 알려진 구멍이 닫힌다.
@@ -72,7 +72,7 @@
 | ~~Q6~~ | ~~arm32·혼합 아키텍처를 플러그인 안에 구현할 것인가~~ | **결정됨:** 펌웨어를 받은 시점(`start`)에 계열을 판별해 계열 자료를 제공한다 | [family](family.md) | 결정됨 (구현) |
 | Q1 | 표면 `none` 의 정지를 **정적 도출에서 관측 기반으로** 옮겨도 되는가 | 예. 아니면 MT 자동 진행은 불가능 | [goals-observation](goals-observation.md) | 권고대로 적용 (사용자 답 없음) |
 | Q2 | `verify_ok` 가 `reached_bypassed` 일 때 "F2 (우회 N건)"으로 보고하는 것을 허용하는가 | 허용, 우회 건수를 병기 | [goals-observation](goals-observation.md) | 권고대로 적용 (사용자 답 없음) |
-| Q3 | **검증 우회 정책**: DXCC 모델링(E2) 시도 후 불가하면 (b) 우회 + 라벨을 기본으로 하고 (c) 정지를 옵션으로 둘 것인가 | (a) → (b) → (c) 순 | [bypass-policy](bypass-policy.md) | (a) → (b) 순서를 정본에 **잠정**으로 적용 (사용자 답 없음, 규칙의 완화이므로 답이 필요하다). 선행 조건의 기계 검사는 미구현 ([status](status.md) §11-D D6). (c) 엄격 모드는 구현하지 않음 (D3) |
+| Q3 | **검증 우회 정책**: DXCC 모델링(E2) 시도 후 불가하면 (b) 우회 + 라벨을 기본으로 하고 (c) 정지를 옵션으로 둘 것인가 | (a) → (b) → (c) 순 | [bypass-policy](bypass-policy.md) | (a) → (b) 순서를 정본에 **잠정**으로 적용 (사용자 답 없음, 규칙의 완화이므로 답이 필요하다). 선행 조건의 기계 검사는 **행의 유무와 모양만** 구현됨 (`check_change.sh`, 누가 썼는지와 (a) 의 실현 불가는 확인하지 않음, [status](status.md) §11-D D6). (c) 엄격 모드는 구현하지 않음 (D3) |
 | Q4 | 게이트 2 의 판정 기준: 미발견 형태 분류별 상한으로 바꿀 것인가 (현행 단어 98%) | 예. 구체 상한은 시험 후 정함 | [verification](verification.md) | **열림.** 구현은 보고까지만 하고 상한을 두지 않았다 |
 | Q5 | 참고 5(검증 양방향)를 게이트로 승격할 것인가 | 승격하지 않고 검증 우회 보고의 입력으로 | [verification](verification.md) | 권고대로 적용 (승격하지 않음) |
 | Q7 | `CLAUDE.md` 개정과 그에 따른 **버전 상승**을 허용하는가 | 허용. 아래 §5 목록 | 전체 | 권고대로 적용 (0.28.0) |

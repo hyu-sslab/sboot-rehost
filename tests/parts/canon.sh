@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # tests/parts/canon.sh - 정본·스킬·릴리스 메타데이터: 버전 일치, CHANGELOG 항목, CLAUDE.md 의 새 서술,
 # 스킬에서 6/6 REAL 제거, fixer-secureboot 의 하드웨어 해시 분기, docs/mediatek 링크, make_export.sh.
+# 2차 작업 뒤: 정본·문서가 코드의 동작을 말하는 곳은 코드의 표식과 같이 본다 (canon 2b), start 의 입력 슬롯표와
+# pipeline.js 가 읽는 방식의 일치 (canon 3), 문서가 서로 같은 번호·같은 사실을 말하는지 (canon 5),
+# 키트가 회차처럼 메모리 덤프 환경을 내보내는지 (canon 8), STATIC.md 회전이 검증이 읽는 사실을 잃지 않는지 (canon 8b).
 #
 # check_release.sh 의 로직은 여기서 돌리지 않는다 (smoke.sh 가 가짜 저장소로 양방향 확인한다).
 # 이 시험은 문서가 서로 어긋나지 않는지와, 정본에 넣기로 한 문장이 실제로 들어 있는지를 본다.
@@ -14,6 +17,7 @@ cn_has() {   # cn_has <파일> <고정 문자열> -> yes|no
 cn_main() {
     # smoke.sh 가 이 파일을 source 하므로 변수를 지역으로 둔다 (다른 절의 변수를 덮지 않는다)
     local CN PV MV FIRST DESC MDESC C28 CM EX ST SS FS FU RM CP O2 O5 EMD NDOC MISS WS K0 K1 K2 RUN1 R_NONE RC_NONE R_OK R_BAD RC_BAD R_SKIP H1 H2 sk f b n sc v
+    local PJ SM SU PA CODE_HAS EXPECT_UNIMPL CN_DOC CN_ADD CN_TOTAL
     CN="$ROOT/canon_t"; rm -rf "$CN"; mkdir -p "$CN"
     export PYTHONDONTWRITEBYTECODE=1
 
@@ -134,13 +138,63 @@ chk "§11 선행 조건: STATIC.md 의 hash_engine 행"  "$(cn_has "$CM" '첫 �
 chk "§11 선행 조건: fixer 는 그 행을 쓰지 못한다" "$(cn_has "$CM" '**fixer 는 이 행을 쓰지 못한다**')" "yes"
 chk "§11 (a) 불가는 기계가 판정하지 못한다고 적는다" "$(cn_has "$CM" '기계는 (a) 의 실현 불가를 판정하지 못한다')" "yes"
 chk "§11 선행 조건은 필요 조건이지 충분 조건이 아니다" "$(cn_has "$CM" '필요 조건이지 충분 조건이 아니다')" "yes"
-# 정본이 '기계가 확인한다'고 말하는 것은 코드가 실제로 확인할 때만이다. 코드에 hash_engine 검사가 생기면
-# 이 문장도 고쳐야 한다 (아니면 구현된 검사를 미구현이라 적는 것이다). 아직 없으면 미구현이라고 적어야 한다.
+# 정본이 '기계가 확인한다'고 말하는 것은 코드가 실제로 확인할 때만이다. 코드의 표식은 verify_gates.py 장부 검사의
+# 문제 종류 "hash_engine_row_missing" 이다 (verify 담당이 지목했고 verify_gates.sh 도 같은 문자열을 본다).
+# 표식이 있으면 정본은 구현됐다고 적고 무엇을 확인하고 무엇을 확인하지 않는지 밝혀야 하며, 없으면 미구현이라고 적어야 한다.
 CODE_HAS=no
-grep -qs 'hash_engine' "$S/verify_gates.py" "$S/check_change.sh" && CODE_HAS=yes
+grep -qs '"kind": "hash_engine_row_missing"' "$S/verify_gates.py" && CODE_HAS=yes
 [ "$CODE_HAS" = "yes" ] && EXPECT_UNIMPL=no || EXPECT_UNIMPL=yes
-chk "§11 선행 조건의 기계 검사: 코드에 있으면 '미구현' 이 아니고, 없으면 '미구현' 이다" \
+chk "§11 선행 조건의 기계 검사: 코드에 표식이 있으면 '미구현' 이 아니고, 없으면 '미구현' 이다" \
     "$(cn_has "$CM" '**미구현.** 설계는 `check_change.sh` 가')" "$EXPECT_UNIMPL"
+if [ "$CODE_HAS" = "yes" ]; then
+    chk "check_change.sh 가 그 장부 검사를 실제로 부른다 (표식이 코드에 있어도 호출되지 않으면 검사가 아니다)" \
+        "$(cn_has "$S/check_change.sh" 'verify_gates.py" ledger')" "yes"
+    chk "§11 선행 조건: 문제 종류 이름을 적는다 (hash_engine_row_missing)" "$(cn_has "$CM" 'hash_engine_row_missing')" "yes"
+    chk "§11 선행 조건: 기계가 확인하는 것(행의 유무와 모양)을 적는다" "$(cn_has "$CM" '행의 유무와 모양만 확인한다')" "yes"
+    chk "§11 선행 조건: 근거 칸의 0x 주소를 요구한다고 적는다" "$(cn_has "$CM" '근거 칸에 `0x` 주소')" "yes"
+    chk "§11 선행 조건: 확인하지 않는 것 (누가 썼는지)" "$(cn_has "$CM" '누가 그 행을 썼는지')" "yes"
+    chk "§11 선행 조건: 확인하지 않는 것 ((a) 의 실현 불가)" "$(cn_has "$CM" '(a) 가 정말 불가능했는지')" "yes"
+    chk "§11 선행 조건: 옛 '기계 검사가 구현되기 전에는' 문단이 없다" "$(cn_has "$CM" '기계 검사가 구현되기 전에는 첫 조건도')" "no"
+    chk "§4 check_change.sh 행이 hash_engine 행 검사를 말한다" "$(grep '^| `check_change.sh` |' "$CM" | grep -c 'hash_engine')" "1"
+fi
+# 주소 창 표(참고 지표)도 같은 방식: 코드에 보고 함수가 있으면 정본이 그것을 보고라고만 적는다 (게이트가 아니다)
+if grep -qs 'def address_windows_report' "$S/verify_gates.py"; then
+    chk "§11 주소 창 표: 코드에 보고가 있고 정본이 말한다 (address_windows)" "$(cn_has "$CM" '`address_windows`')" "yes"
+    chk "§11 주소 창 표: 보고만 하고 판정은 바뀌지 않는다고 적는다" "$(cn_has "$CM" '판정과 게이트 수는 바뀌지 않는다')" "yes"
+fi
+
+# =============================================================================
+hdr "canon 2b. 정본이 코드의 동작을 말하는 곳: 코드의 표식과 정본의 문장을 같이 본다"
+
+# 정본이 "한다"고 쓴 것이 코드에 없으면 문서가 코드를 앞서 나간 것이고, 코드에 있는데 정본이 말하지 않으면
+# 규칙이 코드와 어긋난 것이다. 한쪽만 바뀌면 이 시험이 알려 준다.
+cn_code_doc() {   # cn_code_doc <설명> <코드 파일> <코드 고정 문자열> <문서 파일> <문서 고정 문자열>
+    chk "$1: 코드에 있다" "$(cn_has "$2" "$3")" "yes"
+    chk "$1: 문서가 말한다" "$(cn_has "$4" "$5")" "yes"
+}
+PJ="$REPO/workflows/pipeline.js"
+cn_code_doc "K2 계획의 영역을 QEMU 환경으로 내보낸다 (REHOST_MEMDUMP_REGION)" "$S/run_full.sh" 'export REHOST_MEMDUMP_REGION=' "$CM" '`REHOST_MEMDUMP_REGION=<base>:<size>`'
+cn_code_doc "K2 계획이 없으면 변수를 설정하지 않고 옛 값을 지운다" "$S/run_full.sh" 'unset REHOST_MEMDUMP_REGION' "$CM" '호출자의 환경에 남은 값도 지운다'
+cn_code_doc "K3 관측 문서에 kernel_log (경로 또는 null)" "$S/run_round.sh" '"kernel_log": path_or_none' "$CM" '`kernel_log` 와 `host_log`'
+cn_code_doc "K3 관측 문서에 host_log (경로 또는 null)" "$S/run_round.sh" '"host_log": path_or_none' "$CM" '`07_logs/host_N.txt` 의 경로'
+cn_code_doc "K4 호스트 줄은 채널과 무관하게 매 회차 나눈다" "$S/run_full.sh" 'CHAN_ARGS=(--host-log "$HOSTF")' "$CM" '회차가 호스트 줄을 냈으면 계획과 무관하게 항상 쓴다'
+cn_code_doc "K5 작업 폴더의 kernel_task_regex.txt 를 읽는다" "$S/run_full.sh" 'TASK_RX_FILE="$WORKDIR/kernel_task_regex.txt"' "$CM" '`kernel_task_regex.txt` 를 쓰고'
+cn_code_doc "K1 stage_map.py --detect-arch" "$S/stage_map.py" '--detect-arch' "$CM" '`--detect-arch <경로>`'
+cn_code_doc "K8 파이프라인이 커널 자산을 적재한다" "$PJ" 'function stageAssetsCmd()' "$CM" '파이프라인이 Analyze 앞에서 부른다'
+cn_code_doc "K8 파이프라인이 extract_boot_assets.sh 를 부른다" "$PJ" 'scripts/extract_boot_assets.sh' "$CM" '`extract_boot_assets.sh` 로 `fw/` 에 적재하고'
+cn_code_doc "init 의 sudo 사전 점검은 종료코드 7" "$S/setup_env.sh" 'exit 7' "$CM" '종료코드 **7**'
+cn_code_doc "BLOCKED_KO 를 세우는 코드 (분석가의 storage_driver)" "$PJ" "blockers.push(['BLOCKED_KO'," "$CM" '`storage_driver.form=absent`'
+cn_code_doc "재개 때 회차 번호를 이어 매긴다" "$PJ" 'function roundBaseCmd()' "$CM" '**이번 실행이 도는 회차만** 센다'
+cn_code_doc "매체 종류의 근거가 없으면 warning_medium" "$S/build_lu.py" 'warning_medium' "$CM" '`warning_medium`'
+cn_code_doc "커맨드라인은 계획이 이름 붙인 파티션에 (cmdline_partition)" "$S/build_lu.py" 'manifest.cmdline_partition' "$CM" '`cmdline_partition`'
+cn_code_doc "파이프라인은 arch 입력을 따르고 unknown 이면 도출한다" "$PJ" "archInput !== 'unknown'" "$CM" '`unknown` 이면 파이프라인이 다시 묻는다'
+# 정본의 §10 이 BLOCKED_ASSET 을 "적재한 뒤에도" 로 쓰려면 코드가 그 문구로 선다
+chk "BLOCKED_ASSET 의 정지 문구가 적재 결과를 싣는다 (정본: 적재한 뒤에도 없을 때만)" "$(cn_has "$PJ" '적재한 뒤에도 없습니다')" "yes"
+chk "정본 §10: BLOCKED_ASSET 은 적재한 뒤에도 없을 때" "$(cn_has "$CM" '적재한 **뒤에도** 커널 자산 없음')" "yes"
+chk "정본 §10: super 만 못 푼 경우(종료코드 4)는 정지가 아니다" "$(cn_has "$CM" '스크립트 종료코드 4')" "yes"
+chk "정본: INPUT.md 슬롯표를 start 가 쓴다 (§15)" "$(cn_has "$CM" 'start 가 씀: model · build · target · bootloader_path · has_super')" "yes"
+chk "정본: .active 를 start 가 쓴다 (§15)" "$(cn_has "$CM" 'start 가 지금 진행하는 워크스페이스로 씀')" "yes"
+chk "정본 §3: 커맨드라인은 PARAM 파티션이라고 못박지 않는다" "$(cn_has "$CM" '`build_lu.py` 가 PARAM')" "no"
 
 # =============================================================================
 hdr "canon 3. 스킬: 6/6 REAL 제거, 새 완료 조건"
@@ -174,17 +228,49 @@ chk "start: 계열 판별 근거를 INPUT.md·STATIC.md 에" "$(cn_has "$SS" 'so
 chk "start: family_kit.py"                   "$(cn_has "$SS" 'family_kit.py')" "yes"
 chk "start: 옛 BLOCKED_ARCH 서술이 없다"     "$(cn_has "$SS" '현재 arm32')" "no"
 chk "start: 검증 우회 병기 문구"             "$(cn_has "$SS" 'verify_ok: reached_bypassed')" "yes"
-# arch 는 입력이 아니라 도출값이다. 규칙 없이 파이프라인에 넘기면 기본값(arm64)이 AArch32 이미지를 오류 없이
-# AArch64 exec 스테이지로 읽는다 (리뷰 지적).
+# arch 는 기본값이 아니라 도출값이다 (리뷰 지적: 규칙 없이 파이프라인에 넘기면 기본값 arm64 가 AArch32 이미지를
+# 오류 없이 AArch64 exec 스테이지로 읽는다). 2차 작업 뒤의 계약: start 가 첫 컨테이너로 --detect-arch 를 돌려
+# INPUT.md 에 근거와 함께 적고 그 값(arm32|arm64|unknown)을 넘긴다. unknown 은 기본값으로 대신하지 않고 파이프라인이 다시 묻는다.
 PA=$(awk '/^pipeline\.js\(\{/{f=1} f{print} f && /^\}\)/{exit}' "$SS")
-chk "start: pipeline 인자 블록을 찾았다"            "$(printf '%s\n' "$PA" | grep -c 'bootloader_path')" "1"
-chk "start: pipeline 인자 목록에 arch 가 없다"       "$(printf '%s\n' "$PA" | grep -cw 'arch')" "0"
-chk "start: arch 는 넘기지 않는다고 적는다"          "$(cn_has "$SS" '**`arch` 는 넘기지 않는다.**')" "yes"
-chk "start: arch 는 입력이 아니라 도출값"            "$(cn_has "$SS" '아키텍처는 입력이 아니라 **도출값**이다')" "yes"
-chk "start: 두 해석으로 읽고 시그니처가 확인되는 쪽" "$(cn_has "$SS" '두 해석으로 읽고')" "yes"
-chk "start: 기본값(arm64)으로 대신하지 않는다"       "$(cn_has "$SS" '기본값(arm64)으로 대신하지 않는다')" "yes"
-chk "start: 덮어쓸 때는 decision 에 남긴다"          "$(cn_has "$SS" "'arm64'|'arm32'\` 를 명시하고, 그 사실과 이유를 \`journal.sh decision\` 에 남긴다")" "yes"
+chk "start: pipeline 인자 블록을 찾았다"                "$(printf '%s\n' "$PA" | grep -c 'bootloader_path')" "1"
+chk "start: pipeline 인자에 arch 가 있다 (INPUT.md 슬롯 그대로)" "$(printf '%s\n' "$PA" | grep -cE '^ +arch,')" "1"
+chk "start: pipeline 인자에 has_super 가 있다 (INPUT.md 슬롯 그대로)" "$(printf '%s\n' "$PA" | grep -cE '^ +has_super,')" "1"
+chk "start: pipeline 인자에 bl_surface 를 항상 넘기지 않는다" "$(printf '%s\n' "$PA" | grep -cw 'bl_surface')" "0"
+chk "start: arch 는 기본값이 아니라 INPUT.md 에 기록한 도출값"  "$(cn_has "$SS" '**`arch` 는 INPUT.md 에 기록한 도출값을 그대로 넘긴다.**')" "yes"
+chk "start: 아키텍처는 입력이 아니라 도출값"             "$(cn_has "$SS" '입력이 아니라 **도출값**이다')" "yes"
+chk "start: 첫 컨테이너로 --detect-arch 를 돌린다"        "$(cn_has "$SS" 'stage_map.py --detect-arch <bootloader_path>')" "yes"
+chk "start: unknown 은 정직한 답이고 기본값으로 대신하지 않는다" "$(cn_has "$SS" '**`unknown` 은 정직한 답이고 기본값으로 대신하지 않는다**')" "yes"
+chk "start: 기본값(arm64)으로 대신하지 않는다"            "$(cn_has "$SS" '기본값(arm64)으로 대신하지 않는다')" "yes"
+chk "start: 옛 'arch 는 넘기지 않는다' 서술이 없다"        "$(cn_has "$SS" '**`arch` 는 넘기지 않는다.**')" "no"
+chk "start: 옛 '두 해석으로 읽고' 서술이 없다 (컨테이너는 --detect-arch)" "$(cn_has "$SS" '두 해석으로 읽고')" "no"
+chk "start: 재개에서 사람이 arch 를 고치는 길 (INPUT.md 의 arch)" "$(cn_has "$SS" 'INPUT.md 의 `arch` 를 고치고')" "yes"
 chk "start: 하드웨어 해시 예외는 잠정"               "$(cn_has "$SS" '사용자가 아직 승인하지 않은 잠정 예외다')" "yes"
+# 코드가 그렇게 읽는다: 파이프라인은 arch 입력 'unknown' 을 도출로 보내고 has_super 는 args 에서만 읽는다
+chk "pipeline.js: arch 입력 unknown 은 도출 (start 의 서술과 맞는다)" "$(cn_has "$PJ" "archInput !== 'unknown'")" "yes"
+chk "pipeline.js: has_super 는 args.has_super === true 로만 읽는다" "$(cn_has "$PJ" 'const hasSuper = args?.has_super === true')" "yes"
+chk "pipeline.js: 분석가의 답 스키마에 has_super 가 없다 (start 가 되읽지 않는다고 적은 근거)" "$(awk '/^const ANALYST_SCHEMA/{f=1} f{print} f && /^}/{exit}' "$PJ" | grep -c 'has_super')" "0"
+chk "start: has_super 는 파이프라인이 되읽지 않는다고 적는다" "$(cn_has "$SS" '**`has_super` 는 파이프라인이 되읽지 않는다.**')" "yes"
+# INPUT.md 슬롯표: start 가 쓰는 슬롯과 출처, status · export 가 읽는 슬롯이 같다
+for sl in model build target bootloader_path has_super arch arch_basis bl_surface soc_family soc_family_evidence; do
+    chk "start: INPUT.md 슬롯표에 $sl" "$(cn_has "$SS" "| \`$sl\` |")" "yes"
+done
+chk "start: 슬롯의 값마다 출처가 있고 없으면 unknown"      "$(cn_has "$SS" '값마다 출처가 있고, 출처가 없으면 `unknown`')" "yes"
+chk "start: 재개에서는 INPUT.md 값을 덮어쓰지 않는다"     "$(cn_has "$SS" '재개(이미 있는 워크스페이스)에서는')" "yes"
+chk "start: .active 를 쓴다"                              "$(cn_has "$SS" '`<WORKROOT>/.active` 에 지금 진행하는 워크스페이스 id')" "yes"
+chk "start: 커널 자산은 사용자에게 꺼내라고 하지 않는다 (파이프라인이 적재)" "$(cn_has "$SS" '사용자에게 그 스크립트를 부르라고 하지 않는다')" "yes"
+chk "start: 커맨드라인은 계획이 이름 붙인 파티션에"       "$(cn_has "$SS" '계획이 이름 붙인 파티션에 UART 조합을 기록')" "yes"
+chk "start: 옛 'PARAM 파티션에 UART 조합을 기록한다' 가 없다" "$(cn_has "$SS" '**PARAM 파티션에 UART 조합을 기록**한다')" "no"
+chk "start: 재개의 회차 번호 서술 (이어서 매긴다)"          "$(cn_has "$SS" '재개하면 회차 번호는 마지막 번호 다음부터 이어진다')" "yes"
+SU="$REPO/skills/status/SKILL.md"
+chk "status: 슬롯이 없으면 PROGRESS.md 머리말로 대신하고 표시한다" "$(cn_has "$SU" 'PROGRESS.md` 머리말의 `목표 등급` 으로 대신하고')" "yes"
+chk "status: .active 는 start 가 쓴다"                    "$(cn_has "$SU" '`start` 가 쓴다. 없으면 active 표시를 하지 않는다')" "yes"
+chk "export: 슬롯이 없으면 PROGRESS.md 머리말, 그것도 없으면 추측하지 않는다" "$(cn_has "$EX" '목표 등급을 알 수 없다')" "yes"
+chk "export: 머신 이름 규칙 (파이프라인의 <slug>-full)"    "$(cn_has "$EX" '`<slug>-full`')" "yes"
+chk "pipeline.js: 머신 이름은 <slug>-full (export 의 서술과 맞는다)" "$(cn_has "$PJ" 'const machine = `${slug}-full`')" "yes"
+chk "export: 키트가 REHOST_MEMDUMP_REGION 과 kernel_task_regex.txt 를 가져간다고 적는다" "$(cn_has "$EX" 'REHOST_MEMDUMP_REGION=<base>:<size>')" "yes"
+chk "make_export.sh 가 REHOST_MEMDUMP_REGION 을 내보낸다 (export 서술의 코드 쪽)" "$(cn_has "$S/make_export.sh" 'export REHOST_MEMDUMP_REGION=')" "yes"
+chk "make_export.sh 가 kernel_task_regex.txt 를 키트에 넣는다" "$(cn_has "$S/make_export.sh" 'kernel_task_regex.txt')" "yes"
+chk "export: 호출 예에 MACHINE=<INPUT machine name> 이 없다 (INPUT.md 에는 그 슬롯이 없다)" "$(cn_has "$EX" 'MACHINE=<INPUT machine name>')" "no"
 # smoke.sh 가 걸어 둔 조건 (start 에 '리셋 PC', pipeline.js 를 언급하는 스킬은 하나)
 chk "start: 실행 범위('리셋 PC')가 남아 있다" "$(cn_has "$SS" '리셋 PC')" "yes"
 chk "pipeline.js 를 부르는 스킬은 하나"       "$(grep -l 'pipeline.js' "$REPO"/skills/*/SKILL.md | wc -l | tr -d ' ')" "1"
@@ -318,7 +404,7 @@ chk "status.md §10·§11 이 적은 파일이 실제로 있다" "$(python3 "$CN
 
 # Q3 은 사용자가 답하지 않았다. 문서가 그것을 감추지 않는다 (D2), 미구현 조건을 열린 항목으로 둔다 (D6)
 chk "status.md D2 가 사용자 답이 없다고 적는다" "$(grep '^| D2 |' "$REPO/docs/mediatek/status.md" | grep -c '사용자가 명시적으로 답한 기록이 없다')" "1"
-chk "status.md D6: 하드웨어 해시 예외의 선행 조건은 기계가 확인하지 않는다" "$(grep -c '^| D6 |' "$REPO/docs/mediatek/status.md")" "1"
+chk "status.md D6: 하드웨어 해시 예외의 선행 조건 (일부만 기계가 확인한다)" "$(grep -c '^| D6 |' "$REPO/docs/mediatek/status.md")" "1"
 chk "roadmap Q3 행이 잠정이라고 적는다" "$(grep '^| Q3 |' "$REPO/docs/mediatek/roadmap.md" | grep -c '잠정')" "1"
 # 문서 사이의 단일 출처: 구현 현황 표는 status.md 에만 있다 (다른 설계 문서는 status 를 가리킨다)
 chk "roadmap 이 status 를 가리킨다"           "$(cn_has "$REPO/docs/mediatek/roadmap.md" '[status](status.md)')" "yes"
@@ -326,6 +412,67 @@ chk "status.md 에 '구현 현황' 절이 있다"       "$(grep -c '^## 10\. 구
 chk "status.md 에 '미결' 절이 있다"           "$(grep -c '^## 11\. 미결' "$REPO/docs/mediatek/status.md")" "1"
 chk "status.md 가 정본의 배선 의존을 밝힌다"   "$(cn_has "$REPO/docs/mediatek/status.md" '정본(`CLAUDE.md`)이 규칙으로 서술하는 동작')" "yes"
 chk "status.md 의 시험 수 자리표시자가 남지 않았다" "$(cn_has "$REPO/docs/mediatek/status.md" '__CANON_COUNT__')" "no"
+SM="$REPO/docs/mediatek/status.md"
+# 코드가 선행 조건을 확인하면(표식), 설계 문서도 그렇게 적는다: D6 은 확인하는 것과 하지 않는 것을 같이 적고, roadmap Q3 은 미구현이라 적지 않는다
+if grep -qs '"kind": "hash_engine_row_missing"' "$S/verify_gates.py"; then
+    chk "status.md D6: 구현된 검사의 이름(hash_engine_row_missing)을 적는다" "$(grep '^| D6 |' "$SM" | grep -c 'hash_engine_row_missing')" "1"
+    chk "status.md D6: 확인하지 않는 것 (누가 썼는지)을 열린 항목으로 둔다" "$(grep '^| D6 |' "$SM" | grep -c '행을 누가 썼는지')" "1"
+    chk "status.md D6: 옛 '기계가 확인하지 않는다' 문장이 없다" "$(grep '^| D6 |' "$SM" | grep -c '기계가 확인하지 않는다')" "0"
+    chk "roadmap Q3: 선행 조건의 기계 검사를 '미구현' 이라 적지 않는다" "$(grep '^| Q3 |' "$REPO/docs/mediatek/roadmap.md" | grep -c '미구현')" "0"
+    chk "CHANGELOG 0.28.0: '기계 검사는 아직 없다' 가 없다" "$(printf '%s\n' "$C28" | grep -c '기계 검사는 아직 없다')" "0"
+    chk "README: '기계 검사는 아직 없다' 가 없다" "$(cn_has "$RM" '기계 검사는 아직 없다')" "no"
+    chk "bypass-policy: check_change.sh 행이 hash_engine 행 검사를 말한다" "$(grep -c 'hash_engine_row_missing' "$REPO/docs/mediatek/bypass-policy.md")" "1"
+    chk "verification: hash_engine 행 검사를 적는다" "$(grep -c 'hash_engine_row_missing' "$REPO/docs/mediatek/verification.md")" "1"
+fi
+chk "status.md: 열린 결정 D7 (링 용량 없는 영역)이 있다" "$(grep -c '^| D7 |' "$SM")" "1"
+chk "status.md: 2차 작업 표가 있다" "$(grep -c '^### 10-2\. 2차 작업' "$SM")" "1"
+chk "status.md: 전체 smoke 를 최종 점검에서 끝까지 돌렸다고 적는다 (돌리지 않았다는 옛 서술이 없다)" "$(cn_has "$SM" '**전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다')/$(cn_has "$SM" '2차 작업 뒤에 돌리지 않았다')" "yes/no"
+chk "CHANGELOG 0.28.0: 2차 작업 절" "$(printf '%s\n' "$C28" | grep -c '^### 2차 작업')" "1"
+chk "CHANGELOG 0.28.0: 'start 의 도출이 이 개정에 없다' 는 옛 서술이 없다" "$(printf '%s\n' "$C28" | grep -c '이 개정에 들어 있지 않다')" "0"
+chk "CHANGELOG 0.28.0: 전체 smoke 를 최종 점검에서 끝까지 돌렸다고 적고 옛 서술은 없다" "$(printf '%s\n' "$C28" | grep -c '전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다')/$(printf '%s\n' "$C28" | grep -c '2차 작업 뒤에 돌리지 않았다')" "1/0"
+chk "README: 전체 smoke 를 최종 점검에서 돌렸다고 적고 옛 서술은 없다" "$(cn_has "$RM" '전체 `tests/smoke.sh` 를 끝까지 돌려')/$(cn_has "$RM" '2차 작업 뒤에 돌리지 않았다')" "yes/no"
+chk "버전은 올리지 않았다 (0.28.0 미배포): CHANGELOG 의 두 번째 항목은 0.27.0" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 2p | awk '{print $2}')" "0.27.0"
+
+# 설계 폴더의 진행 가이드(docs/mediatek/runbook.md)는 플러그인에 들어가는 본문(knowledge/runbook_mediatek.md)과 같은 단계 번호와
+# 같은 칸을 말한다 (설계 시점에는 S4·S5, S8·S9 를 다르게 나눴다). 제목의 백틱 안 토큰(칸 이름)을 단계별로 비교한다.
+cat > "$CN/steps.py" <<'PY'
+import re, sys
+def steps(path):
+    out = []
+    for line in open(path, encoding="utf-8"):
+        m = re.match(r"^### (S\d+)\.(.*)$", line.rstrip("\n"))
+        if m:
+            out.append("%s:%s" % (m.group(1), ",".join(re.findall(r"`([^`]+)`", m.group(2)))))
+    return out
+a = steps(sys.argv[1]); b = steps(sys.argv[2])
+print("OK" if a and a == b else "DIFF design=%s shipped=%s" % (a, b))
+PY
+chk "docs/mediatek/runbook.md 의 단계와 칸이 knowledge/runbook_mediatek.md 와 같다" \
+    "$(python3 "$CN/steps.py" "$REPO/docs/mediatek/runbook.md" "$REPO/knowledge/runbook_mediatek.md")" "OK"
+chk "runbook(설계): RESUME.md 가 가이드의 단계를 적는다는 옛 서술이 없다" "$(cn_has "$REPO/docs/mediatek/runbook.md" '이 가이드의 어느 단계에서 멈췄는지**를 적는다')" "no"
+chk "runbook(설계): RESUME.md 는 단계를 적지 않는다고 적는다 (make_resume.py 에 그 필드가 없다)" "$(cn_has "$REPO/docs/mediatek/runbook.md" '이 가이드의 어느 단계인지는 적지 않는다')" "yes"
+chk "make_resume.py 에 진행 가이드 단계 필드가 없다" "$(grep -ciE 'runbook|진행 가이드' "$S/make_resume.py")" "0"
+chk "runbook(설계): 조기 종료는 선택이고 기본 꺼짐" "$(cn_has "$REPO/docs/mediatek/runbook.md" '선택이고 기본은 꺼져 있다')" "yes"
+chk "runbook(설계): 이 가이드를 루프가 끝까지 따라 돈 적이 없다" "$(cn_has "$REPO/docs/mediatek/runbook.md" '에이전트 루프가 실제 펌웨어에서 끝까지 따라 돈 적은 없다')" "yes"
+chk "boot-medium: runbook 단계 참조가 S5 (매체)" "$(cn_has "$REPO/docs/mediatek/boot-medium.md" '[runbook](runbook.md) S5')" "yes"
+chk "boot-medium: 옛 S4 참조가 없다" "$(cn_has "$REPO/docs/mediatek/boot-medium.md" '[runbook](runbook.md) S4')" "no"
+chk "roadmap: F3 은 가이드 S8 · S9" "$(grep -c '^| \*\*F3\*\* .*가이드 S8 · S9' "$REPO/docs/mediatek/roadmap.md")" "1"
+chk "goals-observation: 태스크 형식은 kernel_task_regex.txt (환경변수는 덮어쓰기)" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '작업 폴더의 `kernel_task_regex.txt`')" "yes"
+chk "goals-observation: 옛 'KERNEL_TASK_REGEX 로 바꾼다' 가 없다" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '`KERNEL_TASK_REGEX` 로 바꾼다')" "no"
+chk "goals-observation: 계획의 필수 키는 region_base · region_size (console_size 는 선택)" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '**`console_size`(링 용량)는 선택이다:**')" "yes"
+chk "goals-observation: 옛 '셋 다 도출된 때만' 이 없다" "$(cn_has "$REPO/docs/mediatek/goals-observation.md" '**셋 다 도출된 때만**')" "no"
+chk "status.md: 옛 'KERNEL_TASK_REGEX 로 바꿀 수 있다' 가 없다" "$(cn_has "$SM" '(`KERNEL_TASK_REGEX` 로 바꿀 수 있다)')" "no"
+chk "init-clean: setup_env.sh 종료코드 7" "$(cn_has "$REPO/docs/mediatek/init-clean.md" '**종료코드 7(`BLOCKED_ENV`)은 sudo 사전 점검이다:**')" "yes"
+chk "boot-medium: warning_medium 와 커맨드라인 파티션 순서" "$(grep -c 'warning_medium\|cmdline_partition' "$REPO/docs/mediatek/boot-medium.md")" "2"
+chk "boot-medium: 옛 'param 파티션을 가리키는 매니페스트가 있을 때만' 이 없다" "$(cn_has "$REPO/docs/mediatek/boot-medium.md" '`cmdline_plan.json` 은 `param` 파티션을 가리키는 매니페스트가 있을 때만 기록된다')" "no"
+chk "onboarding 03: 커맨드라인은 PARAM 파티션에 라는 옛 제목이 없다" "$(cn_has "$REPO/docs/onboarding/03-boot-medium.md" '### 커맨드라인은 PARAM 파티션에')" "no"
+chk "stage-map(설계): --detect-arch 행" "$(cn_has "$REPO/docs/mediatek/stage-map.md" '| `--detect-arch <경로>` |')" "yes"
+chk "components: --detect-arch" "$(cn_has "$CP" '`--detect-arch <경로>`')" "yes"
+chk "components: 커널 자산 적재는 파이프라인이" "$(cn_has "$CP" '**파이프라인이 F2 이상에서 Analyze 앞에 부른다.**')" "yes"
+chk "components: 주소 창 표 (참고 8)" "$(grep -c '^| 8 | 참고 | 주소 창 표' "$CP")" "1"
+chk "components: INPUT.md 슬롯표를 start 가 쓴다" "$(cn_has "$CP" '입력 슬롯표 (`start` 가 쓴다')" "yes"
+chk "코드: 참고 8 (주소 창 표) 이 verify.py 에 있다" "$(cn_has "$S/verify.py" 'address_windows')" "yes"
+
 
 # =============================================================================
 hdr "canon 6. make_export.sh: 매체 전달, 펌웨어 없는 키트, 계열 패치 세트"
@@ -501,8 +648,312 @@ chk "키트: 돌릴 때 RUN_TIMEOUT_S 로 덮으면 하니스가 그 한도를 �
 chk "키트: 한도에서 끊긴다 (30초 사는 QEMU 가 20초 안에 끝남)" "$([ "$ELAPSED" -lt 20 ] && echo yes || echo no)" "yes"
 unset RECQ_OUT
 
+# =============================================================================
+hdr "canon 8. 키트의 메모리 덤프 환경: REHOST_MEMDUMP_REGION · kernel_task_regex.txt"
+
+# 회차(run_full.sh)는 계획의 영역을 QEMU 환경으로 내보내고(머신의 쓰기 보호) 작업 폴더의 kernel_task_regex.txt 를 스캔에
+# 넘긴다. 키트의 run.sh 도 같아야 한다: 같은 워크스페이스로 키트를 만들어, QEMU 가 받은 환경을 직접 찍는다.
+local EQ KE KR1 KR2 KR3 KR4 KR5 NW NK RGX
+EQ="$CN/envq"
+cat > "$EQ" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "fake qemu"; exit 0; fi
+echo "ENVQ REGION=${REHOST_MEMDUMP_REGION:-UNSET} TASKRX=${KERNEL_TASK_REGEX:-UNSET}"
+EOF
+chmod +x "$EQ"
+RGX='\[[0-9]+:([A-Za-z0-9_]+)\]'
+printf '\n%s\n' "$RGX" > "$CN/ws/kernel_task_regex.txt"        # 첫 줄은 비어 있다: 첫 비어 있지 않은 줄을 쓴다
+KE="$CN/kit_env"
+WS="$CN/ws" DEST="$KE" QEMU="$EQ" MACHINE=mt_synth SURFACE=none FAMILY=mediatek bash "$S/make_export.sh" >"$CN/mke.log" 2>&1
+chk "환경 키트: 종료코드 0" "$?" "0"
+chk "환경 키트: kernel_task_regex.txt 를 키트에 넣는다" "$([ -f "$KE/scripts/kernel_task_regex.txt" ] && echo yes || echo no)" "yes"
+# (a) 계획이 있으면 영역을 내보낸다. 호출자 환경의 옛 값은 계획이 이긴다. 태스크 형식은 파일에서
+KR1=$(cd "$KE" && REHOST_MEMDUMP_REGION=stale KERNEL_TASK_REGEX= perl -e 'alarm 60; exec @ARGV' bash run.sh 2>&1)
+chk "환경 키트: 계획의 영역을 <base>:<size> 로 내보낸다 (옛 환경값이 아니라 계획의 값)" \
+    "$(printf '%s\n' "$KR1" | grep -cF 'ENVQ REGION=0x50100000:0x4000 ')" "1"
+chk "환경 키트: kernel_task_regex.txt 의 첫 비어 있지 않은 줄을 KERNEL_TASK_REGEX 로" \
+    "$(printf '%s\n' "$KR1" | grep -cF "ENVQ REGION=0x50100000:0x4000 TASKRX=$RGX")" "1"
+# (b) 명시한 KERNEL_TASK_REGEX 가 파일보다 이긴다
+KR2=$(cd "$KE" && KERNEL_TASK_REGEX='X(y)' perl -e 'alarm 60; exec @ARGV' bash run.sh 2>&1)
+chk "환경 키트: 환경에 명시한 KERNEL_TASK_REGEX 가 파일보다 이긴다" "$(printf '%s\n' "$KR2" | grep -cF 'TASKRX=X(y)')" "1"
+# (c) 올바른 정규식이 아니면 쓰지 않고 알린다 (기본 형식으로 판정)
+printf '%s\n' '([' > "$KE/scripts/kernel_task_regex.txt"
+KR3=$(cd "$KE" && KERNEL_TASK_REGEX= perl -e 'alarm 60; exec @ARGV' bash run.sh 2>&1)
+chk "환경 키트: 올바르지 않은 정규식은 내보내지 않는다" "$(printf '%s\n' "$KR3" | grep -cF 'TASKRX=UNSET')" "1"
+chk "환경 키트: 올바르지 않은 정규식은 알린다" "$(printf '%s\n' "$KR3" | grep -c '경고: kernel_task_regex.txt')" "1"
+chk "환경 키트: 정규식이 틀려도 영역은 내보낸다" "$(printf '%s\n' "$KR3" | grep -cF 'REGION=0x50100000:0x4000 ')" "1"
+# (d) 파일이 없으면 기본 형식 (변수를 설정하지 않는다)
+rm -f "$KE/scripts/kernel_task_regex.txt"
+KR4=$(cd "$KE" && KERNEL_TASK_REGEX= perl -e 'alarm 60; exec @ARGV' bash run.sh 2>&1)
+chk "환경 키트: 형식 파일이 없으면 KERNEL_TASK_REGEX 를 설정하지 않는다" "$(printf '%s\n' "$KR4" | grep -cF 'TASKRX=UNSET')" "1"
+# (e) 계획이 없는 키트는 영역을 설정하지 않고 호출자 환경의 옛 값도 지운다 (run_full.sh 와 같다)
+NW=$(cn_mkws env_noplan 'int x;')
+NK="$CN/kit_env_noplan"
+WS="$NW" DEST="$NK" QEMU="$EQ" MACHINE=mt_synth SURFACE=none bash "$S/make_export.sh" >"$CN/mkn.log" 2>&1
+KR5=$(cd "$NK" && REHOST_MEMDUMP_REGION=stale perl -e 'alarm 60; exec @ARGV' bash run.sh 2>&1)
+chk "환경 키트(계획 없음): 영역을 설정하지 않고 옛 환경값도 지운다" "$(printf '%s\n' "$KR5" | grep -cF 'ENVQ REGION=UNSET ')" "1"
+chk "환경 키트(계획 없음): 형식 파일도 없다" "$([ -f "$NK/scripts/kernel_task_regex.txt" ] && echo yes || echo no)" "no"
+# 회차 쪽도 같은 값을 만든다: 같은 계획에서 run_full.sh 가 쓰는 도구(memdump_observe.py region)가 키트와 같은 문자열
+chk "회차와 키트가 같은 도구로 같은 영역 문자열을 만든다 (memdump_observe.py region)" \
+    "$(python3 "$S/memdump_observe.py" region "$CN/ws/memdump_plan.json")" "0x50100000:0x4000"
+rm -f "$CN/ws/kernel_task_regex.txt"
+
 # 키트는 이 시험이 만든 폴더 안에만 생긴다 (저장소에 남기지 않는다)
 chk "저장소에 rehost_exports 가 생기지 않았다" "$([ -e "$REPO/rehost_exports" ] && echo yes || echo no)" "no"
+
+# =============================================================================
+hdr "canon 8b. STATIC.md 회전은 검증이 읽는 사실(hash_engine 행 · 주소 창 표)을 잃지 않는다"
+
+# static_rotate.py 는 오래된 `### round N` 하위 절을 보관 파일로 옮기면서 담당 열이 있는 정지점 행만 본문 표로
+# 올린다. 그런데 해시 계산 위치를 묻는 에스컬레이션은 정지점 행이 아니라 `hash_engine` 행 하나를 그 하위 절에 쓰고
+# (진행 가이드 · 분석가 14d), 주소 창 표도 같은 곳에 쓸 수 있다. 둘 다 verify_gates.py 가 STATIC.md 전체에서 읽는 사실이라,
+# 회전이 그것을 보관 파일로 보내면 hash_engine_state 가 hardware 에서 absent 로 바뀌고 다음 표지 F 해시 우회가
+# "해시가 하드웨어 엔진에서 계산된다는 행이 없습니다" 로 반려된다. 이 절은 합성 STATIC.md 로 회전 전후에 검증이 읽는 것이
+# 같은지 본다 (값은 전부 합성이고 어느 펌웨어의 것도 아니다).
+local ROT
+cn_rot() { printf '%s\n' "$ROT" | sed -n "s/^$1=//p"; }
+cat > "$CN/rot.py" <<'PYEOF'
+"""rot.py <scripts_dir> <outdir> - static_rotate.py on synthetic STATIC.md records.
+
+Prints key=value lines. What it asks: does a rotation change what verify_gates.py reads from
+STATIC.md (the hash_engine state, the address-window tables) or what derived_facts.py reads
+(the stop-point rows)? The records are synthetic; nothing here is a firmware value."""
+import json
+import os
+import subprocess
+import sys
+
+S, OUT = sys.argv[1], sys.argv[2]
+sys.path.insert(0, S)
+import derived_facts as df   # noqa: E402
+import verify_gates as vg    # noqa: E402
+
+HEAD = ("# 정적 도출\n\n## 도출된 정지점\n\n"
+        "| 시그니처 | 관측 | 메커니즘 (근거) | 담당 fixer | 시도할 변경 |\n|---|---|---|---|---|\n"
+        "| `main_row` | 관측 | 근거 | `fixer-bootflow` | 변경 |\n")
+HASH_ROW = "| hash_engine | hardware | digest 함수 0x1234, SMC id 0x82000001 |\n"
+HASH_SOFT = "| hash_engine | software | 압축 라운드가 함수 0x4010 안에 있다 |\n"
+HASH_LINE = "hash_engine: hardware (evidence: SMC id 0x82000001)\n"
+WINDOWS = ("#### address windows\n\n"
+           "| base | size | name | source | model | phase | kind | evidence | bypass | security_effect |\n"
+           "|---|---|---|---|---|---|---|---|---|---|\n"
+           "| 0x10000000 | 0x1000 | win_a | derived | stub | boot | read | 0x1234 | 3 | false |\n"
+           "| 0x10001000 | 0x1000 | win_b | derived | stub | boot | read | 0x1238 | 4 | |\n")
+
+
+def sub(n, body=""):
+    prose = "".join("근거 문장 %d %d\n" % (n, i) for i in range(60))
+    return "\n### round %d 재도출\n\n%s%s" % (n, prose, body)
+
+
+def stop_row(name, fixer):
+    return "| `%s` | 관측 | 근거 | `%s` | 변경 |\n" % (name, fixer)
+
+
+def workdir(name, text):
+    wd = os.path.join(OUT, name)
+    os.makedirs(wd, exist_ok=True)
+    with open(os.path.join(wd, "STATIC.md"), "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return wd
+
+
+def probe(wd):
+    path = os.path.join(wd, "STATIC.md")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    st = vg.hash_engine_state(wd)
+    tables = vg.address_window_tables(text)
+    return {"hash": [st["status"], st["value"], st["evidence"], st["conflict"], st["rows"]],
+            "tables": len(tables), "windows": sum(len(t["rows"]) for t in tables),
+            "stop": [r["signature"] for r in df.parse_table(path)]}
+
+
+def rotate(wd):
+    proc = subprocess.run([sys.executable, os.path.join(S, "static_rotate.py"), wd,
+                           "--keep", "1", "--max-bytes", "2000"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        return {"rotated": False, "error": proc.stderr.strip()[-200:]}
+
+
+def out(key, value):
+    print("%s=%s" % (key, value))
+
+
+def rows_at(wd, *names):
+    with open(os.path.join(wd, "STATIC.md"), encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    at = []
+    for name in names:
+        hits = [i for i, l in enumerate(lines) if l.startswith("| `%s` |" % name)]
+        at.append(hits[0] if hits else -1)
+    return at
+
+
+# A: the hash_engine row and an address-window table sit in OLD escalation subsections
+wd = workdir("a", HEAD + sub(1, stop_row("old_row", "fixer-memory")) + sub(2, HASH_ROW) + "\n" + WINDOWS
+             + sub(3) + sub(4))
+before = probe(wd)
+res = rotate(wd)
+after = probe(wd)
+out("a_rotated", res.get("rotated"))
+out("a_hash_before", before["hash"][0])
+out("a_hash_after", after["hash"][0])
+out("a_hash_same", before["hash"] == after["hash"])
+out("a_tables_same", (before["tables"], before["windows"]) == (after["tables"], after["windows"]))
+out("a_tables_before", before["tables"])
+out("a_stop_same", before["stop"] == after["stop"] and "old_row" in after["stop"])
+with open(os.path.join(wd, "08_docs", "static_archive.md"), encoding="utf-8") as fh:
+    out("a_archive_has_prose", "근거 문장 2 0" in fh.read())
+# a second rotation, after more escalations: nothing is carried twice, the main table stays one table
+with open(os.path.join(wd, "STATIC.md"), "a", encoding="utf-8") as fh:
+    fh.write(sub(5, stop_row("old_row2", "fixer-el3")) + sub(6))
+before2 = probe(wd)
+res2 = rotate(wd)
+after2 = probe(wd)
+out("a2_rotated", res2.get("rotated"))
+out("a2_hash_same", before2["hash"] == after2["hash"] and before["hash"] == after2["hash"])
+out("a2_hash_rows", after2["hash"][4])
+out("a2_tables", "%d/%d" % (after2["tables"], after2["windows"]))
+out("a2_stop_same", before2["stop"] == after2["stop"] and "old_row2" in after2["stop"])
+at = rows_at(wd, "main_row", "old_row", "old_row2")
+out("a2_main_table_contiguous", at[1] == at[0] + 1 and at[2] == at[1] + 1 and at[0] >= 0)
+
+# B: an older row says hardware, a kept (newest) subsection corrects it: the newest still wins
+wd = workdir("b", HEAD + sub(1, HASH_ROW) + sub(2) + sub(3, HASH_SOFT))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+out("b_value", after["hash"][1])
+out("b_same", before["hash"] == after["hash"])
+out("b_conflict", after["hash"][3])
+
+# C: the one-line form
+wd = workdir("c", HEAD + sub(1, HASH_LINE) + sub(2) + sub(3))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+out("c_value", after["hash"][1])
+out("c_same", before["hash"] == after["hash"])
+
+# D: a quoted example inside a code fence is not a fact and must not become one
+wd = workdir("d", HEAD + sub(1, "```\n" + HASH_ROW + "```\n") + sub(2) + sub(3))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+out("d_before", before["hash"][0])
+out("d_after", after["hash"][0])
+
+# E: no escalation wrote either fact: nothing is invented
+wd = workdir("e", HEAD + sub(1) + sub(2) + sub(3))
+rotate(wd)
+after = probe(wd)
+out("e_after", "%s/%d" % (after["hash"][0], after["tables"]))
+
+# F: a hash_engine row written directly under a window table is a line of that table (the parsers
+# cannot tell them apart): it is carried once, inside the table, and both readings stay the same
+wd = workdir("f", HEAD + sub(1) + sub(2, WINDOWS + HASH_ROW) + sub(3) + sub(4))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+out("f_same", before["hash"] == after["hash"] and before["hash"][0] == "hardware"
+    and (before["tables"], before["windows"]) == (after["tables"], after["windows"]))
+
+# G: a window table that only a heading names (its header lacks the template's columns)
+wd = workdir("g", HEAD + sub(1) + sub(2, "#### 주소 창\n\n| 구간 | 값 |\n|---|---|\n| a | 1 |\n| b | 2 |\n")
+             + sub(3) + sub(4))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+out("g_tables", "%d/%d>%d/%d" % (before["tables"], before["windows"], after["tables"], after["windows"]))
+
+# H: a second rotation brings a NEWER hash_engine row: the carried (older) row stays above it
+wd = workdir("h", HEAD + sub(1, HASH_ROW) + sub(2) + sub(3))
+rotate(wd)
+with open(os.path.join(wd, "STATIC.md"), "a", encoding="utf-8") as fh:
+    fh.write(sub(4, HASH_SOFT) + sub(5) + sub(6))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+with open(os.path.join(wd, "STATIC.md"), encoding="utf-8") as fh:
+    text = fh.read()
+out("h_same", before["hash"] == after["hash"] and after["hash"][1] == "software" and after["hash"][3])
+out("h_order", text.index("| hardware |") < text.index("| software |"))
+
+# I: two hash_engine rows with different values, both in OLD subsections: carried in file order
+wd = workdir("i", HEAD + sub(1, HASH_ROW) + sub(2, HASH_SOFT) + sub(3) + sub(4))
+before = probe(wd)
+rotate(wd)
+after = probe(wd)
+out("i_same", before["hash"] == after["hash"] and after["hash"][1] == "software" and after["hash"][3])
+PYEOF
+ROT=$(python3 "$CN/rot.py" "$S" "$CN/rot" 2>&1)
+chk "회전 시험 입력: 오래된 하위 절의 행이 회전 전에는 hardware 로 읽힌다 (입력이 유효하다)" "$(cn_rot a_hash_before)" "hardware"
+chk "회전 시험 입력: 회전이 실제로 일어난다" "$(cn_rot a_rotated)" "True"
+chk "회전: 오래된 하위 절의 hash_engine 행이 회전 뒤에도 hardware 로 읽힌다" "$(cn_rot a_hash_after)" "hardware"
+chk "회전: hash_engine 상태(값 · 근거 · 충돌 · 행 수)가 회전 전후에 같다" "$(cn_rot a_hash_same)" "True"
+chk "회전: 오래된 하위 절의 주소 창 표(표 수 · 행 수)가 회전 전후에 같다" "$(cn_rot a_tables_same)" "True"
+chk "회전: 정지점 행은 여전히 본문 표로 올라간다" "$(cn_rot a_stop_same)" "True"
+chk "회전: 근거 산문은 보관 파일로 간다 (옮긴 것은 사실뿐이다)" "$(cn_rot a_archive_has_prose)" "True"
+chk "회전 두 번째: 더 쌓인 뒤 다시 돌려도 hash_engine 상태가 같다" "$(cn_rot a2_hash_same)" "True"
+chk "회전 두 번째: 옮긴 행이 다시 옮겨져 늘어나지 않는다 (hash_engine 행 1개)" "$(cn_rot a2_hash_rows)" "1"
+chk "회전 두 번째: 주소 창 표가 늘어나지 않는다 (표 1개 · 행 2개)" "$(cn_rot a2_tables)" "1/2"
+chk "회전 두 번째: 정지점 행 승격이 계속된다" "$(cn_rot a2_stop_same)" "True"
+chk "회전 두 번째: 본문 정지점 표가 옮겨 온 표 뒤로 밀려 끊기지 않는다" "$(cn_rot a2_main_table_contiguous)" "True"
+chk "회전: 옛 하위 절의 hardware 와 남은 최신 하위 절의 software 중 마지막(최신)이 이긴다" "$(cn_rot b_value)" "software"
+chk "회전: 그 두 행의 상태(충돌 표시 포함)가 회전 전후에 같다" "$(cn_rot b_same)" "True"
+chk "회전: 두 행이 모두 있었다는 사실(충돌)이 남는다" "$(cn_rot b_conflict)" "True"
+chk "회전: 한 줄 형태(hash_engine: hardware (evidence: …))도 옮긴다" "$(cn_rot c_value)" "hardware"
+chk "회전: 한 줄 형태의 상태가 회전 전후에 같다" "$(cn_rot c_same)" "True"
+chk "회전: 코드 펜스 안의 인용 예시는 회전 전후 모두 사실이 아니다 (옮겨서 사실로 만들지 않는다)" "$(cn_rot d_before)/$(cn_rot d_after)" "absent/absent"
+chk "회전: 둘 다 쓰이지 않았으면 만들어 내지 않는다" "$(cn_rot e_after)" "absent/0"
+chk "회전: 주소 창 표 바로 아래에 쓴 hash_engine 행은 그 표의 한 줄로 한 번만 옮겨진다 (상태 · 표 수 · 행 수가 같다)" "$(cn_rot f_same)" "True"
+chk "회전: 제목으로만 주소 창 표임이 드러나는 표(열 이름이 템플릿과 다르다)도 옮긴다" "$(cn_rot g_tables)" "1/2>1/2"
+chk "회전 두 번째: 더 새로운 hash_engine 행이 뒤에 와도 파일 순서가 유지되어 마지막 행이 이긴다" "$(cn_rot h_same)/$(cn_rot h_order)" "True/True"
+chk "회전: 오래된 하위 절 둘에 값이 다른 hash_engine 행이 있어도 파일 순서로 옮겨 마지막 행이 이기고 충돌이 남는다" "$(cn_rot i_same)" "True"
+# 문서가 이 결함을 말한다: 구성 요소 표의 한 줄과 미결 목록 C16, 변경 이력의 남긴 것
+chk "components.md: static_rotate.py 행이 hash_engine 행과 주소 창 표를 말한다" \
+    "$(grep '^| `static_rotate.py` |' "$CP" | grep -c 'hash_engine.*주소 창\|주소 창.*hash_engine')" "1"
+chk "status.md: C16 이 회전이 hash_engine 행을 잃는 결함을 적는다" \
+    "$(grep '^| C16 |' "$SM" | grep -c 'static_rotate.py.*hash_engine')" "1"
+chk "CHANGELOG.md: 2차 작업이 닫지 못해 남긴 것에 C16 이 있다" \
+    "$(awk '/2차 작업이 닫지 못해 남긴 것/{f=1} f&&/^$/{exit} f' "$REPO/CHANGELOG.md" | grep -c 'C16')" "1"
+rm -rf "$CN/rot" "$CN/rot.py"
+
+# =============================================================================
+hdr "canon 9. 문서가 적은 시험 수는 실제와 같다"
+
+# README · CHANGELOG · status.md 가 적은 시험 수는 사람이 손으로 옮긴 값이라 낡기 쉽다. 이 파일(canon)의 수는 이 실행이
+# 센 값과 같아야 하고(단독 실행일 때만 센 값이 이 파일의 것이다), 문서가 열거한 영역별 수는 문서가 적은 합계와 맞아야 한다.
+# 다른 영역의 수는 여기서 확인할 수 없다 (그 파일을 돌려야 한다): 문서 안에서 산수가 맞는지만 본다.
+cat > "$CN/counts.py" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+names = ("family_kit", "init_clean", "integration", "machine_tmpl", "medium", "observe",
+         "pipeline_family", "stage_map_arm32", "verify_gates", "canon")
+# 목록은 줄바꿈으로 접혀 있을 수 있다 (` · ` 뒤에서 줄이 바뀐다)
+pat = re.compile(r"\s*·\s*".join("`%s`\\s+(\\d+)" % n for n in names))
+m = pat.search(text)
+if not m:
+    print("NOLIST"); sys.exit(0)
+nums = [int(x) for x in m.groups()]
+totals = {int(t.replace(",", "")) for t in re.findall(r"합계 ([0-9][0-9,]*)", text)}
+print("canon=%d sum=%d sum_in_doc=%s" % (nums[-1], sum(nums), "yes" if sum(nums) in totals else "no"))
+PY
+if [ -n "${PARTS_STANDALONE:-}" ]; then CN_ADD=6; else CN_ADD=3; fi
+CN_TOTAL=$((PASS + FAIL + CN_ADD))      # 지금까지 센 것 + 아래 항목들 (단독 실행이면 문서마다 둘, 아니면 하나)
+for f in "$REPO/README.md" "$REPO/CHANGELOG.md" "$REPO/docs/mediatek/status.md"; do
+    n=$(basename "$f")
+    CN_DOC=$(python3 "$CN/counts.py" "$f")
+    chk "$n: 영역별 시험 수 목록의 합이 문서가 적은 합계와 같다" "$(printf '%s' "$CN_DOC" | grep -o 'sum_in_doc=[a-z]*')" "sum_in_doc=yes"
+    if [ -n "${PARTS_STANDALONE:-}" ]; then
+        chk "$n: 적은 canon 시험 수가 이 실행이 센 값과 같다" "$(printf '%s' "$CN_DOC" | grep -o 'canon=[0-9]*')" "canon=$CN_TOTAL"
+    fi
+done
 
     rm -rf "$CN"
 }

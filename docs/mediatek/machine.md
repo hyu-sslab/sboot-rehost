@@ -117,7 +117,7 @@ DTB 일괄 개설과 관찰 기반 모델링은 **함께 쓴다.** 단 일괄로
 - 펌웨어당 기록은 `STATIC.md` 하나이고, **응답에만 있는 사실은 아무에게도 전달되지 않는다** (`CLAUDE.md` §6). 이 정보를 읽는 것은 스크립트가 아니라 분류기와 fixer 다.
 - 기계 판독이 필요한 소비자(스크립트)가 생기면 그때 같은 열로 JSON 을 파생한다.
 
-표의 열: `base`, `size`, `name`, `source`(`dtb` \| `disasm` \| `observed` \| `assumed`), `model`(`shadow` \| `override` \| `dedicated` \| `catchall`), `phase`(`pre_handoff` \| `post_handoff` \| `both`), `kind`(`M` \| `V` \| `S`), `evidence`(디스어셈블 함수 주소, 로그 줄, DTB 노드), `bypass`(우회 번호), `security_effect`(§6-5). 값은 프로필이 아니라 여기에만 둔다 (펌웨어별 워크스페이스 산출물).
+표의 열: `base`, `size`, `name`, `source`(`dtb` \| `disasm` \| `observed` \| `assumed`), `model`(`shadow` \| `override` \| `dedicated` \| `catchall`), `phase`(`pre_handoff` \| `post_handoff` \| `both`), `kind`(`M` \| `V` \| `S`), `evidence`(디스어셈블 함수 주소, 로그 줄, DTB 노드), `bypass`(우회 번호), `security_effect`(§6-5). 값은 프로필이 아니라 여기에만 둔다 (펌웨어별 워크스페이스 산출물). **구현(2차):** `verify.py` 가 혼합 아키텍처 머신(소스에 `handoff_tick`)에서 이 표가 있는지, 열 열 개가 다 있는지, `security_effect` 가 빈 행이 몇 개인지를 `address_windows` 로 **보고만 한다** (참고 8, 판정과 게이트 수는 바뀌지 않는다, [verification](verification.md) §11). 표를 쓰게 하는 것은 Build 프롬프트가 템플릿 맨 위 Conventions 블록을 가리키는 것이다 (열을 프롬프트에 되풀이하지 않는다).
 
 ### 6-4. 도출 절차
 

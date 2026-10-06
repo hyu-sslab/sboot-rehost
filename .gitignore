@@ -52,6 +52,7 @@ input_plan.json
 input_summary.json
 storage_tokens.txt
 milestone_tokens.txt
+kernel_task_regex.txt
 fingerprint.json
 fingerprint.prev.json
 observation.json

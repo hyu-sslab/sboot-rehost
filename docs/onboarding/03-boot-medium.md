@@ -84,12 +84,18 @@ simg2img system.img system.raw
 - 벤더 고유 구조(파티션 표, 부트 파라미터, 위조한 체인 파티션)는 `build_lu.py` 가 만들지 않는다.
   에이전트가 펌웨어별로 도출해 만든 파일을 `synthesized` · `forged` 로 넘긴다
 
-### 커맨드라인은 PARAM 파티션에
+### 커맨드라인은 계획이 이름 붙인 파티션에
 
 - 부트로더가 `console=ram` 을 고르면 커널 로그가 RAM 버퍼로 간다
-- static-analyzer 가 `cmdline_plan.json` 에 도출 → `build_lu.py` 가 PARAM 에 기록
-- **우회가 아니다.** 정상 경로(`setup_param_info` → `sbl_set_bootargs`)를 쓰고,
-  문자열은 이미 펌웨어 안에 있다
+- static-analyzer 가 `cmdline_plan.json` 에 도출 (`partition`: 부트로더가 커맨드라인을 읽는 파티션의
+  이름, 매니페스트와 같은 이름) → `build_lu.py` 가 **그 파티션에** 기록
+- 커맨드라인이 파티션에서 오지 않으면(부트로더에 내장, 부트 이미지 헤더 등) 쓰지 않고
+  `warning_cmdline` 으로 이유를 알린다. 계획이 파티션을 말하지 않고 `param` 이라는 파티션이 있으면
+  예전처럼 거기에 쓰되 그 이름이 추측이라 `warning_cmdline_target` 으로 알린다
+- **우회가 아니다.** 부트로더 자신의 경로를 쓰고, 문자열은 이미 펌웨어 안에 있다. 어느 파티션인지는
+  펌웨어마다 도출한다 (예: Exynos S-Boot 는 PARAM 을 `setup_param_info` → `sbl_set_bootargs` 로
+  읽는다. 한 부트로더의 예이지 규칙이 아니다)
+- 매체 종류(eMMC·UFS)를 정한 근거가 없으면 `warning_medium` 이 알린다 (UFS 기본값은 이전 호환)
 
 ### 총 크기 고정
 
@@ -134,7 +140,8 @@ UFS guid partition table updated. → Make New Param Env File..
 상세는 `knowledge/faults_storage.md`.
 
 **벤더 드라이버가 `.ko` 일 필요는 없다.** 빌트인(`CONFIG_SCSI_UFS_*=y`)이면 `.ko` 는
-설계상 없다. `.ko` 도 없고 커널 이미지에도 없을 때만 `BLOCKED_KO`.
+설계상 없다. `.ko` 도 없고 커널 이미지에도 없을 때만 `BLOCKED_KO` (F2 이상에서 static-analyzer 가
+저장소 드라이버의 형태를 `module` · `builtin` · `absent` 로 보고하고 `absent` 일 때 파이프라인이 세운다).
 
 ---
 

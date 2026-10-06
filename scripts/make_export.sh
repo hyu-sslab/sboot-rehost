@@ -17,6 +17,10 @@
 #   CPU        비우면 -cpu 를 넘기지 않는다. 회차(run_full.sh)도 넘기지 않고 머신의 기본 CPU 를 쓴다.
 #              머신이 허용하지 않는 형을 주면 QEMU 가 거부한다. 06_machine 에 handoff_tick 이 있는
 #              혼합 아키텍처 머신은 두 CPU 를 스스로 만들므로 값을 줘도 넘기지 않는다
+#              (기본값은 없다. 예전의 cortex-a76 은 한 기기의 값이라 다른 기기에서 QEMU 가 거부했다.)
+#   memdump_plan.json 이 있으면 run.sh 는 회차(run_full.sh)처럼 REHOST_MEMDUMP_REGION=<base>:<size> 를
+#              QEMU 환경에 내보내고(머신의 쓰기 보호), 작업 폴더에 kernel_task_regex.txt 가 있으면 키트에
+#              넣어 KERNEL_TASK_REGEX 로 넘긴다 (명시한 환경변수가 우선)
 #   RUN_TIMEOUT_S  run.sh 의 시간 한도(초)이고 메모리 덤프 관측기의 마감도 같다. 비우면 워크스페이스
 #              input_summary.json 의 timeout_s (마지막 회차에서 하니스가 쓴 값), 그것도 없으면
 #              run_full.sh 의 기본값 200. run.sh 를 돌릴 때 같은 이름으로 덮을 수 있다. 20 초 같은
@@ -143,6 +147,9 @@ cp "$WS"/06_machine/*.md "$DEST/machine/" 2>/dev/null || true   # bypasses.md �
     MEMDUMP_KIT=1
     cp "$WS/memdump_plan.json" "$DEST/scripts/" 2>/dev/null || true
     cp "$P/memdump_observe.py" "$DEST/scripts/" 2>/dev/null || true
+    # 커널 줄의 태스크 접두 형식은 대상 커널의 성질이라 분석가가 작업 폴더에 둔다
+    # (kernel_task_regex.txt). 키트가 그 파일을 갖고 가야 회차와 같은 형식으로 커널 로그를 읽는다.
+    cp "$WS/kernel_task_regex.txt" "$DEST/scripts/" 2>/dev/null || true
   fi
   PROMPT_TOKEN=""
   [ -s "$WS/milestone_tokens.txt" ] && PROMPT_TOKEN=$(awk -F'\t' -v s="$SURFACE" 'NF>1 && $1==s {print $2; exit}' "$WS/milestone_tokens.txt")
@@ -203,6 +210,25 @@ echo "== $MACHINE — $RUN_TITLE =="
 mkdir -p "\$DIR/out"
 MON_ARGS=(-monitor none); OBS_PID=""
 if [ "$MEMDUMP_KIT" = "1" ] && [ -f "\$DIR/scripts/memdump_observe.py" ]; then
+  # 머신은 호스트가 읽는 영역에 쓰지 않아야 하고, 그 영역은 계획만 안다. run_full.sh 가 회차에서
+  # 내보내는 것과 같은 값(REHOST_MEMDUMP_REGION=<base>:<size>)을 같은 도구로 만든다. 계획이 있는데
+  # 값을 만들지 못하면 머신의 쓰기 보호가 꺼진 채 도는 것이므로 그 사실을 알린다.
+  if REHOST_REGION="\$(python3 "\$DIR/scripts/memdump_observe.py" region "\$DIR/scripts/memdump_plan.json" 2>/dev/null)" \\
+     && [ -n "\$REHOST_REGION" ]; then
+    export REHOST_MEMDUMP_REGION="\$REHOST_REGION"
+  else
+    unset REHOST_MEMDUMP_REGION
+    echo "경고: memdump_plan.json 에서 영역을 읽지 못해 머신의 쓰기 보호 없이 돕니다 (회차와 다름)"
+  fi
+  # 커널 태스크 접두 형식: 명시한 KERNEL_TASK_REGEX 가 우선이고, 없으면 kernel_task_regex.txt 의 첫 줄.
+  # 올바른 정규식이 아니면 쓰지 않고 기본 형식으로 판정한다 (회차의 run_full.sh 와 같다).
+  if [ -z "\${KERNEL_TASK_REGEX:-}" ] && [ -s "\$DIR/scripts/kernel_task_regex.txt" ]; then
+    if TASK_RX="\$(python3 "\$DIR/scripts/memdump_observe.py" task-regex --file "\$DIR/scripts/kernel_task_regex.txt" 2>/dev/null)"; then
+      export KERNEL_TASK_REGEX="\$TASK_RX"
+    else
+      echo "경고: kernel_task_regex.txt 에 올바른 정규식이 없어 기본 형식으로 판정합니다"
+    fi
+  fi
   # 커널 로그가 UART 가 아니라 게스트 RAM 의 링으로 나가는 펌웨어: 호스트가 모니터로 그 링을 읽는다.
   MON_SOCK="\$(mktemp -u "\${TMPDIR:-/tmp}/sboot_mon.XXXXXX")"
   MON_ARGS=(-monitor "unix:\$MON_SOCK,server,nowait")
@@ -211,6 +237,9 @@ if [ "$MEMDUMP_KIT" = "1" ] && [ -f "\$DIR/scripts/memdump_observe.py" ]; then
       --stats "\$DIR/out/memdump.json" --console "\$DIR/out/console.txt" --deadline "\$RUN_TIMEOUT_S" \\
       ${KENTRY_TOKEN:+--start-token '$KENTRY_TOKEN'} &
   OBS_PID=\$!
+else
+  # 계획이 없으면 채널은 꺼져 있고, 호출자의 환경에 남은 값이 머신을 막지 않게 한다 (run_full.sh 와 같다).
+  unset REHOST_MEMDUMP_REGION
 fi
 python3 "\$DIR/scripts/uart_harness.py" \\
   --console "\$DIR/out/console.txt" --input-log "\$DIR/out/input.txt" \\

@@ -15,8 +15,9 @@ disable-model-invocation: true
 
 ## Step 0 — 완료 확인 (★ 미완이면 export 금지)
 
-INPUT.md 의 `target` 확인 후 그 등급의 **목표 도달**을 검증. 완료 조건은 **셋**이고, 하나라도
-빠지면 export 하지 않는다:
+INPUT.md 의 `target` 확인 후 그 등급의 **목표 도달**을 검증 (`start` 가 쓴 슬롯이다. 슬롯이나 파일이 없는
+옛 워크스페이스는 `PROGRESS.md` 머리말의 `목표 등급` 을 읽고, 그것도 없으면 등급을 추측하지 말고 "목표 등급을 알 수 없다 —
+export 불가" 로 끝낸다). 완료 조건은 **셋**이고, 하나라도 빠지면 export 하지 않는다:
 1. **게이트 3/3 통과.** `VERIFICATION.md` 가 `VERIFIED`(출처 검증 통과)여야 한다. `UNVERIFIED`
    이면 "출처 검증 실패 — export 불가" 안내 후 종료.
 2. **목표 마일스톤 도달.** 등급별 최종 칸: **F1**=마지막 스테이지 진입 (표면이 있으면 표면까지),
@@ -32,7 +33,7 @@ INPUT.md 의 `target` 확인 후 그 등급의 **목표 도달**을 검증. 완�
 
 ## Step 1 — 대상 경로 결정
 
-- `model`/`build` = INPUT.md 슬롯. firmware key = `<model>_<build>` (build 미상이면 `<model>_<id>`).
+- `model`/`build` = INPUT.md 슬롯 (없으면 워크스페이스 이름 `<model>_<build>`). firmware key = `<model>_<build>` (build 미상이면 `<model>_<id>`).
 - `DEST = <cwd>/rehost_exports/<firmware>/<target>/`. 이미 있으면 갱신 전 확인(덮어쓰기 경고).
 
 ## Step 2 — 키트 조립 (기계적)
@@ -43,7 +44,7 @@ INPUT.md 의 `target` 확인 후 그 등급의 **목표 도달**을 검증. 완�
 ```
 WS=<workspace> DEST=<dest> \
 QEMU=~/qemu-build/qemu-10.2.2/build/qemu-system-aarch64 \
-MACHINE=<INPUT machine name> \
+MACHINE=<머신 이름> \
 FAMILY=<INPUT.md 의 soc_family> \
 [SURFACE=shell|none] [INPUT_CMD=help] \
 [RUN_TIMEOUT_S=<회차가 쓴 시간 한도(초)>] \
@@ -51,6 +52,11 @@ FAMILY=<INPUT.md 의 soc_family> \
 [BUNDLE_FIRMWARE=0] \
 bash <PLUGIN>/scripts/make_export.sh
 ```
+
+`MACHINE` 은 회차가 `-M` 으로 넘긴 이름이다. 파이프라인이 `<slug>-full` (slug = 기종을 소문자로, 영숫자만 남긴
+것. 파이프라인의 `machine` 상수)로 이름 붙이고, INPUT.md 에는 이 슬롯이 없다. 틀리면 QEMU 가 머신을 못
+찾으므로 `qemu-system-aarch64 -M help | grep <이름>` 으로 확인한다. `SURFACE` 는 `STATIC.md` 에 static-analyzer 가
+도출한 표면이 `none` 일 때 `none` 으로 준다 (INPUT.md 의 `bl_surface` 는 시작 시점의 `unknown` 일 수 있다).
 
 이게: `bin/`(프리빌트 QEMU) + `firmware/`(부트로더 컨테이너 + **합성 매체 lu0.img**) + `machine/`(machine.c
 또는 machine_kernel.c + `<hci>.c/.h` + `bypasses.md`) + `scripts/`(patch·build) +
@@ -73,7 +79,10 @@ bash <PLUGIN>/scripts/make_export.sh
   패치 하나가 없으면 AArch32 CPU 를 만들 수 없다). 값을 주지 않으면 이전 동작(exynos 세트)이다.
 - `memdump_plan.json` 이 있는 워크스페이스는 키트에 메모리 덤프 관측기를 함께 넣고 `run.sh` 가
   회차와 같은 방식으로 돌린다. 이것이 없으면 UART 로 커널 로그가 안 나오는 펌웨어의
-  `kernel_alive` 를 키트에서 확인할 수 없다.
+  `kernel_alive` 를 키트에서 확인할 수 없다. 회차(`run_full.sh`)처럼 머신이 쓰지 않아야 할 영역을
+  `REHOST_MEMDUMP_REGION=<base>:<size>` 로 QEMU 환경에 내보내고(계획에서 읽는다), 작업 폴더에
+  `kernel_task_regex.txt` 가 있으면 키트의 `scripts/` 에 넣어 `KERNEL_TASK_REGEX` 로 넘긴다
+  (환경에 명시한 값이 우선).
 - **펌웨어를 키트에 넣을 수 없으면 (`BUNDLE_FIRMWARE=0`)**: 저작권이나 용량(예: 9 GB 급 합성 매체)
   때문이다. `firmware/` 에는 `README.txt` 와 `SHA256SUMS`(돌렸을 때의 컨테이너·매체 해시)만 있고,
   받는 사람이 자기 펌웨어에서 같은 파일을 만들어 두면 `run.sh` 가 해시를 대조한 뒤에만 돌린다.

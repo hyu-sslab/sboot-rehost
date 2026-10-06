@@ -126,3 +126,7 @@ ls $R/scripts/   # check_version.sh purge_cache.sh stage_map.py build_lu.py ...
 `~/.sboot/env.json`(현재 환경)이 플러그인의 `env_manifest.json`(요구 환경)과 어긋나면 `BLOCKED_ENV` 로
 `init` 을 안내한다. 판정은 플러그인 버전이 아니라 **환경 개정 번호**(`env_revision`)와 QEMU 버전, pip 최소
 버전으로 한다. QEMU 를 환경변수로 직접 지정하면 이 비교는 건너뛰고 `skipped` 로 보고한다.
+
+`init` 은 백그라운드로 돌아 비밀번호에 답할 사람이 없다. 그래서 apt 패키지가 실제로 필요한데 root 가 아니고
+`sudo -n true` 가 실패하면 아무것도 설치하거나 지우기 전에 종료코드 7(`BLOCKED_ENV`)로 멈추고, 사용자가 터미널에서
+한 번 실행할 `apt-get` 줄을 안내한다. 그 뒤 `init` 을 다시 부르면 이어서 진행한다.

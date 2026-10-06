@@ -166,11 +166,11 @@ F2 까지는 TEE 를 요구하지 않는다. TEE 의존(사용자 공간의 TEE 
 
 ## 8. 정본 영향 (고치면 버전 상승)
 
-**0.28.0 에서 반영했다.** 반영 위치: `CLAUDE.md` §7 · §11, `agents/fixer-secureboot.md`, `knowledge/faults_unified.md`, `scripts/check_change.sh`(와 `scripts/verify_gates.py` 의 장부 파서). **`pipeline.js:678-684` 는 미결**이다 ([status](status.md) §11-A A12). 구현에서 정한 것: 기록 검사는 이번 회차에 새로 쓰거나 고친 기록에만 적용하고, `근거` 는 `메타` 줄의 자유 서술이다 ([verification](verification.md) §11).
+**0.28.0 에서 반영했다.** 반영 위치: `CLAUDE.md` §7 · §11, `agents/fixer-secureboot.md`, `knowledge/faults_unified.md`, `scripts/check_change.sh`(와 `scripts/verify_gates.py` 의 장부 파서). `pipeline.js` 의 서명 검증 프롬프트도 같은 분기로 고쳤고 분석가에게 `hash_engine` 행을 쓰라고 시킨다 ([status](status.md) §11-A A12). 구현에서 정한 것: 기록 검사는 이번 회차에 새로 쓰거나 고친 기록에만 적용하고, `근거` 는 `메타` 줄의 자유 서술이다 ([verification](verification.md) §11).
 
 | 위치 | 변경 |
 |---|---|
 | `CLAUDE.md` §7 | 우회 기록에 메타 한 줄, 부작용 비움 금지, 검증 우회 라벨 |
 | `CLAUDE.md` §11 "완화해도 지키는 것" | "반환값·실패 출력은 둔다" 의 MT 예외 (하드웨어 SHA) 를 명시 |
 | `agents/fixer-secureboot.md`, `pipeline.js:678-684`, `faults_unified.md:129-130` | "무패치 통과" 전제를 하드웨어 SHA 경우로 분기 |
-| `scripts/check_change.sh` | 장부 행 ↔ 기록 1:1 대응 검사, "(기록 없음)" 반려 |
+| `scripts/check_change.sh` | 장부 행 ↔ 기록 1:1 대응 검사, "(기록 없음)" 반려. 이번 회차에 새로 쓰거나 고친 표지 `F` 해시·다이제스트·서명 우회(종류 `M` 제외)는 `STATIC.md` 에 사용할 수 있는 `hash_engine` · `hardware` 행이 없으면 종료코드 2 로 반려 (`verify_gates.py` 의 `hash_engine_state` · `hash_engine_row_missing`). 행을 누가 썼는지와 (a) 의 실현 불가는 확인하지 않는다 ([verification](verification.md) §11) |

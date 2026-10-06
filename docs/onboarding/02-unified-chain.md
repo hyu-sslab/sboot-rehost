@@ -40,6 +40,11 @@ cmp  x1, #4  → msr vbar_el1
   crt0** 중 하나에서 찾고, 그 시그니처를 못 찾으면 종료코드 3 → `BLOCKED_ARCH`
 - **"스테이지가 없다"가 아니라 "도구가 못 찾았다"** 이며, 이 구분을 흐리면 도구 결손이
   펌웨어 판정으로 둔갑한다
+- 아키텍처 자체도 입력이 아니라 도출값이다. `stage_map.py --detect-arch <이미지>` 가 한 줄 JSON
+  (`arch` · `entry_signature` · `basis` · `confidence`)을 내고, 구조적 시그니처가 없으면 `unknown` 이라고
+  답한다. `start` 가 첫 컨테이너의 답을 `INPUT.md` 에 기록해 넘기고, `unknown` 이면 파이프라인이 다시 묻고,
+  그래도 `unknown` 이면 기본값이 아니라 임시로 arm64 를 써 보고 시그니처가 없을 때 근거와 함께 `BLOCKED_ARCH`
+  로 선다. 뒤의 이미지는 이미지마다 다시 묻는다 (체인이 ISA 를 섞을 수 있다)
 - arm32 의 로드 베이스는 **독립된 앵커 둘이 한 값에 수렴할 때만** 확정한다 (예: 자기 재배치 스텁의
   리터럴과 헤더의 페이로드 크기, 리터럴 풀 포인터의 착지). 수렴하지 않으면 그 스테이지는
   `state: unconfirmed` 로 실행 불가 표시하고 후보와 반려된 앵커를 남긴다 (`BLOCKED_ARCH` 가 아니다)
@@ -159,12 +164,12 @@ digest 가 SMC → 모니터 → 엔진 레지스터 경로에서 계산되는 �
 | 코드 | 뜻 |
 |---|---|
 | `BLOCKED_VERSION` | 로드된 플러그인이 최신이 아님 |
-| `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치 |
+| `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치. `init` 에서는 apt 설치가 필요한데 sudo 가 비밀번호를 요구함 |
 | `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함 |
 | `BLOCKED_CARVE` | 컨테이너가 부분 추출 |
 | `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로 없음 |
-| `BLOCKED_ASSET` | F2 이상인데 커널 자산 없음 |
-| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 |
+| `BLOCKED_ASSET` | F2 이상인데 파이프라인이 `02_unpacked` 에서 적재한 뒤에도 커널 자산 없음 |
+| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 (F2 이상에서 분석가의 보고로) |
 | `BLOCKED_BUILD` | 머신 재빌드(ninja) 실패 |
 | `BLOCKED_TEE` | 시큐어 월드. 설계상 범위 밖 |
 | `EXHAUSTED` | 시도 소진 |
