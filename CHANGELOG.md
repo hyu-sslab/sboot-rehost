@@ -5,6 +5,57 @@
 
 ---
 
+## 0.29.1 — 2026-10-06
+
+**0.29.0 이전에 쓴 MediaTek 설계 문서 12개를 지운다.** 구현이 끝난 지금 설계 문서는 더
+필요 없고, 내용은 git 이력(1d47260 이후)에 남는다.
+
+### 무엇이 바뀌었나
+
+- `docs/mediatek/` 의 설계 문서 12개(README · boot-medium · bypass-policy · family ·
+  goals-observation · init-clean · machine · roadmap · runbook · stage-map · status ·
+  verification)를 지웠다.
+- `README.md` 의 "현재 상태" 를 줄였다: 쉽게 낡는 영역별 시험 수와 합계를 뺐고(측정한 개수는
+  이 변경 이력이 정본이다), 정직한 한계(실제 QEMU · LLM · 워크플로 런타임 미실행, 템플릿은
+  컴파일만, MediaTek 근거는 한 기기 수작업 키트뿐, 하드웨어 해시 예외는 잠정)는 그대로 둔다.
+  문서 표의 설계 문서 링크도 뺐다.
+- `CLAUDE.md` 와 `knowledge/runbook_mediatek.md` 가 삭제한 문서를 가리키던 포인터를 자립형으로
+  바꿨다. `examples/a136u-mt6833/` 의 머리말 포인터도 같다.
+- **어느 스크립트나 에이전트 프롬프트의 동작도 바뀌지 않았다.** 지운 것은 설계 문서와 그 문서를
+  가리키던 포인터, 그리고 그 문서를 고정하던 `canon` · `family_kit` · `machine_tmpl` 시험뿐이다.
+
+**0.29.0 은 배포되지 않았고**(`origin/main` 은 0.27.0 이다) **0.29.1 도 배포 전이다.** 버전을
+올린 것은 `CLAUDE.md` 와 `knowledge/` 가 릴리스 표면(`scripts/check_release.sh`)이라 문서만
+고쳐도 상승이 필요하기 때문이고, 동작이 바뀌어서가 아니다.
+
+### 열려 있는 항목 · 열린 결정
+
+삭제한 설계 문서의 `status.md` §10-3 · §11 과 `roadmap.md` §4 에 있던 것 중 아직 열려 있는
+것이다. 0.29.0 항목의 "열어 둔 것" 에 더해:
+
+- **Q3 (사용자 미답)**: 하드웨어 해시 엔진 펌웨어의 검증 우회 예외는 정본 §11 에 **잠정**으로
+  들어갔다. 사용자가 답해야 확정되거나 지워진다. (c) 엄격 모드는 미구현(D3).
+- **Q12 (사용자 미답)**: `init` 의 "시작 폴더" 를 세션을 연 폴더(`<cwd>/rehost_workspaces`)로
+  이해한 것이 맞는지.
+- **Q13 (사용자 미답)**: 수작업 키트의 머신 소스를 `examples/a136u-mt6833/` 참조 예제로 넣은
+  것 (소스와 우회 장부만 있고 펌웨어는 없다. `.gitignore` 예외와 함께 커밋했다).
+- 그 밖의 열린 결정: Q4(게이트 2 미발견 형태별 상한 — 지금은 보고만), Q8(키트 `08_docs` 자료
+  입수), Q9(PR #3 작성자 피드백 — 남기지 않았다), D4(`docs/agent-architecture-rationale.md` ·
+  `docs/improvement-proposals.md` 추적 여부).
+- **D7**: 링 용량(`console_size`)이 없는 메모리 덤프 영역의 두 경로가 어긋난다. 실제 기기에서 정한다.
+- **C16 ②**: 에스컬레이션 프롬프트와 `agents/static-analyzer.md` 14d 가 `hash_engine` 행을
+  `## 도출된 정지점` 절 위의 자기 절에 쓰라고 지정하지 않는다 (①·③ 은 닫힘).
+- 일부러 둔 리뷰 지적: eMMC 컨트롤러 골격 없음(C9), 게이트 2 를 전체 참조 집합에 돌려 시간
+  예산 안에 끝나는지 미측정(C10), `derived_facts.py` 가 `hash_engine` 행을 새 사실로 세지
+  않음(C12), 파이프라인이 분석가의 `has_super` 를 되읽지 않음(A20), `generic.yaml` 의 남은
+  Exynos 힌트와 지식표의 한 기기 문자열(L6 · L7), `surface_not_credited` 를 `observation.json`
+  으로 옮기지 않음(L12).
+- **알려진 한계**: 실제 QEMU · 실제 LLM · 실제 워크플로 런타임으로 돌린 적이 없다. 머신 템플릿은
+  QEMU 헤더에 대해 컴파일만 했다. MediaTek 진행 가이드(`knowledge/runbook_mediatek.md`)를
+  에이전트 루프가 실제 펌웨어에서 끝까지 따라 돈 적이 없다. 근거는 SM-A136U 한 대의 수작업 키트뿐이다.
+
+---
+
 ## 0.29.0 — 2026-10-06
 
 **0.28.0 에 담긴 MediaTek 계열 작업을 처음 배포하고, 그 위에서 한 기기의 값이 계열 중립 경로에 기본값으로 박힌 곳을 걷어 낸다.**
@@ -41,12 +92,12 @@
 ### 정본과 문서가 바뀐 곳
 
 - `CLAUDE.md` §3: `kernel_entry` 는 한 부트로더의 문자열이 아니라 "부트로더가 자기 커널 점프 줄(도출값)을 낸 것". 커맨드라인의 `param` 폴백은 `--family exynos` 일 때만. 표면 칸의 내장 배너가 없다는 것과 입력 계획이 없으면 패턴도 없다는 것. §4: `FIXER_RULES`, 일반 fixer 의 검문과 그 범위(`CHANGE_SCOPE=general` 은 파일 · hunk 검사만 건너뜀), 스크립트 표(`carve_disasm.py` 행 신설, `check_change.sh` 행에 범위). §9 · §16: 회차 1건 = 변경 1건에서 일반 fixer 는 한 메커니즘이 여러 곳에 걸쳐도 1건이고 파일 · hunk 수는 전문가의 한계다. §10: `BLOCKED_CARVE` 는 `false` 일 때만. §11: 항목 2 의 대조 대상에서 한 벤더의 성분 이름을 뺌
-- `README.md` 의 "지키는 것", `docs/components.md`, `docs/onboarding/04`, `docs/mediatek/runbook.md` · `bypass-policy.md` 의 회차당 변경 1건 서술에 같은 범위를 적었다. `docs/mediatek/status.md` §10-3 에 이 정리와 **의도적으로 열어 둔 것**을 적고(구현 현황의 단일 출처), `roadmap.md` 는 정리가 새 단계가 아님을 적었다. 세 문서가 입력 위치로 적던 `analyze/<기기>.zip` 은 "수작업 키트(저장소에 포함되지 않는다)"로 바꿨다. `verification.md` 의 낡은 서술(옛 `verify_track1` 이 `--surface` 를 읽는다는 것)을 바로잡았다
-- `agents/static-analyzer.md` 를 코드와 맞췄다. carve 절은 기준을 `--family` 로 고른다고 쓰고(`exynos` · `mediatek` 은 그 계열의 기준, `generic` 이나 기준이 없는 계열은 기준 없음. `--family` 를 생략하면 예전 아키텍처별 동작이고 `family:` 줄이 없다), `is_full` 의 `True` · `False` · `null` 과 `carve_note` 를 설명한다. 입력 계획 절(12a)은 쓸 수 있는 계획이 없으면 인터럽트 패턴을 보내지 않고 `source: "absent"` 라고 쓴다 (옛 "기본값 CR 세 번" 서술을 지웠다). 명령줄 절(14a)은 `param` 폴백이 `--family exynos` 일 때만이라고 쓴다. 이 서술은 `tests/parts/family_kit.sh` 가 코드(`carve_disasm.py` 의 기준표, `uart_harness.py` 의 입력 계획, `build_lu.py` 의 폴백)와 대조한다. `docs/mediatek/status.md` 의 L13 은 그래서 지웠고, 이미 고쳐져 있던 C13 · C14 (계획 예의 `partition` · `offset`, 태스크 정규식의 검색 서술)는 닫힘으로 바꿨다
+- `README.md` 의 "지키는 것", `docs/components.md`, `docs/onboarding/04`, 그리고 설계 문서 runbook · bypass-policy(0.29.1 에서 삭제)의 회차당 변경 1건 서술에 같은 범위를 적었다. 설계 문서 status §10-3(삭제됨)에 이 정리와 **의도적으로 열어 둔 것**을 적고(구현 현황의 단일 출처), roadmap(삭제됨)은 정리가 새 단계가 아님을 적었다. 세 설계 문서가 입력 위치로 적던 `analyze/<기기>.zip` 은 "수작업 키트(저장소에 포함되지 않는다)"로 바꿨다. verification(삭제됨)의 낡은 서술(옛 `verify_track1` 이 `--surface` 를 읽는다는 것)을 바로잡았다
+- `agents/static-analyzer.md` 를 코드와 맞췄다. carve 절은 기준을 `--family` 로 고른다고 쓰고(`exynos` · `mediatek` 은 그 계열의 기준, `generic` 이나 기준이 없는 계열은 기준 없음. `--family` 를 생략하면 예전 아키텍처별 동작이고 `family:` 줄이 없다), `is_full` 의 `True` · `False` · `null` 과 `carve_note` 를 설명한다. 입력 계획 절(12a)은 쓸 수 있는 계획이 없으면 인터럽트 패턴을 보내지 않고 `source: "absent"` 라고 쓴다 (옛 "기본값 CR 세 번" 서술을 지웠다). 명령줄 절(14a)은 `param` 폴백이 `--family exynos` 일 때만이라고 쓴다. 이 서술은 `tests/parts/family_kit.sh` 가 코드(`carve_disasm.py` 의 기준표, `uart_harness.py` 의 입력 계획, `build_lu.py` 의 폴백)와 대조한다. 설계 문서 status(삭제됨)의 L13 은 그래서 지웠고, 이미 고쳐져 있던 C13 · C14 (계획 예의 `partition` · `offset`, 태스크 정규식의 검색 서술)는 닫힘으로 바꿨다
 
 ### 열어 둔 것
 
-감사가 지적했으나 일부러 고치지 않은 것이다. 이유와 전체 목록(13건)은 `docs/mediatek/status.md` §10-3 이 정본이다.
+감사가 지적했으나 일부러 고치지 않은 것이다. 이유와 전체 목록(13건)은 삭제된 설계 문서 status §10-3 에 있었다 (git 이력 1d47260 이후). 아직 열려 있는 것은 0.29.1 항목이 옮겼다.
 
 - 매체 종류를 정하지 못했을 때의 UFS 기본값 (`warning_medium` 으로 알린다. 호환 시험이 고정한다)
 - `patch_qemu_core.py` 의 세트 이름 `exynos` (이름이 계열이 아니라 SMC 훅이라는 동작이다)
@@ -87,7 +138,7 @@
 
 SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었다. 그 키트가 MT 지원을
 위해 고쳤다고 적은 항목은 **저장소에 하나도 반영되어 있지 않았다.** 설계 12개 문서
-(`docs/mediatek/`)를 쓰고 그 구현을 이번 버전에 넣었다.
+(0.29.1 에서 삭제)를 쓰고 그 구현을 이번 버전에 넣었다.
 
 설계 과정에서 MT 와 무관한 결함이 같이 나왔다. 이쪽이 Exynos 에도 해당한다.
 
@@ -130,7 +181,7 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
 - **§11 유일한 예외 (잠정)**: "검증 결과는 위조하지 않는다"에 **해시를 하드웨어 엔진이 계산하는
   펌웨어 하나**에 한해 예외를 넣었다. 순서는 엔진 모델링 → 라벨 달린 우회 → 정지이고, 소프트웨어 해시
   펌웨어에는 적용하지 않는다. **이것은 규칙의 완화다.** 예외가 없던 규칙에 한 경우의 예외를 넣었고,
-  사용자의 결정(`docs/mediatek/roadmap.md` Q3)은 받지 않았다 (설계 권고를 적용했다. `status.md` D2).
+  사용자의 결정(설계 문서 roadmap Q3, 0.29.1 에서 삭제)은 받지 않았다 (설계 권고를 적용했다. status D2).
   그래서 정본에 **잠정**으로 적고 사용자가 반대하면 지운다. 문을 여는 선행 조건을 붙였다: 해시가
   하드웨어 엔진이라는 사실을 static-analyzer 가 `STATIC.md` 에 `hash_engine` 으로 도출해야 하고,
   fixer 는 그 행을 쓰지 못한다. **그 조건의 기계 검사는 처음에는 없었고, 2차 작업(아래)에서 행의 유무와 모양만
@@ -238,7 +289,7 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
 | 키트 | `run.sh` 가 회차처럼 `REHOST_MEMDUMP_REGION` 을 내보내고 `kernel_task_regex.txt` 를 가져간다. 기본 CPU(`cortex-a76`)는 0.28.0 리뷰에서 이미 없앴고 `CPU` 를 줄 때만 `-cpu` 를 넘기는 것은 그대로다 | `scripts/make_export.sh` |
 | 기록 회전 (최종 점검) | `STATIC.md` 회전이 오래된 재도출 하위 절의 `hash_engine` 행과 주소 창 표를 보관 파일로 보내 검증의 `hash_engine` 상태가 `hardware` 에서 `absent` 로 바뀌었다 (다음 표지 `F` 해시 우회가 반려됐다). 정지점 행처럼 본문으로 올리되 `verify_gates.py` 의 같은 파서로 읽어 그대로 옮긴다 (파일 순서 유지: 마지막 행이 이긴다). 본문 정지점 표는 머리 줄이나 담당 열이 있는 첫 표로 찾아서, 옮겨 온 표가 그 표를 끊지 않는다 | `scripts/static_rotate.py` |
 
-**2차 작업이 닫지 못해 남긴 것** (담당 파일이 이 정리의 범위 밖이었다. 상세와 근거는 `docs/mediatek/status.md` §11):
+**2차 작업이 닫지 못해 남긴 것** (담당 파일이 이 정리의 범위 밖이었다. 상세와 근거는 삭제된 설계 문서 status §11 에 있었다):
 `scripts/derived_facts.py` 가 `hash_engine` 행을 "새 사실"로 세지 않는다 (C12), `agents/static-analyzer.md` 14a 가 `partition`
 키를 말하지 않는다 (C13), 가이드의 태스크 정규식 서술이 코드(검색, 처음 64자)와 다르다 (C14), 파이프라인이 분석가의
 `has_super` 를 되읽지 않는다 (A20), 링 용량이 없는 영역의 두 경로가 어긋난다 (D7), `agents/static-analyzer.md` 14d 와 에스컬레이션 프롬프트가
@@ -256,7 +307,7 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
   입수하지 못해 arm32 도출은 실제 LK·프리로더 이미지와 디스어셈블 근거로 다시 구현했고, 임계값은 그 이미지에
   맞춰 정했다.
 - **`workflows/pipeline.js` 는 합성 에이전트로만 돌려 봤다.** 실제 워크플로 런타임 · 실제 LLM ·
-  QEMU 로는 돌리지 않았다. 항목별 현황은 `docs/mediatek/status.md` §11-A 가 정본이다.
+  QEMU 로는 돌리지 않았다. 항목별 현황은 삭제된 설계 문서 status §11-A 에 있었다.
 - **입력 대기(`waiting_for_input`) 판정의 기준값**(최종 구간 길이, 폴링 증가)은 측정한 값이 아니다.
   머신이 수신 폴링을 드물게 보고하므로(첫 폴링과 약 100만 회마다) 보고 사이 증가로 판단한다.
 - **프리로더의 `is_full`** 은 GFH 가 선언한 길이를 GFH 위치에서부터 센 값으로 비교한다. 그 필드의
@@ -280,7 +331,7 @@ SM-A136U(MT6833) 한 대를 수작업으로 끝까지 진행한 키트가 있었
 - **`INPUT.md` 슬롯표와 `.active` 는 스킬 지시를 읽은 에이전트가 쓴다.** 스크립트가 아니라서 시험은 지시 문구가 코드와
   맞는지만 본다. 에이전트가 실제로 올바르게 쓰는지는 확인하지 못했다.
 - 하드웨어 해시 선행 조건의 기계 검사는 **행의 유무와 모양만** 본다. 행을 누가 썼는지, (a) 가 정말 불가능했는지,
-  `hash` · `digest` · `signature` 계열의 말이 없는 기록은 보지 못한다 (`docs/mediatek/status.md` D6).
+  `hash` · `digest` · `signature` 계열의 말이 없는 기록은 보지 못한다 (설계 문서 status D6, 0.29.1 에서 삭제).
 - 실제 Linux 에서 `init` 이 sudo 사전 점검을 지나 apt 설치까지 가는 경로, 키트 `run.sh` 가 낸 `REHOST_MEMDUMP_REGION` 을
   실제 머신이 읽고 쓰기를 거부하는지는 확인하지 못했다 (가짜 `sudo` · 환경을 찍는 가짜 QEMU 로만).
 - `examples/a136u-mt6833/` 는 `.gitignore` 예외를 넣었으나 **커밋하지 않았다.**
