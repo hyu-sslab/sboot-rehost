@@ -219,8 +219,16 @@ J=$(hrun "$IT/fq_flat.py" none)
 chk "폴링 횟수가 늘지 않으면 waiting_for_input=false" "$(it_f "$J" 'd["waiting_for_input"]')" "False"
 J=$(hrun "$IT/fq_mute.py" none)
 chk "머신이 RX 를 보고하지 않으면 null (모른다는 것은 아니라는 뜻이 아니다)" "$(it_f "$J" 'd["waiting_for_input"]')" "None"
+# CC4: 표면이 있어도 도출된 게이트(input_plan.json)가 없으면 인터럽트 패턴을 보내지 않는다 (예전의 CR 세 번 기본값은 없다).
+# 파이프라인이 분석가에게 "파일을 쓰지 못하면 쓰지 말라, 하니스는 아무 패턴도 보내지 않고 출처를 absent 로 기록한다"고 말하는 것과 같은 계약이다.
 J=$(hrun "$IT/fq_parked.py" shell)
-chk "표면이 있으면 예전처럼 패턴을 준다 (회귀)" "$(it_f "$J" 'd["input_offered"]')" "True"
+chk "표면이 있어도 입력 계획이 없으면 패턴을 주지 않는다 — 출처 absent, 이유가 남는다 (기본값 없음)" \
+    "$(it_f "$J" '(d["input_offered"], d["bytes_sent"], d["source"], d.get("plan_note"))')" "(False, 0, 'absent', 'no input_plan.json')"
+printf '{"autoboot_interrupt": {"bytes": "\\r", "count": 3}}\n' > "$IT/hplan.json"
+python3 "$S/uart_harness.py" --console "$IT/hc.txt" --input-log "$IT/hi.txt" --summary "$IT/hs_plan.json" --plan "$IT/hplan.json" \
+    --timeout 5 --surface shell -- python3 "$IT/fq_parked.py" >/dev/null 2>&1
+chk "  도출된 입력 계획이 있으면 그 패턴을 준다 (출처 derived)" \
+    "$(it_f "$IT/hs_plan.json" '(d["input_offered"], d["source"], d["count"])')" "(True, 'derived', 3)"
 # run_full.sh → fingerprint.json → run_round.sh → observation.json 로 그대로 흐른다
 RP=$(new_ws parked); printf 'x' > "$RP/bl.bin"
 cat > "$BIN/fake-qemu-parked" <<EOF
@@ -358,9 +366,53 @@ printf '### #7 첫째\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: 비�
 printf '/* bypass:7 */\nint b;\n' > "$LW/06_machine/m.c"
 OUT=$(bash "$S/check_change.sh" "$LW" verify 2>/dev/null); RC=$?
 chk "태그가 장부의 #id 와 일치하면 통과 (종료 0)" "$RC:$(echo "$OUT" | it_j 'd["pass"]')" "0:True"
-printf '### #7 첫째\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: (기록 없음)\n' > "$LW/06_machine/bypasses.md"
-OUT=$(bash "$S/check_change.sh" "$LW" verify 2>/dev/null); RC=$?
-chk "부작용이 '(기록 없음)' 이면 거절 (종료 2)" "$RC:$(echo "$OUT" | it_j 'd["bypass_issues"] > 0')" "2:True"
+# 부작용이 비었거나 '(기록 없음)' 이면 종료 2 로 거절하는 경우는 tests/parts/verify_gates.sh 의 7 절이 이미 단언한다 (같은 단언을 두 번 두지 않는다).
+
+hdr "integration 10b. 일반 fixer 범위 — 한 파일·hunk 상한만 면제하고 우회 기록 검사는 그대로 건다 (CHANGE_SCOPE=general)"
+# 마지막 수단 fixer 는 전문가가 아직 없는 정지점의 공백을 메운다: 한 원인이 여러 파일·여러 곳에 걸칠 수 있다.
+GW="$IT/scope"; mkdir -p "$GW/06_machine"
+for f in a b; do seq 1 30 | sed 's/^/int v/;s/$/;/' > "$GW/06_machine/$f.c"; done
+printf '### #1 기준\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: 비어 있지 않은 설명\n' > "$GW/06_machine/bypasses.md"
+bash "$S/check_change.sh" "$GW" snapshot >/dev/null 2>&1
+# a.c 네 곳(1, 9, 17, 25행)과 b.c 한 곳 — 파일 2개, hunk 5개
+sed -e '1s/.*/int X1;/' -e '9s/.*/int X9;/' -e '17s/.*/int X17;/' -e '25s/.*/int X25;/' "$GW/06_machine/a.c" > "$GW/a.new" && mv "$GW/a.new" "$GW/06_machine/a.c"
+sed -e '5s/.*/int Y5;/' "$GW/06_machine/b.c" > "$GW/b.new" && mv "$GW/b.new" "$GW/06_machine/b.c"
+OUT=$(bash "$S/check_change.sh" "$GW" verify 2>/dev/null); RC=$?
+chk "전문가 범위: 소스 둘 · hunk 다섯은 반려 (종료 2, scope=specialist)" "$RC:$(echo "$OUT" | it_j 'd["pass"]'):$(echo "$OUT" | it_j 'd["scope"]')" "2:False:specialist"
+chk "... 사유가 한 회차 한 변경 위반이다" "$(echo "$OUT" | it_j '"한 회차 한 변경" in d["reason"]')" "True"
+OUT=$(CHANGE_SCOPE=general bash "$S/check_change.sh" "$GW" verify 2>/dev/null); RC=$?
+chk "일반 범위: 같은 변경이 통과 (종료 0, scope=general, 파일 2, hunk 4 이상)" "$RC:$(echo "$OUT" | it_j 'd["pass"]'):$(echo "$OUT" | it_j 'd["scope"]'):$(echo "$OUT" | it_j 'd["changed_files"]'):$(echo "$OUT" | it_j 'd["total_hunks"]>=4')" "0:True:general:2:True"
+OUT=$(CHANGE_SCOPE=other bash "$S/check_change.sh" "$GW" verify 2>/dev/null); RC=$?
+chk "알 수 없는 범위 값은 전문가 범위다 (면제가 새지 않는다)" "$RC:$(echo "$OUT" | it_j 'd["scope"]')" "2:specialist"
+# 면제는 두 검사뿐이다: 새 우회 기록의 부작용이 비면 일반 범위도 반려한다
+printf '### #2 둘째\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: (기록 없음)\n' >> "$GW/06_machine/bypasses.md"
+OUT=$(CHANGE_SCOPE=general bash "$S/check_change.sh" "$GW" verify 2>/dev/null); RC=$?
+chk "일반 범위도 우회 기록 검사는 그대로: 부작용 (기록 없음) 은 반려 (종료 2)" "$RC:$(echo "$OUT" | it_j 'd["pass"]')" "2:False"
+# 네 항목 검사도 면제되지 않는다. 글자(스크립트의 철자)가 아니라 동작으로 묶는다: 일반 범위에서 이 검사를 건너뛰는
+# 어떤 철자의 변경이든 아래 넷 중 하나가 통과해 버린다. 새 기록 #2 가 네 항목을 다 갖추면 통과(대조군)하고,
+# 하나라도 빠지면 반려한다. 소스 변경(파일 2 · hunk 5)은 위와 그대로라서 면제된 검사는 이 반려의 원인이 될 수 없다.
+for miss in none 대상 이유 방법 부작용; do
+    printf '### #1 기준\n- 대상: t\n- 이유: r\n- 방법: m\n- 부작용: 비어 있지 않은 설명\n' > "$GW/06_machine/bypasses.md"
+    {
+        printf '### #2 둘째\n'
+        for f in 대상 이유 방법 부작용; do
+            [ "$f" = "$miss" ] || printf -- '- %s: 비어 있지 않은 설명\n' "$f"
+        done
+    } >> "$GW/06_machine/bypasses.md"
+    OUT=$(CHANGE_SCOPE=general bash "$S/check_change.sh" "$GW" verify 2>/dev/null); RC=$?
+    if [ "$miss" = none ]; then
+        chk "일반 범위: 새 기록이 네 항목을 다 갖추면 통과 (종료 0, scope=general, bypass_ok=true) — 아래 반려의 대조군" \
+            "$RC:$(echo "$OUT" | it_j 'd["pass"]'):$(echo "$OUT" | it_j 'd["scope"]'):$(echo "$OUT" | it_j 'd["bypass_ok"]')" "0:True:general:True"
+    else
+        chk "일반 범위도 새 기록에서 '$miss' 항목이 빠지면 반려 (종료 2, bypass_ok=false, 사유가 4 항목)" \
+            "$RC:$(echo "$OUT" | it_j 'd["pass"]'):$(echo "$OUT" | it_j 'd["scope"]'):$(echo "$OUT" | it_j 'd["bypass_ok"]'):$(echo "$OUT" | it_j '"4 항목" in d["reason"]')" \
+            "2:False:general:False:True"
+    fi
+done
+# 변경이 아예 없으면 일반 범위도 반려한다
+bash "$S/check_change.sh" "$GW" restore >/dev/null 2>&1
+OUT=$(CHANGE_SCOPE=general bash "$S/check_change.sh" "$GW" verify 2>/dev/null); RC=$?
+chk "일반 범위도 변경이 없으면 반려 (종료 2)" "$RC:$(echo "$OUT" | it_j 'd["pass"]')" "2:False"
 
 hdr "integration 11. C5: sync_machine.sh — 워크스페이스를 따라 qemu_targets.txt 가 정리되고, machine_full.c 가 hw/arm/<기계>.c 로 간다"
 SW="$IT/sync"; QT="$IT/qtree"; mkdir -p "$SW/06_machine" "$QT/hw/arm"

@@ -527,7 +527,11 @@ async function main() {
     // item 9: the cmdline plan names its partition, and build_lu.py really reads these keys the way the prompt says
     const c9 = an.slice(an.indexOf('9. KERNEL COMMAND LINE'), an.indexOf('10. KERNEL SIDE'))
     check('H3: item 9 puts "partition" (and an optional "offset") in the cmdline_plan.json shape', has(c9, '"partition": "<the partition the bootloader reads the command line') && has(c9, 'optional "offset": <bytes from the start of that partition, default 0>'), c9.slice(0, 700))
-    check('H3: ... says a source that is not a partition writes nothing (warning_cmdline), that a plan naming nothing falls back to param (warning_cmdline_target, a guess), and that the Build step reports both', has(c9, 'prints warning_cmdline.') && has(c9, 'warning_cmdline_target - that name is a guess') && has(c9, 'Both are warning_* keys: the Build step reports them to the supervisor'), c9.slice(300))
+    check('H3: ... says a source that is not a partition writes nothing (warning_cmdline); for this (MediaTek) family a plan naming nothing writes nothing either - the param fallback is not offered - and the Build step reports the warning', has(c9, 'prints warning_cmdline.') && has(c9, 'writes nothing for this family either') && !has(c9, 'warning_cmdline_target') && has(c9, 'the Build step reports it to the supervisor'), c9.slice(300))
+    // the same item for an Exynos run keeps the param fallback it always described, and says the name is a guess
+    const ex9 = (await analystPrompt({ soc_family: 'exynos', arch: 'arm64', target: 'F1' }, { family: 'exynos', prior: { ...MT_PRIOR, bl_surface: 'shell', stages: [A64_STAGE] } })).an
+    const e9 = ex9.slice(ex9.indexOf('9. KERNEL COMMAND LINE'), ex9.indexOf('10. KERNEL SIDE'))
+    check('H3: ... and for an Exynos run a plan naming nothing still falls back to param with warning_cmdline_target (a guess), the Build step reporting both', has(e9, 'falls back to a partition literally') && has(e9, 'warning_cmdline_target - that name is a guess') && has(e9, 'Both are warning_* keys: the Build step reports them to the supervisor'), e9.slice(300))
     const lu = (plan, extraParts) => {
       const w = mktmp('lu')
       W(path.join(w, 'fw', 'a.bin'), 'A'.repeat(2048)); W(path.join(w, 'fw', 'b.bin'), 'B'.repeat(2048)); W(path.join(w, 'fw', 'p.bin'), 'P'.repeat(2048))
@@ -668,7 +672,11 @@ async function main() {
       'static-analyzer escalation', 'static-analyzer memdump evidence', 'supervisor', 'fault-classifier', 'specialist fixer']
     const NO_FAMILY = ['shell relay', 'verifier', 'package']
     check('S: ' + agentCalls + ' agent() call sites = ' + DELEGATION_SITES.length + ' delegation sites + ' + NO_FAMILY.length + ' that read no family material', agentCalls === DELEGATION_SITES.length + NO_FAMILY.length, 'agent( count ' + agentCalls)
-    check('S: every delegation site puts familyContext() in its prompt (' + kitCalls + ' of ' + DELEGATION_SITES.length + ')', kitCalls === DELEGATION_SITES.length, 'familyContext() calls ' + kitCalls)
+    // the two fixer prompts (the specialists' and the last-resort fixer's) share ONE context text, fixerContext(), which holds the one
+    // familyContext() call for both: so the sites are counted by calls, and the shared helper is checked to serve exactly the two of them
+    const fixerCtxCalls = (code.match(/\bfixerContext\(/g) || []).length - 1                  // minus the definition
+    const directKit = kitCalls - 1                                                              // minus the call inside fixerContext() itself
+    check('S: every delegation site puts familyContext() in its prompt (' + directKit + ' direct calls + the shared fixerContext() for ' + fixerCtxCalls + ' fixer prompts = ' + DELEGATION_SITES.length + ' sites)', directKit + fixerCtxCalls === DELEGATION_SITES.length && fixerCtxCalls === 2 && /function fixerContext\([^)]*\) \{[\s\S]*?familyContext\(\)[\s\S]*?\n\}/.test(code), 'familyContext() calls ' + kitCalls + ', fixerContext() calls ' + fixerCtxCalls)
     check('S: the real MediaTek profile names at least one table and a runbook (the checks above would be vacuous otherwise)', (KIT.knowledge || []).length >= 1 && !!KIT.runbook, JSON.stringify(KIT))
     check('S: no device value (an address) lives in pipeline.js', !/0x[0-9a-fA-F]{3,}/.test(code), (code.match(/0x[0-9a-fA-F]{3,}/g) || []).join(','))
     check('S: KNOWLEDGE is no longer a constant', !/\bconst KNOWLEDGE\b/.test(code) && /\blet KNOWLEDGE\b/.test(code), '')

@@ -97,7 +97,7 @@ async function main() {
     check('A: grade text logged', r.logs.some(l => has(l, 'F2 (verify_ok 우회 3건)')), r.logs.join('\n'))
     check('A: .sboot_version marker command is the first call', r.calls[0].label === 'workspace-marker' && has(r.calls[0].prompt, '.sboot_version') && has(r.calls[0].prompt, '.claude-plugin/plugin.json'), r.calls[0].prompt)
     check('A: marker never overwrites and skips a resumed workspace', has(r.calls[0].prompt, 'if [ -e "$WS/.sboot_version" ]') && has(r.calls[0].prompt, 'rounds.jsonl'), '')
-    check('A: carve/stage_map get --arch in the prior prompt', (() => { const p = byLabel(r, /^analyze$/)[0]; return has(p.prompt, 'pass --arch arm32 to EVERY carve_disasm.py call') && has(p.prompt, '--arch arm32 --profile mediatek --origin container'); })(), '')
+    check('A: carve/stage_map get --arch in the prior prompt', (() => { const p = byLabel(r, /^analyze$/)[0]; return has(p.prompt, 'pass --arch arm32 --family mediatek to EVERY carve_disasm.py call') && has(p.prompt, '--arch arm32 --profile mediatek --origin container'); })(), '')
     check('A: prior prompt has the channel column + banner-first kernel_alive + hardware-SHA branch', (() => { const p = byLabel(r, /^analyze$/)[0].prompt; return has(p, '<milestone>\\t<token>[\\t<channel>]') && has(p, 'banner\n') !== undefined && has(p, 'HARDWARE') && has(p, 'reached_bypassed') && has(p, 'MEMORY-DUMP CHANNEL'); })(), '')
     check('A: prior prompt no longer calls a surface of none a hard blocker', !has(byLabel(r, /^analyze$/)[0].prompt, '"none" is a hard\n'), '')
     check('A: prior prompt no longer says the images verify unpatched unconditionally', !has(byLabel(r, /^analyze$/)[0].prompt, 'The images are genuinely signed, so verification is expected to\n   PASS unpatched'), '')
@@ -533,7 +533,8 @@ async function main() {
     const help = (script, ...a) => { const r = spawnSync('python3', [path.join(repo, 'scripts', script), ...a], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }); return r.stdout + r.stderr }
     const src = fs.readFileSync(PJ, 'utf8')
     const pairs = [
-      ['build_lu.py', ['--help'], ['--medium'], 'build_lu.py --medium'],
+      ['build_lu.py', ['--help'], ['--medium', '--family'], 'build_lu.py --medium/--family'],
+      ['carve_disasm.py', ['--help'], ['--arch', '--family', 'carve_check'], 'carve_disasm.py --arch/--family'],
       ['stage_map.py', ['--help'], ['--origin', '--partition', '--arch', '--profile', '--out'], 'stage_map.py --origin/--partition/--arch/--profile/--out'],
       ['patch_qemu_core.py', ['--help'], ['--family'], 'patch_qemu_core.py --family'],
       ['memdump_observe.py', ['derive', '--help'], ['--bootloader-log', '--cmdline-file', '--out'], 'memdump_observe.py derive'],

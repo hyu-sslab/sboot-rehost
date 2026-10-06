@@ -39,6 +39,17 @@
  * paths, because an agent's working directory is not the plugin root - so a new family
  * is a profile line, not a prompt edit.
  *
+ * Family-neutral paths. The scripts that carry a per-family default (build_lu.py: the default
+ * layout and the command-line fallback; carve_disasm.py: the string and size yardsticks) are always
+ * told --family, narrowed to exynos | mediatek | generic (familyFlag), so a vendor default reaches
+ * only the family it was derived for. The UFS storage skeleton is offered by medium and family, and
+ * an undecided carve verdict (carve_is_full null) goes on, journaled as undetermined: only false stops.
+ *
+ * One apply step. A specialist's change and the last-resort fixer's both go through applyChange:
+ * check_change.sh verify, restore on a violation, sync, ninja, record - a rejected change is rolled
+ * back and recorded as reverted, never counted as a move. A fixer that cannot settle a question
+ * answers no_new_change with the question in `rationale`; the next escalation is handed it as FOCUS.
+ *
  * Goal ladder. Every rung has a state: reached / reached_bypassed / not_reached.
  * `reached_goals` lists only rungs the run observed; a rung the loop stepped over
  * because a higher one was observed is `passed_over`, not reached. The surface
@@ -275,6 +286,60 @@ const DOC_STYLE =
   `- 수치에는 근거 파일을 붙인다. "오래 걸렸다"가 아니라 "1시간 40분 (rounds.jsonl)".\n` +
   `- 확인하지 못한 것은 확인하지 못했다고 쓴다. 빈칸을 추측으로 채우지 않는다.\n`
 
+/* The rules every fixer shares - the six specialists and the last-resort fixer - written ONCE and appended
+ * to every fixer prompt (the specialist loop and runGeneralFixer), the way DOC_STYLE is appended to a prompt
+ * that writes a document. agents/fixer-*.md keep only what is specific to one fixer, and each says so in one
+ * line. The text is spelled out in full, never cited by number or by file: the plugin's CLAUDE.md is not
+ * visible to a subagent, and a prompt is always read where a pointer to a file may be skipped. No value of
+ * any firmware belongs in it (no address, no partition name). It is one run of single-quoted literals with
+ * no blank line, so tests/pipeline_sim/fixer_rules.js can evaluate it alone: family_kit.sh and canon.sh pin
+ * its wording through that, and scenarios_neutral.js (V6) checks that every fixer prompt carries it whole. */
+const FIXER_RULES =
+  '\nRules every fixer follows - the six specialists and the last-resort fixer share this one text, and your ' +
+  'agent file keeps only what is specific to you. A change that breaks one of them is rolled back at the gate ' +
+  'or does not count as a round.\n\n' +
+  'Family knowledge and the runbook for this target\'s family are provided by the pipeline in this prompt ' +
+  '(the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working ' +
+  'directory). **Read them before you act**: they hold the family\'s stop-point rows and the order of work, ' +
+  'and they outrank an instinct carried over from another family. They hold shapes, never values for your ' +
+  'target - the values are still derived.\n\n' +
+  '1. **One change per round.** Never bundle two fixes; otherwise nobody can tell which one worked. Your ' +
+  'agent file says what counts as one (one place, one wall, or one mechanism). `scripts/check_change.sh` ' +
+  'checks your diff before it is built. A specialist\'s change is also limited to one source file and a few ' +
+  'hunks; the last-resort fixer\'s is not (one mechanism may span several places), but the bypass-record ' +
+  'checks bind both. A blocked change is rolled back and does not count as a round.\n' +
+  '2. **No speculative stubs, no adaptive toggles.** Anything shaped like "return a different value after ' +
+  'the Nth read" (twelve reads of zero, then all ones) sends the firmware down a wrong branch and produces ' +
+  'an accidental-looking pass that reproduces on no other firmware. Model constants only.\n' +
+  '3. **The machine never speaks for the firmware.** Do not make the machine print a string, fill its own ' +
+  'receive buffer, or call a handler through a trampoline so that progress shows: what our own machine ' +
+  'produces is not evidence that the guest reached anything, and verification marks such a run UNVERIFIED. ' +
+  'The machine\'s own host diagnostics (info_report lines on stderr) are not guest evidence either.\n' +
+  '4. **Record every change as a bypass** in `06_machine/bypasses.md` with `대상 / 이유 / 방법 / 부작용`. A ' +
+  'patch of the firmware is written down as a patch, never described as a normal model of the hardware. ' +
+  'The 부작용 is never empty and never `(기록 없음)`; the entry has a heading `#<id>`, may carry the line ' +
+  '`- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each patch-table row in the machine source is tagged ' +
+  '`/* bypass:<id> */`. `check_change.sh` rejects a **new or edited** entry that breaks these (exit 2, ' +
+  'naming the entry) and the change is rolled back; an entry from an earlier round is not held against ' +
+  'you. The tag rows are cross-checked only when at least one tag exists in the machine sources (a tag ' +
+  'with no entry, a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged ' +
+  'is **not** caught for you: tag every row.\n' +
+  '5. **Never repeat a change.** Check `change_key` in the rounds.jsonl the prompt names: the same change ' +
+  'twice is not a new move, and pretending otherwise makes exhaustion unreachable.\n' +
+  '6. **If you do not know where a value comes from, do not fix it.** An open question you cannot settle ' +
+  'yourself goes in "rationale", with no_new_change=true: state what you could not tell and what would ' +
+  'decide it. The pipeline passes that text to the static-analyzer\'s next derivation; no other field of ' +
+  'your answer carries a question.\n' +
+  '7. **When stalling, suspect the previous bypass first.** When the prompt says the run is stalling, read ' +
+  'the 부작용 field of the earlier entries in `bypasses.md` before you add anything new: one of them may ' +
+  'be the cause of the current wall.\n' +
+  '8. **When you have no untried change left, say so** (no_new_change=true). That value feeds the stop ' +
+  'condition, so inflating it means the loop never ends; a change you expect to move nothing is not a ' +
+  'move.\n' +
+  '9. **Output language.** `bypasses.md`, `one_line_progress` and every other document the user reads ' +
+  '(`fixer_candidates.md` for the last-resort fixer) are written in natural Korean. Keep addresses, ' +
+  'symbols, register names, offsets, opcodes and encodings verbatim.\n'
+
 // --- helpers -----------------------------------------------------------------
 
 /* Quote arbitrary text for bash.
@@ -331,6 +396,19 @@ function inBash(script, orTrue = false) {
 function familyContext() {
   return `Family knowledge: ${familyKnowledge.length ? familyKnowledge.map(abs).join(', ') : '(none)'}\n` +
          `Runbook: ${familyRunbook ? abs(familyRunbook) : '(none)'}\n`
+}
+
+/* The family as scripts/build_lu.py and scripts/carve_disasm.py take it (--family): the profile
+ * family that was actually read, narrowed to the three values those scripts know - exynos,
+ * mediatek, generic. A family with a profile of its own but no entry in the scripts (and an
+ * unknown name, which family_kit.py already turns into generic) is `generic`: a vendor default
+ * - a layout, a command-line fallback, a string yardstick - applies only to the family it was
+ * derived for, never to "everything else". The pipeline always passes the flag; the scripts keep
+ * their old behaviour only when a caller leaves it out. */
+const SCRIPT_FAMILIES = ['exynos', 'mediatek']
+function familyFlag() {
+  const f = String(familyName ?? '').trim().toLowerCase()
+  return SCRIPT_FAMILIES.includes(f) ? f : 'generic'
 }
 
 /* What family_kit.py printed, made safe to use. Never throws: a profile that cannot
@@ -450,20 +528,12 @@ function waitingForInput(obs) {
  * mean the same thing - the fault has no owner - so both carry the supervisor's
  * treatment plan, which is more useful here than anywhere else because this fixer
  * has no table telling it where to look. */
-function runGeneralFixer(round, goal, why, plan, obs, cls, derivedTable) {
+function runGeneralFixer(round, goal, why, plan, obs, cls, derivedTable, suspectPriorBypass = false) {
   return agent(
     `Round ${round}, goal ${goal}, target ${target}. You are the last resort.\n` +
     `${why}\n` +
-    `Classification: ${cls?.category ?? 'unknown'}   ` +
-    `Evidence: ${JSON.stringify(cls?.evidence ?? {})}\n` +
-    `Fingerprint: ${fingerprintText(obs)}\n` +
-    `Console: ${obs?.console}\nSummary: ${obs?.summary}\nFull trace: ${obs?.trace}\n` +
-    `Derived facts: ${staticDoc}\nStop points derived so far:\n${derivedTable}\n` +
-    familyContext() +
-    channelsText(obs, round) +
+    fixerContext(round, obs, cls, derivedTable, suspectPriorBypass) +
     (plan ? `Supervisor's treatment plan: ${plan}\n` : '') +
-    `Machine sources: ${workdir}/06_machine/   Bypasses: ${workdir}/06_machine/bypasses.md\n` +
-    `Already attempted: ${workdir}/rounds.jsonl - never repeat an existing change_key\n` +
     `Build (BOTH commands, in this order - editing the workspace source alone ` +
     `leaves the QEMU tree compiling the previous version):\n` +
     `  bash "${PLUGIN}/scripts/sync_machine.sh" "${workdir}" ${machine}\n` +
@@ -471,14 +541,37 @@ function runGeneralFixer(round, goal, why, plan, obs, cls, derivedTable) {
     `Treat ONE mechanism. You may touch several places only if they are parts of ` +
     `one cause, and you must say in one sentence why they are one.\n` +
     `Then rebuild, and report build failures verbatim.\n` +
-    `Append the four-field bypass entry to bypasses.md, and record what you did ` +
-    `in ${workdir}/fixer_candidates.md so a real specialist can be written later - ` +
-    `that record is half the job, not an afterthought.\n` +
+    `Record what you did in ${workdir}/fixer_candidates.md so a real specialist can be ` +
+    `written later - that record is half the job, not an afterthought.\n` +
+    `The pipeline then runs scripts/check_change.sh on your change. The one-source-file and hunk ` +
+    `limits that bind a specialist do NOT bind you (one mechanism may span several places and files); ` +
+    `the bypass-record checks bind you exactly as they bind a specialist. What it rejects is rolled ` +
+    `back and does not count as a round.\n` +
     `If the mechanism is not understood, do not guess: answer no_new_change=true ` +
     `and the run goes back to derivation. You have the widest scope here, so that ` +
-    `answer is what stands between an honest stop and an endless run.`,
+    `answer is what stands between an honest stop and an endless run.\n` +
+    FIXER_RULES,
     { agentType: GENERAL_FIXER, schema: GENERAL_SCHEMA, model: 'opus', effort: 'high',
       label: `general-${round}`, phase: 'Loop' })
+}
+
+/* The context every fixer prompt starts from: what stopped, what is known about it, and where the
+ * sources and the record of earlier attempts are. The specialists and the last-resort fixer used to
+ * build this twice and drift; it is one text now. What differs - the intro, the treatment plan,
+ * how a change is to be made and how to decline - stays with each caller. */
+function fixerContext(round, obs, cls, derivedTable, suspectPriorBypass) {
+  return `Classification: ${cls?.category ?? 'unknown'}   Evidence: ${JSON.stringify(cls?.evidence ?? {})}\n` +
+    `Fingerprint: ${fingerprintText(obs)}\n` +
+    `Console: ${obs?.console}\nSummary: ${obs?.summary}\nFull trace: ${obs?.trace}\n` +
+    `Derived facts: ${staticDoc}  (read it - the analyst appends there every round)\n` +
+    `Stop points derived for this firmware:\n${derivedTable}\n` +
+    familyContext() +
+    channelsText(obs, round) +
+    `Machine sources: ${workdir}/06_machine/   Bypass record: ${workdir}/06_machine/bypasses.md\n` +
+    `Already attempted: ${workdir}/rounds.jsonl - never repeat an existing change_key\n` +
+    (suspectPriorBypass
+      ? `The run is stalling. Suspect the side effects of an earlier bypass before adding a new one.\n`
+      : '')
 }
 
 /* The fingerprint as the classifier and the fixers should see it.
@@ -650,7 +743,10 @@ const ANALYST_SCHEMA = {
   type: 'object',
   properties: {
     mode: { type: 'string' },
+    // carve_check's verdict as printed: true, false, or null (undetermined - a family with no yardstick
+    // and no container-header evidence). Only false stops the run; carve_note says why it is null.
     carve_is_full: { type: ['boolean', 'null'] },
+    carve_note: { type: ['string', 'null'] },
     assets_ok: { type: ['boolean', 'null'] },
     bl_surface: { type: ['string', 'null'] },
     // The derived stage map, as stage_map.json recorded it (schema v2): per stage
@@ -787,7 +883,6 @@ const GENERAL_SCHEMA = {
     changes: { type: 'array' },
     build_ok: { type: ['boolean', 'null'] },
     build_error: { type: ['string', 'null'] },
-    bypass_doc: { type: 'boolean' },
     candidate_doc: { type: 'boolean' },
     one_line_progress: { type: ['string', 'null'] },
     rationale: { type: ['string', 'null'] },
@@ -795,19 +890,18 @@ const GENERAL_SCHEMA = {
   required: ['no_new_change'],
 }
 
+// Only what the pipeline reads. A question a fixer cannot settle has no field of its own: it goes in
+// `rationale` with no_new_change=true (rule 6 of FIXER_RULES), and escalationFocus() hands it on.
 const FIXER_SCHEMA = {
   type: 'object',
   properties: {
     fixer: { type: 'string' },
     not_mine: { type: 'boolean' },
     no_new_change: { type: 'boolean' },
-    category: { type: 'string' },
     change: { type: ['object', 'null'] },
     change_key: { type: ['string', 'null'] },
     rationale: { type: 'string' },
-    bypass_doc: { type: ['object', 'null'] },
     one_line_progress: { type: 'string' },
-    escalate: { type: ['object', 'null'] },
   },
   required: ['fixer'],
 }
@@ -1464,9 +1558,14 @@ const prior = await agent(
   `   read its log).\n` +
   `Profile hints: ${abs(familyProfile)} (hints about WHERE to look, never values)\n` +
   familyContext() +
-  `Architecture: pass --arch ${arch} to EVERY carve_disasm.py call and to stage_map.py - the\n` +
-  `carve yardstick and the disassembler mode depend on it, and the default (arm64) judges an\n` +
-  `AArch32 image wrongly. A stage whose own derived arch differs gets that arch.\n` +
+  `Architecture and family: pass --arch ${arch} --family ${familyFlag()} to EVERY carve_disasm.py call, and\n` +
+  `--arch ${arch} to stage_map.py - the carve yardstick and the disassembler mode depend on them, and the\n` +
+  `default (arm64) judges an AArch32 image wrongly. A stage whose own derived arch differs gets that arch.\n` +
+  `--family selects the string and size yardsticks carve_check measures against; a family with no\n` +
+  `yardstick of its own gets none, and with no container-header evidence either carve_check answers\n` +
+  `is_full null (undetermined) with a note. Report carve_check's answer as it is - carve_is_full true,\n` +
+  `false or null, and for null the note as carve_note; never turn null into true or false. The caller\n` +
+  `stops with BLOCKED_CARVE on false only; null goes on and is journaled as undetermined.\n` +
   archPromptNote() +
   `\nThis run rehosts ONE chain: the container is loaded once and every stage after\n` +
   `the first is reached by the firmware's own code. Derive it in this order.\n\n` +
@@ -1568,8 +1667,10 @@ const prior = await agent(
   `      "contiguous": <bool>, "empty_poll_budget": <N>, "one_shot": <bool>,\n` +
   `      "gate_addr": "0x...", "evidence": "<disassembly line + bytes>"}}\n` +
   `   Every property the harness needs must be its OWN FIELD. If you cannot\n` +
-  `   derive N, write no file - the harness then uses a documented default and\n` +
-  `   says it was a default.\n\n` +
+  `   derive N, write no file - the harness then sends NO interrupt pattern at all (it has no\n` +
+  `   built-in default to fall back on) and records the plan source as absent. Say 미확정 in\n` +
+  `   STATIC.md and what would decide it: a gate that needs an interrupt then stays unreachable,\n` +
+  `   which is an observation to report, not a gap to fill with a guessed pattern.\n\n` +
 
   `6. BOOT MEDIUM. The bootloader reads the next stage from it, so the model\n` +
   `   must answer. Derive from the DTB (authoritative) the controller register\n` +
@@ -1676,10 +1777,17 @@ const prior = await agent(
   `   uses the bootloader's own path and both strings already exist in the firmware.\n` +
   `   If the command line does not come from a partition on this firmware (built into the\n` +
   `   bootloader, or carried by the boot image header), write NO "partition" and put the real\n` +
-  `   origin in "source": build_lu.py then writes nothing and prints warning_cmdline. A plan that\n` +
-  `   names no partition at all (no "partition", no "source") falls back to a partition literally\n` +
-  `   called param and prints warning_cmdline_target - that name is a guess, so name the partition.\n` +
-  `   Both are warning_* keys: the Build step reports them to the supervisor. Do not guess.\n\n` +
+  `   origin in "source": build_lu.py then writes nothing and prints warning_cmdline. ` +
+  (familyFlag() === 'exynos'
+    ? `A plan that\n` +
+      `   names no partition at all (no "partition", no "source") falls back to a partition literally\n` +
+      `   called param and prints warning_cmdline_target - that name is a guess, so name the partition.\n` +
+      `   Both are warning_* keys: the Build step reports them to the supervisor. Do not guess.\n\n`
+    : `A plan that\n` +
+      `   names no partition at all (no "partition", no "source") writes nothing for this family either:\n` +
+      `   the param fallback belongs to one family's layout and build_lu.py is told --family ${familyFlag()}, so it\n` +
+      `   never guesses a partition name here. Name the partition. warning_cmdline is a warning_* key:\n` +
+      `   the Build step reports it to the supervisor. Do not guess.\n\n`) +
 
   `10. KERNEL SIDE (needed for the upper rungs): boot image layout, whether a\n` +
   `   ramdisk exists (ramdisk_size=0 means system-as-root - there is no\n` +
@@ -2011,6 +2119,22 @@ if (koUnconfirmed) {
     OK_SCHEMA)
 }
 
+// carve_check could not decide (is_full null: the family has no yardstick and the container carries no
+// header evidence of its size). Undetermined is not "partial": only a false verdict stops the run
+// (BLOCKED_CARVE above), and a null goes on - but it is said, with the analyst's reason, instead of
+// reading as a pass. An answer that carries no verdict at all is the same case (nothing was judged).
+if (prior && typeof prior.carve_is_full !== 'boolean') {
+  const why = String(prior.carve_note ?? '').replace(/\s+/g, ' ').trim() ||
+    (prior.carve_is_full === null ? 'carve_check printed is_full null and no note was reported'
+                                  : 'the analyst reported no carve verdict')
+  log(`[분석] carve 판정 불가(undetermined) — ${why}. BLOCKED_CARVE 는 false 일 때만 서므로 계속합니다.`)
+  await shell('carve-undetermined', 'Analyze',
+    `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('carve 판정')} ` +
+    `${shqWhole(`미확정 (carve undetermined) — 계속합니다. 이유: ${why}`)} ` +
+    `${shqWhole(`BLOCKED_CARVE 는 판정이 false 일 때만 선다 (--family ${familyFlag()} 의 기준자가 없고 컨테이너 헤더 근거도 없으면 null)`)} || true`,
+    OK_SCHEMA)
+}
+
 // The architecture was not derived by detect-arch, so the reading in `arch` stood in for it on the
 // strength of the two-reading stage map (archProbe). The analyst's own derivation went through, so the run goes
 // on - and the journal says what was checked and by whom, instead of letting a working guess read
@@ -2285,6 +2409,11 @@ let buildWarnings = []
 async function buildMachine(diagnosis) {
   const again = diagnosis != null
   const mediumFlag = mediumKind === 'emmc' || mediumKind === 'ufs' ? ` --medium ${mediumKind}` : ''
+  // The UFS host-controller skeleton is offered for a UFS medium, and for an undecided one only when
+  // the family is the one it was written for. It is never offered for eMMC, and never guessed at for an
+  // undecided medium of another family: a skeleton carries one vendor's window names and answers.
+  const mediumUndecided = mediumKind !== 'emmc' && mediumKind !== 'ufs'
+  const offerStorageHci = mediumKind === 'ufs' || (mediumUndecided && familyFlag() === 'exynos')
   const machineFile = `hw/arm/${machine.replace(/-/g, '_')}.c`
   return agent(
   (again
@@ -2365,18 +2494,28 @@ async function buildMachine(diagnosis) {
   `2. Fill ` +
   `${mixedChain ? abs('templates/machine_mixed_arch.c.tmpl')
                 : abs('templates/machine_full.c.tmpl') +
-                  (mediumKind === 'emmc' ? '' : ` plus ${abs('templates/storage_hci.c.tmpl')}`)} ` +
+                  (offerStorageHci ? ` plus ${abs('templates/storage_hci.c.tmpl')}` : '')} ` +
   `with values derived in STATIC.md and write ` +
   `${workdir}/06_machine/machine_full.c.\n` +
   `   Never invent a value that was not derived. Mark undetermined slots with a ` +
   `   comment instead of guessing.\n` +
   `   The storage model follows the MEDIUM: ${mediumKind === 'emmc'
-      ? 'eMMC, so model the eMMC controller (MSDC/SDHCI) and do NOT use storage_hci.c.tmpl, ' +
-        'which is a UFS host controller'
-      : mediumKind === 'ufs' ? 'UFS, so storage_hci.c.tmpl applies'
-      : 'undecided - model nothing the evidence does not support, and say 미확정'}.\n` +
+      ? 'eMMC, so model the eMMC controller (the SD/MMC host controller the DTB node names) and do ' +
+        'NOT use storage_hci.c.tmpl, which is a UFS host controller'
+      : mediumKind === 'ufs'
+        ? 'UFS, so storage_hci.c.tmpl applies - as a skeleton: its window names and return values are ' +
+          'examples to be derived from STATIC.md, not values to keep'
+      : offerStorageHci
+        ? 'undecided - storage_hci.c.tmpl is offered for this family but is only a skeleton (its window ' +
+          'names and return values are examples to be derived); model nothing the evidence does not ' +
+          'support, and say 미확정'
+        : 'undecided - no storage template is offered while the medium is open (storage_hci.c.tmpl is ' +
+          'a UFS skeleton written for one family); model nothing the evidence does not support, and say 미확정'}.\n` +
   `3. Synthesise the boot medium the bootloader reads the next stage from:\n` +
-  `   bash "${PLUGIN}/scripts/py.sh" build_lu.py "${workdir}" --out ${workdir}/fw/lu0.img${mediumFlag}\n` +
+  `   bash "${PLUGIN}/scripts/py.sh" build_lu.py "${workdir}" --out ${workdir}/fw/lu0.img${mediumFlag} --family ${familyFlag()}\n` +
+  `   --family ${familyFlag()} picks the default layout and the command-line fallback this family has; a family\n` +
+  `   that has none gets a neutral layout and a command line written only to the partition the plan or\n` +
+  `   the manifest names (otherwise warning_cmdline).\n` +
   `   Its GPT partition names must be the ones derived from the bootloader's own\n` +
   `   strings. A name we invented is a partition the firmware will never find.\n` +
   `   Set "medium" in ${workdir}/lu_manifest.json to ${mediumKind === 'emmc' || mediumKind === 'ufs'
@@ -2471,6 +2610,29 @@ function derivePlanCmd(n) {
     `# derived, plan = the JSON printed (null when none), reason = the reason line.`)
 }
 
+/* Questions a declining fixer left behind (rule 6 of FIXER_RULES): each is a fixer's own "rationale" for
+ * answering not_mine or no_new_change. They wait here until a derivation is asked for - the next
+ * escalation takes all of them as part of its FOCUS and the list starts empty again - so a question a
+ * fixer could not settle is not lost when the round ends with no change. Only the most recent few are
+ * kept (an old one has probably been overtaken), and each is cut to a length a prompt can carry. */
+const openQuestions = []
+function noteDecline(round, fixerName, answer) {
+  const why = String(answer?.rationale ?? '').replace(/\s+/g, ' ').trim()
+  if (!why) return
+  openQuestions.push({ round, fixer: fixerName, kind: answer?.not_mine ? 'not_mine' : 'no_new_change', why: why.slice(0, 500) })
+  if (openQuestions.length > 5) openQuestions.splice(0, openQuestions.length - 5)
+}
+
+/* `base` is the escalation's own focus (or null); the waiting questions are added after it and taken out. */
+function escalationFocus(base) {
+  if (!openQuestions.length) return base ?? null
+  const lines = openQuestions.splice(0).map(q => `  - round ${q.round}, ${q.fixer} (${q.kind}): ${q.why}`)
+  return (base ? `${base}\n\n` : '') +
+    `Open questions from fixers that declined (each answered no_new_change or not_mine and wrote what it ` +
+    `could not settle). Answer them from the binary or the trace; write a derived-stop-point row only for a ` +
+    `mechanism you can establish - an answer that is a guess is not a row:\n${lines.join('\n')}`
+}
+
 /* The static-analyzer's escalation: derive what is actually executing at the originating
  * exception, and WRITE IT DOWN in STATIC.md - the classifier and the fixers read that
  * table, not the analyst's answer. `focus` narrows the question (a hypothesis that needs
@@ -2478,6 +2640,7 @@ function derivePlanCmd(n) {
  * same round apart from the first. Returns the analyst's answer and the table as the
  * script measured it - the number of rows it ADDED, not the number the analyst claims. */
 async function runEscalation(round, goal, obs, tag, focus) {
+  focus = escalationFocus(focus)
   const esc = await agent(
     `Run in mode=escalation. Round ${round}, goal ${goal}.\n` +
     `The run is stalled or the stop point is unrecognised.\n` +
@@ -2614,6 +2777,113 @@ let inputWaitRounds = 0
 // How many times the region has been tried (see memdumpPlanKnown).
 let memdumpAttempts = 0
 
+/* The bash that puts ONE fixer change through the gate, into the tree that is compiled, and on the
+ * record - the same for a specialist's change and for the last-resort fixer's, so that nothing a fixer
+ * can do skips the check. `c`: round, goal, obs, category, fixer, changeKey, rationale, progress (the
+ * PROGRESS.md line), cause and fixText (the journal's words), newFacts. */
+function applyChangeCmd(c) {
+  // The last-resort fixer exists because not every stop point has a specialist: one mechanism may span
+  // several places and files, so for it check_change.sh skips ONLY the one-file and hunk limits
+  // (CHANGE_SCOPE=general). The bypass-record checks apply to every fixer.
+  const gateScope = c.fixer === GENERAL_FIXER ? 'CHANGE_SCOPE=general ' : ''
+  return `# 1) Change gate. On violation the edit is rolled back and the round is void.\n` +
+    `${gateScope}bash "${PLUGIN}/scripts/check_change.sh" "${workdir}" verify; GATE=$?\n` +
+    `if [ $GATE -ne 0 ]; then bash "${PLUGIN}/scripts/check_change.sh" "${workdir}" restore; fi\n` +
+    `# 2) Carry the edit into the tree ninja compiles. The fixer edits\n` +
+    `#    06_machine/machine.c; hw/arm/ holds the copy that is actually built.\n` +
+    `#    Without this the round rebuilds and runs the PREVIOUS binary, the\n` +
+    `#    fingerprint does not move, and a fix that was never in the image is\n` +
+    `#    recorded as futile.\n` +
+    `bash "${PLUGIN}/scripts/sync_machine.sh" "${workdir}" ${machine}; SYNC=$?\n` +
+    `# 3) Rebuild. Report build errors verbatim; never guess a fix.\n` +
+    `if [ $SYNC -eq 0 ]; then cd ~/qemu-build/qemu-10.2.2/build && ninja qemu-system-aarch64; ` +
+    `else echo "SYNC FAILED - 빌드를 건너뜁니다 (sync_ok=false 로 보고하세요)"; fi\n` +
+    `# 4) Human-readable one-line history\n` +
+    `echo ${shq(c.progress ?? '')} >> "${workdir}/PROGRESS.md"\n` +
+    `# 5) Journal entry\n` +
+    journalTryEnd(c.round, c.category ?? 'unknown', c.cause ?? '', c.fixText ?? '', c.obs?.summary ?? '') + `\n` +
+    `# 6) Machine-readable round record - exactly one line per round.\n` +
+    `#    The branch is bash, not a judgement call: recording both would put two\n` +
+    `#    identical fingerprints in rounds.jsonl and fake a stall.\n` +
+    `if [ $GATE -eq 0 ]; then\n` +
+    `  ` + recordRoundCmd(c.round, c.goal, c.obs, c.category, c.fixer, c.changeKey,
+                          'applied', c.newFacts, false, c.rationale) + `\n` +
+    `else\n` +
+    `  ` + recordRoundCmd(c.round, c.goal, c.obs, c.category, c.fixer, c.changeKey,
+                          'reverted', c.newFacts, false, c.rationale) + `\n` +
+    `fi\n` +
+    `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" metric phase=Loop round=${c.round} ` +
+    `event=apply_end tokens_total=${budget.spent()}\n` +
+    `\n# Report gate_pass from the check_change JSON, sync_ok from the ` +
+    `sync_machine.sh JSON (synced/unmapped), and build_ok from ninja.`
+}
+
+/* Apply one fixer change and say what became of it: 'continue' (the round is done - applied, or
+ * rolled back by the gate and recorded as reverted) or 'break' (the tree could not be built, the run
+ * stops). `c.builtOk` is the fixer's own report of its build, when it gave one: the build measured
+ * here wins, and a fixer's "false" stands only when this measurement did not contradict it. */
+async function applyChange(c) {
+  const applied = await shell(`apply-${c.round}`, 'Loop', applyChangeCmd(c), APPLY_SCHEMA)
+  const general = c.fixer === GENERAL_FIXER
+  if (applied && applied.gate_pass === false) {
+    log(`[루프] 회차 ${c.round}: ★ 한 변경 검문 불통과 — ${applied.gate_reason ?? ''} (되돌렸습니다)`)
+  }
+  if (applied && applied.sync_ok === false) {
+    // The edit never reached the tree that gets compiled, so the next round
+    // would measure the previous binary and read the fix as futile. That is a
+    // setup fault, not a firmware verdict - stop and say so.
+    await shell(`sync-blocker-${c.round}`, 'Loop',
+      `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
+      `detail=${shq(`회차 ${c.round} 머신 소스를 QEMU 트리로 반영하지 못했습니다: ${applied.sync_reason ?? ''}`)}`,
+      OK_SCHEMA)
+    log(`★ 정지 — 머신 소스가 QEMU 트리에 반영되지 않았습니다 (${applied.sync_reason ?? ''}). ` +
+        `이 상태로 계속하면 고쳐도 이전 바이너리를 측정합니다.`)
+    stopped = true; stopReason = 'BLOCKED_BUILD'
+    return 'break'
+  }
+  if ((applied && applied.build_ok === false) || (c.builtOk === false && applied?.build_ok !== true)) {
+    await shell(`${general ? 'general-' : ''}build-blocker-${c.round}`, 'Loop',
+      `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
+      `detail=${shq(`회차 ${c.round} ${general ? 'fixer-general ' : ''}재빌드 실패`)}`,
+      OK_SCHEMA)
+    stopped = true; stopReason = 'BLOCKED_BUILD'
+    return 'break'
+  }
+  roundLog.push({ round: c.round, goal: c.goal, category: c.category, fixer: c.fixer,
+                  change_key: c.changeKey, rationale: c.rationale })
+  return 'continue'
+}
+
+/* The last-resort fixer's answer, settled. It is reached three ways - the supervisor sends a stop
+ * point straight to it, every ranked specialist declined, or QEMU aborted after the guest had printed
+ * - and all three end the same: it declines (and the round is recorded as a stall), or its change goes
+ * through applyChange (the same gate as a specialist's: check_change.sh, rollback, rebuild, record).
+ * Returns 'continue' or 'break'. `o`: declineLabel (the shell label's stem), declineNote (the journal's
+ * words), newFacts (analyst facts counted this round), cause (the journal's cause for an applied change,
+ * when it is not the fixer's own rationale), stopOnDecline (a decline ends the run as BLOCKED_BUILD - for a
+ * QEMU abort, where nothing is left to derive from). */
+async function settleGeneral(gen, round, goal, obs, category, o) {
+  if (!gen || gen.no_new_change || !gen.change_key) {
+    log(`[루프] 회차 ${round}: fixer-general 도 새로 시도할 변경이 없습니다.`)
+    noteDecline(round, GENERAL_FIXER, gen)
+    await shell(`${o.declineLabel}-${round}`, 'Loop',
+      journalTryEnd(round, category, `${o.declineNote}${gen?.rationale ? ` — ${gen.rationale}` : ''}`,
+                    o.stopOnDecline ? '시도할 변경 없음' : '도출로 이관', obs?.summary ?? '') + `\n` +
+      recordRoundCmd(round, goal, obs, category, GENERAL_FIXER, null, 'stall', o.newFacts, true),
+      OK_SCHEMA)
+    if (o.stopOnDecline) { stopped = true; stopReason = 'BLOCKED_BUILD'; return 'break' }
+    return 'continue'
+  }
+  log(`[루프] 회차 ${round}: ★ fixer-general 이 처리 — ${gen.mechanism ?? ''}`)
+  return await applyChange({
+    round, goal, obs, category, fixer: GENERAL_FIXER, changeKey: gen.change_key,
+    rationale: gen.rationale, progress: gen.one_line_progress ?? '',
+    cause: o.cause ?? gen.rationale ?? gen.mechanism ?? '',
+    fixText: (gen.changes ?? []).map(x => `${x.file}: ${x.what}`).join(' / '),
+    newFacts: o.newFacts, builtOk: gen.build_ok,
+  })
+}
+
 while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
   const goal = goals[goalIndex]
   round += 1
@@ -2667,29 +2937,11 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
       '호출하지 않아 읽기는 되고 첫 쓰기에서 assert 로 죽는 경우.',
       null, obs, { category: 'qemu_abort', evidence: { assert: obs?.run_fault_line } }, '')
 
-    if (!fix || fix.no_new_change || !fix.change_key) {
-      log(`[루프] 회차 ${round}: qemu_abort 에 대해 시도할 변경이 없습니다.`)
-      await shell(`abort-decline-${round}`, 'Loop',
-        journalTryEnd(round, 'qemu_abort', String(obs?.run_fault_line ?? ''),
-                      '시도할 변경 없음', obs?.summary ?? '') + `\n` +
-        recordRoundCmd(round, goal, obs, 'qemu_abort', GENERAL_FIXER, null,
-                       'stall', 0, true),
-        OK_SCHEMA)
-      stopped = true; stopReason = 'BLOCKED_BUILD'
-      break
-    }
-
-    log(`[루프] 회차 ${round}: ★ qemu_abort 처리 — ${fix.mechanism ?? ''}`)
-    await shell(`abort-record-${round}`, 'Loop',
-      `echo ${shq(fix.one_line_progress ?? '')} >> "${workdir}/PROGRESS.md"\n` +
-      journalTryEnd(round, 'qemu_abort', String(obs?.run_fault_line ?? ''),
-                    (fix.changes ?? []).map(c => `${c.file}: ${c.what}`).join(' / '),
-                    obs?.summary ?? '') + `\n` +
-      recordRoundCmd(round, goal, obs, 'qemu_abort', GENERAL_FIXER, fix.change_key,
-                     'applied', 0, false, fix?.rationale),
-      OK_SCHEMA)
-    roundLog.push({ round, goal, category: 'qemu_abort', fixer: GENERAL_FIXER,
-                    change_key: fix.change_key, rationale: fix.rationale })
+    // A decline ends the run here (nothing is left to derive a QEMU abort from); a change goes through
+    // the same gate as every fixer's - check_change.sh, rollback, rebuild, record.
+    if (await settleGeneral(fix, round, goal, obs, 'qemu_abort', {
+          declineLabel: 'abort-decline', declineNote: String(obs?.run_fault_line ?? ''),
+          cause: String(obs?.run_fault_line ?? ''), newFacts: 0, stopOnDecline: true }) === 'break') break
     // No `round++` here: the loop head advances the counter. Incrementing it as well
     // skipped a number after every qemu_abort - the round log read 4, 6, 7 - and a
     // number nobody ran is a snapshot and a log file that do not exist.
@@ -2882,7 +3134,7 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
           OK_SCHEMA)
         const rebuilt = await buildMachine({
           round, reason: why,
-          change: `Rebuild the boot medium for ${mediumKind} (build_lu.py --medium ${mediumKind}, and ` +
+          change: `Rebuild the boot medium for ${mediumKind} (build_lu.py --family ${familyFlag()} --medium ${mediumKind}, and ` +
                   `"medium" in lu_manifest.json) and use the storage model that matches: ` +
                   (mediumKind === 'emmc'
                     ? 'the eMMC controller model - not the UFS host controller of storage_hci.c.tmpl'
@@ -3017,8 +3269,8 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
     `edit, build and run. Do not force a fit onto a specialist whose domain does ` +
     `not contain the fault - that produces a decline and wastes the round.\n\n` +
     (obs?.needs_layer_review
-      ? `★ ${obs?.futile_changes} changes have been applied and the fingerprint did ` +
-        `not move. Treating the symptom is not working. READ the machine sources ` +
+      ? `★ ${obs?.futile_changes} changes have been tried (applied, or rolled back by the gate) ` +
+        `and the fingerprint did not move. Treating the symptom is not working. READ the machine sources ` +
         `and the derived facts and judge the layer before routing anywhere.\n`
       : '') +
     `A bypass is a hypothesis about the hardware, and some of them turn out to be ` +
@@ -3072,37 +3324,10 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
     log(`[루프] 회차 ${round}: supervisor 판단 — 담당 fixer 없음, fixer-general 로 직행`)
     const gen = await runGeneralFixer(round, goal,
       `The supervisor found no implemented fixer whose domain contains this stop point.`,
-      sup?.treatment_plan, obs, null, derivedTable)
-
-    if (!gen || gen.no_new_change || !gen.change_key) {
-      log(`[루프] 회차 ${round}: fixer-general 도 새로 시도할 변경이 없습니다.`)
-      await shell(`general-decline-${round}`, 'Loop',
-        journalTryEnd(round, 'unowned', 'fixer-general 도 시도할 변경 없음',
-                      '도출로 이관', obs?.summary ?? '') + `\n` +
-        recordRoundCmd(round, goal, obs, 'unowned', GENERAL_FIXER, null,
-                       'stall', analystNewFacts, true),
-        OK_SCHEMA)
-      continue
-    }
-    if (gen.build_ok === false) {
-      await shell(`general-build-blocker-${round}`, 'Loop',
-        `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
-        `detail=${shq(`회차 ${round} fixer-general 재빌드 실패`)}`,
-        OK_SCHEMA)
-      stopped = true; stopReason = 'BLOCKED_BUILD'
-      break
-    }
-    log(`[루프] 회차 ${round}: ★ fixer-general 이 처리 — ${gen.mechanism ?? ''}`)
-    await shell(`general-record-${round}`, 'Loop',
-      `echo ${shq(gen.one_line_progress ?? '')} >> "${workdir}/PROGRESS.md"\n` +
-      journalTryEnd(round, 'unowned', gen.rationale ?? gen.mechanism ?? '',
-                    (gen.changes ?? []).map(c => `${c.file}: ${c.what}`).join(' / '),
-                    obs?.summary ?? '') + `\n` +
-      recordRoundCmd(round, goal, obs, 'unowned', GENERAL_FIXER, gen.change_key,
-                     'applied', analystNewFacts, false, gen?.rationale),
-      OK_SCHEMA)
-    roundLog.push({ round, goal, category: 'unowned', fixer: GENERAL_FIXER,
-                    change_key: gen.change_key, rationale: gen.rationale })
+      sup?.treatment_plan, obs, null, derivedTable, sup?.suspect_prior_bypass)
+    if (await settleGeneral(gen, round, goal, obs, 'unowned', {
+          declineLabel: 'general-decline', declineNote: 'fixer-general 도 시도할 변경 없음',
+          newFacts: analystNewFacts }) === 'break') break
     continue
   }
 
@@ -3481,14 +3706,8 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
   for (const candidate of candidates.slice(0, 3)) {
     chosen = candidate
     const attempt = await agent(
-      `Round ${round}, goal ${goal}. Classification: ${cls?.category}\n` +
-      `Evidence: ${JSON.stringify(cls?.evidence ?? {})}\n` +
-      `Fingerprint: ${fingerprintText(obs)}\n` +
-      `Originating exception block: ${obs?.origin_block}\n` +
-      `Derived facts: ${staticDoc}  (read it - the analyst appends there every round)\n` +
-      `Stop points derived for this firmware:\n${derivedTable}\n` +
-      familyContext() +
-      channelsText(obs, round) +
+      `Round ${round}, goal ${goal}.\n` +
+      fixerContext(round, obs, cls, derivedTable, sup?.suspect_prior_bypass) +
       `If one of these matches the fingerprint, apply its "시도할 변경" - it was ` +
       `derived from this exact target with evidence attached.\n` +
       (declined.length
@@ -3501,16 +3720,12 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
           `read, say so - you own this change, and you are the one who answers ` +
           `no_new_change.\n`
         : '') +
-      `Current sources: ${workdir}/06_machine/\n` +
-      `Already attempted: ${workdir}/rounds.jsonl - never repeat an existing change_key\n` +
-      `Bypass record: ${workdir}/06_machine/bypasses.md\n` +
-      (sup?.suspect_prior_bypass
-        ? `The run is stalling. Suspect the side effects of an earlier bypass before adding a new one.\n`
-        : '') +
-      `\nChange exactly ONE place and append the four-field bypass entry to bypasses.md.\n` +
-      `bypasses.md and the PROGRESS.md line are user-facing.\n` + DOC_STYLE +
-      `If this is not your area answer not_mine=true. If you have no untried change ` +
-      `left, answer no_new_change=true honestly - that feeds the stop condition.`,
+      `\nMake your one change now, or decline: not_mine=true when this is not your area (do not ` +
+      `force a fix), no_new_change=true when you have no untried change left.\n` +
+      `Answer with fixer, change (type, target, description; encoding and pre_image only for a ` +
+      `byte patch, otherwise null), change_key, rationale and one_line_progress. Set not_mine or ` +
+      `no_new_change only to decline.\n` + DOC_STYLE +
+      FIXER_RULES,
       { agentType: candidate, schema: FIXER_SCHEMA, label: `${candidate}-${round}`, phase: 'Loop' }
     )
     if (attempt && !attempt.not_mine && !attempt.no_new_change && attempt.change) {
@@ -3519,6 +3734,7 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
     }
     declined.push(`${candidate}(not_mine=${attempt?.not_mine === true}, ` +
                   `no_new_change=${attempt?.no_new_change === true})`)
+    noteDecline(round, candidate, attempt)
     log(`[루프] 회차 ${round}: ${candidate} 반려 ` +
         `(담당아님=${attempt?.not_mine === true}, 새 시도 없음=${attempt?.no_new_change === true})`)
   }
@@ -3534,105 +3750,20 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
     const gen = await runGeneralFixer(round, goal,
       `Every ranked specialist declined this stop point (${declined.join('; ')}), ` +
       `so it has no owner among the specialists.`,
-      sup?.treatment_plan, obs, cls, derivedTable)
-
-    if (!gen || gen.no_new_change || !gen.change_key) {
-      log(`[루프] 회차 ${round}: fixer-general 도 새로 시도할 변경이 없습니다.`)
-      await shell(`decline-${round}`, 'Loop',
-        journalTryEnd(round, cls?.category ?? 'unknown',
-                      `전문가 전원 반려(${declined.join('; ')}) 후 fixer-general 도 시도할 변경 없음`,
-                      '도출로 이관', obs?.summary ?? '') + `\n` +
-        recordRoundCmd(round, goal, obs, cls?.category, GENERAL_FIXER, null,
-                       'stall', analystNewFacts, true),
-        OK_SCHEMA)
-      continue
-    }
-
-    if (gen.build_ok === false) {
-      await shell(`general-build-blocker-${round}`, 'Loop',
-        `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
-        `detail=${shq(`회차 ${round} fixer-general 재빌드 실패`)}`,
-        OK_SCHEMA)
-      stopped = true; stopReason = 'BLOCKED_BUILD'
-      break
-    }
-
-    log(`[루프] 회차 ${round}: ★ fixer-general 이 처리 — ${gen.mechanism ?? ''}`)
-    await shell(`general-record-${round}`, 'Loop',
-      `echo ${shq(gen.one_line_progress ?? '')} >> "${workdir}/PROGRESS.md"\n` +
-      journalTryEnd(round, cls?.category ?? 'unknown',
-                    gen.rationale ?? gen.mechanism ?? '',
-                    (gen.changes ?? []).map(c => `${c.file}: ${c.what}`).join(' / '),
-                    obs?.summary ?? '') + `\n` +
-      recordRoundCmd(round, goal, obs, cls?.category, GENERAL_FIXER, gen.change_key,
-                     'applied', analystNewFacts, false, gen?.rationale),
-      OK_SCHEMA)
-    roundLog.push({ round, goal, category: cls?.category, fixer: GENERAL_FIXER,
-                    change_key: gen.change_key, rationale: gen.rationale })
+      sup?.treatment_plan, obs, cls, derivedTable, sup?.suspect_prior_bypass)
+    if (await settleGeneral(gen, round, goal, obs, cls?.category ?? 'unknown', {
+          declineLabel: 'decline',
+          declineNote: `전문가 전원 반려(${declined.join('; ')}) 후 fixer-general 도 시도할 변경 없음`,
+          newFacts: analystNewFacts }) === 'break') break
     continue
   }
 
-  const applied = await shell(`apply-${round}`, 'Loop',
-    `# 1) One-change gate. On violation the edit is rolled back and the round is void.\n` +
-    `bash "${PLUGIN}/scripts/check_change.sh" "${workdir}" verify; GATE=$?\n` +
-    `if [ $GATE -ne 0 ]; then bash "${PLUGIN}/scripts/check_change.sh" "${workdir}" restore; fi\n` +
-    `# 2) Carry the edit into the tree ninja compiles. The fixer edits\n` +
-    `#    06_machine/machine.c; hw/arm/ holds the copy that is actually built.\n` +
-    `#    Without this the round rebuilds and runs the PREVIOUS binary, the\n` +
-    `#    fingerprint does not move, and a fix that was never in the image is\n` +
-    `#    recorded as futile.\n` +
-    `bash "${PLUGIN}/scripts/sync_machine.sh" "${workdir}" ${machine}; SYNC=$?\n` +
-    `# 3) Rebuild. Report build errors verbatim; never guess a fix.\n` +
-    `if [ $SYNC -eq 0 ]; then cd ~/qemu-build/qemu-10.2.2/build && ninja qemu-system-aarch64; ` +
-    `else echo "SYNC FAILED - 빌드를 건너뜁니다 (sync_ok=false 로 보고하세요)"; fi\n` +
-    `# 4) Human-readable one-line history\n` +
-    `echo ${shq(fix?.one_line_progress ?? '')} >> "${workdir}/PROGRESS.md"\n` +
-    `# 5) Journal entry\n` +
-    journalTryEnd(round, cls?.category ?? '', fix?.rationale ?? '',
-                  fix?.change?.description ?? '', obs?.summary ?? '') + `\n` +
-    `# 6) Machine-readable round record - exactly one line per round.\n` +
-    `#    The branch is bash, not a judgement call: recording both would put two\n` +
-    `#    identical fingerprints in rounds.jsonl and fake a stall.\n` +
-    `if [ $GATE -eq 0 ]; then\n` +
-    `  ` + recordRoundCmd(round, goal, obs, cls?.category, chosen, fix?.change_key,
-                          'applied', analystNewFacts, false, fix?.rationale) + `\n` +
-    `else\n` +
-    `  ` + recordRoundCmd(round, goal, obs, cls?.category, chosen, fix?.change_key,
-                          'reverted', analystNewFacts, false, fix?.rationale) + `\n` +
-    `fi\n` +
-    `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" metric phase=Loop round=${round} ` +
-    `event=apply_end tokens_total=${budget.spent()}\n` +
-    `\n# Report gate_pass from the check_change JSON, sync_ok from the ` +
-    `sync_machine.sh JSON (synced/unmapped), and build_ok from ninja.`,
-    APPLY_SCHEMA)
-
-  if (applied && applied.gate_pass === false) {
-    log(`[루프] 회차 ${round}: ★ 한 변경 검문 불통과 — ${applied.gate_reason ?? ''} (되돌렸습니다)`)
-  }
-  if (applied && applied.sync_ok === false) {
-    // The edit never reached the tree that gets compiled, so the next round
-    // would measure the previous binary and read the fix as futile. That is a
-    // setup fault, not a firmware verdict - stop and say so.
-    await shell(`sync-blocker-${round}`, 'Loop',
-      `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
-      `detail=${shq(`회차 ${round} 머신 소스를 QEMU 트리로 반영하지 못했습니다: ${applied.sync_reason ?? ''}`)}`,
-      OK_SCHEMA)
-    log(`★ 정지 — 머신 소스가 QEMU 트리에 반영되지 않았습니다 (${applied.sync_reason ?? ''}). ` +
-        `이 상태로 계속하면 고쳐도 이전 바이너리를 측정합니다.`)
-    stopped = true; stopReason = 'BLOCKED_BUILD'
-    break
-  }
-  if (applied && applied.build_ok === false) {
-    await shell(`build-blocker-${round}`, 'Loop',
-      `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=BLOCKED_BUILD ` +
-      `detail=${shq(`회차 ${round} 재빌드 실패`)}`,
-      OK_SCHEMA)
-    stopped = true; stopReason = 'BLOCKED_BUILD'
-    break
-  }
-
-  roundLog.push({ round, goal, category: cls?.category, fixer: chosen,
-                  change_key: fix?.change_key, rationale: fix?.rationale })
+  // The gate, the tree, the record - the same step the last-resort fixer's change goes through.
+  if (await applyChange({
+        round, goal, obs, category: cls?.category, fixer: chosen, changeKey: fix?.change_key,
+        rationale: fix?.rationale, progress: fix?.one_line_progress ?? '',
+        cause: fix?.rationale ?? '', fixText: fix?.change?.description ?? '',
+        newFacts: analystNewFacts }) === 'break') break
 }
 
 const reachedAll = goalIndex >= goals.length
@@ -3995,7 +4126,7 @@ const verifier = await agent(
   `${workdir}/verdict_script.json is current` +
   `${stage1 ? ` (script verdict ${stage1.verdict}, gates ${stage1.gates_passed ?? '?'}/${stage1.gates_total ?? VERIFY_GATES}` +
              `, verify_bypass.count ${stage1.verify_bypass?.count ?? '?'})` : ''}.\n` +
-  `   ${stage1 ? 'Read it; re-run the command below only if you need explicit --pc values or it looks stale.'
+  `   ${stage1 ? 'Read it; re-run the command below only if it looks stale.'
                 : 'The pipeline could NOT obtain it - run the command below yourself first.'}\n` +
   `\`\`\`bash\n${verifyCommand()}\n\`\`\`\n` +
   `   It writes ${workdir}/verdict_script.json. The comparison material (verify_ref/, the\n` +
@@ -4003,8 +4134,8 @@ const verifier = await agent(
   `   The round measured is ${vRound}: console_${vRound}.txt, kernel_${vRound}.log (the memory-dump\n` +
   `   channel, when the run had one) and the trace ${vTrace || '(none recorded)'}.\n` +
   `   For the chain-trace item the script reads the stage entry PCs from stage_map.json (v2\n` +
-  `   entry_pc); if it reports it could not find them, re-run with explicit --pc values you\n` +
-  `   read yourself.\n\n` +
+  `   entry_pc); if it reports it could not find them, that item is not measured: say so in\n` +
+  `   VERIFICATION.md.\n\n` +
   `2. Re-verify that measurement against the raw logs and bytes.\n` +
   `   - Lowering the verdict (VERIFIED -> UNVERIFIED) is always yours to make. When in doubt, lower it.\n` +
   `   - Raising it (UNVERIFIED -> VERIFIED) is only valid with byte-level evidence. Without ` +

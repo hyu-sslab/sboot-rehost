@@ -18,9 +18,18 @@
 # there. A source file the round created (absent from the snapshot) is removed too, or its
 # `/* bypass:<id> */` rows would outlive the entry they point to.
 #
+# Scope. A specialist fixer's change is held to checks 1 and 2 below. The last-resort fixer
+# (fixer-general) exists because not every stop point has a specialist yet: it may treat ONE
+# coherent mechanism that crosses several places and files in one round. For it the pipeline
+# sets CHANGE_SCOPE=general and checks 1 and 2 do not apply. Every other check (an empty
+# change, 3, 4, 5) applies to both scopes unchanged: widening what may be touched never
+# widens what may go unrecorded.
+#
 # Checks:
-#   1. exactly one source file changed  (several files at once means a batched change)
-#   2. hunks within MAX_HUNKS           (default 3, a realistic ceiling for one change)
+#   1. exactly one source file changed  (several files at once means a batched change;
+#                                        not applied to CHANGE_SCOPE=general)
+#   2. hunks within MAX_HUNKS           (default 3, a realistic ceiling for one change;
+#                                        not applied to CHANGE_SCOPE=general)
 #   3. the bypass record has all four fields (대상 / 이유 / 방법 / 부작용)
 #   4. the record is usable: no empty 부작용 / "(기록 없음)", the optional 메타 line
 #      uses the vocabulary, and patch-table rows tagged /* bypass:<id> */ map one
@@ -45,7 +54,9 @@
 # The reason field is surfaced to the user, so it is written in Korean.
 #
 # Environment:
-#   MAX_HUNKS   allowed hunk count (default 3)
+#   MAX_HUNKS      allowed hunk count (default 3)
+#   CHANGE_SCOPE   "general" for the last-resort fixer: skips checks 1 and 2 only (see Scope).
+#                  Anything else, or unset, is the specialist scope.
 set -u
 
 WD="${1:-}"; OP="${2:-}"; ROUND="${3:-}"
@@ -65,6 +76,8 @@ PRE_LEDGER_NAME="$WD/08_docs/.record/pre_ledger.name"
 # accumulating for the rest of the run.
 ROUNDS="$WD/08_docs/.record/rounds"
 MAX_HUNKS="${MAX_HUNKS:-3}"
+# "general" = the last-resort fixer (see the header, Scope); every other value is the specialist scope.
+if [ "${CHANGE_SCOPE:-}" = general ]; then SCOPE=general; else SCOPE=specialist; fi
 
 # Prefer the current name, still accept the legacy one in older workspaces.
 bypass_file() {
@@ -176,9 +189,9 @@ print(" / ".join(i.get("message", "") for i in iss[:3]))
     pass=true; reason=""
     if [ "$changed_files" -eq 0 ]; then
         pass=false; reason="변경된 소스가 없습니다 (fixer 가 아무것도 고치지 않았습니다)"
-    elif [ "$changed_files" -gt 1 ]; then
+    elif [ "$SCOPE" != general ] && [ "$changed_files" -gt 1 ]; then
         pass=false; reason="소스 파일 ${changed_files} 개를 동시에 고쳤습니다 — 한 회차 한 변경 위반입니다"
-    elif [ "$total_hunks" -gt "$MAX_HUNKS" ]; then
+    elif [ "$SCOPE" != general ] && [ "$total_hunks" -gt "$MAX_HUNKS" ]; then
         pass=false; reason="변경 hunk 가 ${total_hunks} 개로 상한(${MAX_HUNKS})을 넘었습니다 — 여러 변경을 묶은 것으로 보입니다"
     elif [ "$bypass_ok" != true ]; then
         pass=false; reason="우회 기록 4 항목이 갖춰지지 않았습니다 (대상=$n_target 이유=$n_reason 방법=$n_method 부작용=$n_effect)"
@@ -186,8 +199,8 @@ print(" / ".join(i.get("message", "") for i in iss[:3]))
         pass=false; reason="우회 기록에 문제가 ${LEDGER_ISSUES} 건 있습니다: ${LEDGER_MSG}"
     fi
 
-    printf '{"pass":%s,"changed_files":%d,"total_hunks":%d,"changed":"%s","bypass_entries":%d,"bypass_ok":%s,"bypass_issues":%d,"reason":"%s"}\n' \
-        "$pass" "$changed_files" "$total_hunks" "$(echo "$changed_list" | sed 's/^ //')" \
+    printf '{"pass":%s,"scope":"%s","changed_files":%d,"total_hunks":%d,"changed":"%s","bypass_entries":%d,"bypass_ok":%s,"bypass_issues":%d,"reason":"%s"}\n' \
+        "$pass" "$SCOPE" "$changed_files" "$total_hunks" "$(echo "$changed_list" | sed 's/^ //')" \
         "$n_target" "$bypass_ok" "$LEDGER_ISSUES" "$reason"
 
     [ "$pass" = true ] || exit 2

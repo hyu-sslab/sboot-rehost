@@ -8,6 +8,9 @@
 # BLOCKED_KO(P8), 머신 빌드 프롬프트의 선독(P9), 그리고 다른 담당이 넘긴 것: 뒤 이미지마다 detect-arch(H1),
 # extract_boot_assets.sh 종료코드(H2), 분석가 프롬프트의 hash_engine 행·cmdline partition·memdump 계획(H3),
 # 주소 창 표(H5), verify 의 hash_engine · address_windows(H7), 에스컬레이션의 hash_engine(H8).
+# 그리고 중립화 회차(scenarios_neutral.js): 스크립트에 넘기는 --family 와 carve 판정 불가(V1), 저장소 골격의 제시 조건(V2),
+# 마지막 수단 fixer 의 변경도 check_change.sh 를 거친다(V3, 실제 검문 실행 V3x), fixer 가 답하는 필드와 남기는 질문(V4),
+# 모든 fixer 프롬프트의 공통 맥락(V5), 여섯 전문가와 마지막 수단 fixer 의 프롬프트가 모두 같은 규칙 본문 FIXER_RULES 로 끝난다(V6).
 #
 # pipeline.js 는 에이전트를 부르는 스크립트라 실제로는 돌릴 수 없다. 여기서는 node 로 같은 소스를
 # 그대로 컴파일하고 `agent` 만 대본으로 바꿔 끝까지 돌린다 (플러그인 저장소에 이런 하니스가 없어
@@ -22,13 +25,15 @@
 #
 # 실제 펌웨어·QEMU 는 쓰지 않는다. 실제 프로필(family_kit.py)과 memdump_observe.py 만 읽는다.
 # 하니스와 시나리오는 tests/pipeline_sim/ 에 있다 (harness.js 가 에이전트 대본, common.js 가 공용 준비와 변조 목록,
-# scenarios_flow.js · scenarios_guide.js 가 시나리오). 이 파일은 그것을 한 번, 그리고 변조마다 한 번씩 돌려 세고 읽는다.
+# scenarios_flow.js · scenarios_guide.js · scenarios_neutral.js 가 시나리오). 이 파일은 그것을 한 번, 그리고 변조마다 한 번씩
+# 돌려 세고 읽는다. 중립화 회차의 변조(NEUTRAL_MUTS)는 그 약속을 지키는 scenarios_neutral.js 에만 돌린다 (앞의 두 파일은
+# 그 약속과 무관해 변조마다 다시 돌릴 이유가 없고, 몇 분이 더 걸린다).
 # 사용: bash tests/parts/pipeline_family.sh        (node 필요)
 . "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
 
 # smoke.sh 가 이 파일을 source 하므로 변수는 지역으로 둔다 (다른 절의 변수를 덮지 않는다)
 pf_main() {
-    local PF PJ SIM sc f N_PASS N_FAIL line what detail rest m out n_total MUTS running
+    local PF PJ SIM sc f N_PASS N_FAIL line what detail rest m out n_total MUTS NEUTRAL_MUTS running
     PJ="$REPO/workflows/pipeline.js"
     PF="$ROOT/pipeline_family"; rm -rf "$PF"; mkdir -p "$PF"
     export PYTHONDONTWRITEBYTECODE=1        # 시험이 저장소 안에 .pyc 를 남기지 않게
@@ -42,7 +47,7 @@ pf_main() {
 
     # --- 하니스와 시나리오: tests/pipeline_sim/ (저장소 파일). 시험은 임시 폴더에만 쓴다 ---
     SIM="$REPO/tests/pipeline_sim"
-    for f in harness.js common.js scenarios_flow.js scenarios_guide.js; do
+    for f in harness.js common.js fixer_rules.js scenarios_flow.js scenarios_guide.js scenarios_neutral.js; do
         [ -f "$SIM/$f" ] || { bad "tests/pipeline_sim/$f 가 없다"; rm -rf "$PF"; return 0; }
     done
 
@@ -58,7 +63,7 @@ catch (e) { console.log("SYNTAX " + e.message) }' "$PJ" 2>&1)
 
     hdr "pipeline 2. 시뮬레이션과 실행 (에이전트 대본, 파이프라인이 낸 명령의 실제 실행)"
     : > "$PF/out.txt"; : > "$PF/err.txt"
-    for sc in scenarios_flow scenarios_guide; do
+    for sc in scenarios_flow scenarios_guide scenarios_neutral; do
         SBOOT_TEST_TMP="$PF" node "$SIM/$sc.js" "$REPO" >> "$PF/out.txt" 2>> "$PF/err.txt"
     done
     [ -s "$PF/err.txt" ] && bad "시나리오 실행기가 stderr 를 냈다" "$(head -c 400 "$PF/err.txt")"
@@ -100,6 +105,25 @@ catch (e) { console.log("SYNTAX " + e.message) }' "$PJ" 2>&1)
           probe-failure-reads-as-no-signature both-signatures-pick-a-reading probe-always-answers-arm64
           blocker-text-capped-at-400 arch-decision-text-capped-at-400 provisional-journal-hides-the-probe
           absent-without-evidence-stops ko-search-not-medium-aware later-image-trusts-the-arm64-exit-code"
+    # 중립화 회차: 스크립트에 --family 를 넘긴다(build-lu-without-family · carve-without-family), 알려진 계열만 그대로 넘긴다,
+    # carve 판정 null 은 멈추지 않고 기록된다, 저장소 골격은 매체·계열로 제시된다, 마지막 수단 fixer 의 변경도 검문·되돌림·
+    # 재빌드·기록을 거친다(general-fixer-bypasses-the-gate · rejected-change-*), 빌드 판정은 측정이 이긴다, fixer 가 답하는
+    # 필드는 파이프라인이 읽는 것뿐이고 열린 질문은 rationale 로 다음 에스컬레이션의 초점이 된다, 두 fixer 프롬프트는 같은 맥락을 쓴다,
+    # 모든 fixer 프롬프트가 규칙 본문 FIXER_RULES 를 한 번씩 싣고(fixer-rules-missing-* · fixer-rules-twice-*), 그 본문은 규칙을 약화하거나
+    # 번호로 인용하지 않는다(fixer-rules-open-question-gone 이하). 검증 프롬프트는 읽히지 않는 --pc 를 권하지 않는다(verifier-prompt-offers-dead-pc-option)
+    NEUTRAL_MUTS="build-lu-without-family carve-without-family family-flag-passes-any-family carve-null-blocks
+          carve-undetermined-silent carve-note-not-in-schema param-fallback-told-to-every-family interrupt-default-promised
+          storage-template-for-every-undecided-medium storage-template-for-emmc storage-template-ufs-needs-exynos
+          general-fixer-bypasses-the-gate general-fixer-gets-the-specialist-limits specialist-gets-the-general-scope rejected-change-not-rolled-back rejected-change-recorded-as-applied
+          general-build-claim-ignored general-build-claim-beats-measurement general-abort-decline-continues
+          general-context-forked specialist-context-forked fixer-schema-keeps-escalate general-schema-keeps-bypass-doc
+          fixer-rules-missing-for-specialists fixer-rules-missing-for-general fixer-rules-twice-in-the-specialist-prompt
+          fixer-rules-open-question-gone fixer-rules-ledger-rule-weakened fixer-rules-family-paragraph-gone
+          fixer-rules-allow-adaptive-toggles fixer-rules-cite-honesty-by-number fixer-rules-machine-may-speak
+          verifier-prompt-offers-dead-pc-option
+          declined-questions-dropped
+          declined-questions-never-cleared declined-questions-kept-forever escalation-focus-ignores-its-own
+          escalation-never-takes-the-questions"
     # 변조 사본마다 시나리오 전체를 돌리므로(수 초) 몇 개씩 묶어 병렬로 돌린다. 각 실행은 자기 임시
     # 폴더만 쓰고, 결과는 순서대로 읽는다.
     running=0
@@ -110,7 +134,12 @@ catch (e) { console.log("SYNTAX " + e.message) }' "$PJ" 2>&1)
         running=$((running+1)); [ $((running % 6)) -eq 0 ] && wait
     done
     wait
-    for m in $MUTS; do
+    for m in $NEUTRAL_MUTS; do
+        ( SBOOT_MUTATE="$m" SBOOT_TEST_TMP="$PF" node "$SIM/scenarios_neutral.js" "$REPO" 2>/dev/null > "$PF/mut_$m.out" ) &
+        running=$((running+1)); [ $((running % 6)) -eq 0 ] && wait
+    done
+    wait
+    for m in $MUTS $NEUTRAL_MUTS; do
         out=$(cat "$PF/mut_$m.out" 2>/dev/null)
         if printf '%s\n' "$out" | grep -q 'mutation did not apply'; then
             bad "변조 $m 가 적용되지 않았다" "pipeline.js 의 해당 코드가 옮겨졌다 — 시험의 변조 정의를 고치세요"
