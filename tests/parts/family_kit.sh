@@ -402,6 +402,85 @@ try:
         emit("hash_row_shape_read", "OK" if len(r) == 1 and r[0]["ok"] and r[0]["value"] == "hardware" else "BAD:%s" % r)
 except Exception as exc:                       # noqa: BLE001
     emit("hash_row_shape_read", "ERR:%s" % exc)
+
+# ---- 9. 14a 의 계획 예는 build_lu.py 가 실제로 읽는 모양이고, 14a 의 서술은 그 동작과 같다
+# 가이드가 보이는 예를 그대로 build_lu.py 에 먹여, 문서가 약속한 동작(partition 을 이름으로 찾아 쓴다 ·
+# 자리표시 이름은 조용히 추측하지 않는다 · 파티션이 아닌 출처는 아무것도 쓰지 않고 경고한다 · 아무것도
+# 말하지 않으면 param 으로 가며 경고한다)이 코드와 같은지 본다. 예시 값은 모두 합성이다.
+import json, subprocess
+s14a_raw = section(sa, "### 14a)", "### 14b)")
+s14a = norm(s14a_raw)
+mj = re.search(r"```json\n(.*?)```", s14a_raw, re.S)
+plan = None
+try:
+    plan = json.loads(mj.group(1))
+    emit("sa_cmdline_example_json", "OK")
+except Exception as exc:                       # noqa: BLE001
+    emit("sa_cmdline_example_json", "BAD:%s" % exc)
+if plan is not None:
+    need = {"default", "uart", "partition", "offset", "source", "evidence"}
+    emit("sa_cmdline_example_keys", "OK" if need <= set(plan) else "KEYS:%s" % sorted(set(plan)))
+    ws = os.path.join(sys.argv[2], "cl_ws")
+    os.makedirs(os.path.join(ws, "fw"), exist_ok=True)
+    json.dump({"medium": "emmc", "partitions": [
+        {"name": "boot_x", "kind": "zero", "size": 65536},
+        {"name": "param", "kind": "zero", "size": 65536}]},
+        open(os.path.join(ws, "lu_manifest.json"), "w"))
+    def build(p):
+        json.dump(p, open(os.path.join(ws, "cmdline_plan.json"), "w"))
+        r = subprocess.run([sys.executable, os.path.join(root, "scripts", "build_lu.py"), ws,
+                            "--out", os.path.join(ws, "fw", "lu0.img")],
+                           capture_output=True, text=True)
+        try: return json.loads(r.stdout)
+        except ValueError: return {"ok": False, "raw": r.stdout[-200:] + r.stderr[-200:]}
+    named = dict(plan, partition="boot_x")
+    r = build(named)
+    emit("sa_cmdline_example_writes_named_partition",
+         "OK" if r.get("cmdline_written") is True and r.get("cmdline_target", {}).get("partition") == "boot_x"
+         and r["cmdline_target"].get("basis") == "plan.partition" and "warning_cmdline" not in r
+         else "BAD:%s" % {k: r.get(k) for k in ("ok", "cmdline_written", "cmdline_target", "warning_cmdline", "raw")})
+    r = build(plan)            # 자리표시 이름을 그대로 둔 예: 이름이 매체에 없으면 아무것도 쓰지 않고 말한다
+    emit("sa_cmdline_example_placeholder_is_loud",
+         "OK" if r.get("cmdline_written") is False and "warning_cmdline" in r else "BAD:%s" % r.get("cmdline_written"))
+    nopart = {k: v for k, v in plan.items() if k not in ("partition", "offset")}
+    r = build(nopart)          # 문서의 "파티션에서 오지 않는다" 경우: partition 을 쓰지 않고 source 에 출처를 적는다
+    emit("sa_cmdline_no_partition_writes_nothing",
+         "OK" if r.get("cmdline_written") is False and "warning_cmdline" in r and "warning_cmdline_target" not in r
+         else "BAD:%s" % {k: r.get(k) for k in ("cmdline_written", "warning_cmdline", "warning_cmdline_target")})
+    bare = {k: v for k, v in plan.items() if k not in ("partition", "offset", "source")}
+    r = build(bare)            # 아무 파티션도 말하지 않은 계획: param 으로 가고 추측이라고 경고한다
+    emit("sa_cmdline_names_nothing_falls_to_param",
+         "OK" if r.get("cmdline_written") is True and r.get("cmdline_target", {}).get("partition") == "param"
+         and "warning_cmdline_target" in r else "BAD:%s" % r.get("cmdline_target"))
+emit("sa_cmdline_no_param_sentence",
+     "OK" if "into the PARAM partition" not in sa and '"source": "PARAM partition"' not in sa else "OLD")
+emit("sa_cmdline_names_keys_and_warnings",
+     "OK" if all(("`%s`" % k) in s14a for k in ("partition", "offset", "source", "warning_cmdline", "warning_cmdline_target"))
+     else "MISSING")
+
+# 커널 태스크 정규식: 문서의 서술(검색 · 고정하지 않음 · 처음 N 자 · ^ 로 고정 · 첫 그룹이 태스크)이
+# memdump_observe.py 의 task_of 가 실제로 하는 일과 같다. N 은 코드의 TASK_WINDOW 에서 읽는다.
+try:
+    mo = load("memdump_observe")
+    win = mo.TASK_WINDOW
+    def task(rx, text):
+        c, why = mo.compile_task_regex(rx)
+        mo.TASK_RE = c
+        return mo.task_of(text)
+    probes = [task(r"zz:(\w+)", "abc zz:foo") == "foo",                  # 검색이다 (줄 처음이 아니어도 맞는다)
+              task(r"^zz:(\w+)", "abc zz:foo") is None,                  # ^ 는 줄 텍스트의 처음에 고정한다
+              task(r"^zz:(\w+)", "zz:foo") == "foo",
+              task(r"zz:(\w+)", " " * (win - 6) + "zz:foo") == "foo",     # 창의 끝까지는 본다
+              task(r"zz:(\w+)", " " * win + "zz:foo") is None,           # 창 밖은 보지 않는다
+              task(r"zz:\w+", "abc zz:foo") == "zz:foo"]                 # 그룹이 없으면 맞은 전체
+    emit("task_regex_code_behaviour", "OK" if all(probes) else "BAD:%s" % probes)
+    for name, t in (("runbook", rbn), ("static_analyzer", san)):
+        said = ("start of each kernel line" not in t and "not anchored" in t and "`^`" in t
+                and ("first %d characters" % win) in t and "first capture group" in t)
+        emit("task_regex_doc_" + name, "OK" if said else "WRONG")
+except Exception as exc:                       # noqa: BLE001
+    emit("task_regex_code_behaviour", "ERR:%s" % exc)
+    emit("task_regex_doc_runbook", "ERR"); emit("task_regex_doc_static_analyzer", "ERR")
 print("\n".join(out))
 PY
 GC=$(python3 "$FT/guide_check.py" "$REPO" "$FT")
@@ -436,6 +515,17 @@ chk "static-analyzer: derived_facts.py 가 여섯 fixer 와 build 를 담당으�
 chk "static-analyzer: 담당 칸이 문장이면 그 행은 읽히지 않는다" "$(gc owner_prose_skipped)" "OK"
 chk "static-analyzer: memdump 계획 (base·size 도출, console_size, dtb 는 손으로)" "$(gc sa_memdump_plan)" "OK"
 chk "static-analyzer: 명령줄 예시에 값은 대상에서 도출하라는 표시" "$(gc sa_cmdline_labelled)" "OK"
+chk "static-analyzer 14a: 계획 예가 JSON 으로 읽힌다"          "$(gc sa_cmdline_example_json)" "OK"
+chk "static-analyzer 14a: 계획 예에 partition · offset 키가 있다 (파이프라인 프롬프트 9번과 같은 키)" "$(gc sa_cmdline_example_keys)" "OK"
+chk "static-analyzer 14a: 예의 partition 이름에 build_lu.py 가 쓴다 (plan.partition)" "$(gc sa_cmdline_example_writes_named_partition)" "OK"
+chk "static-analyzer 14a: 자리표시 이름을 그대로 두면 build_lu.py 가 쓰지 않고 경고한다 (추측하지 않는다)" "$(gc sa_cmdline_example_placeholder_is_loud)" "OK"
+chk "static-analyzer 14a: partition 이 없고 source 가 파티션 이름이 아니면 아무것도 안 쓰고 warning_cmdline" "$(gc sa_cmdline_no_partition_writes_nothing)" "OK"
+chk "static-analyzer 14a: 아무것도 말하지 않으면 param 으로 가고 warning_cmdline_target" "$(gc sa_cmdline_names_nothing_falls_to_param)" "OK"
+chk "static-analyzer 14a: 'PARAM 파티션에 쓴다'는 옛 문장이 없다" "$(gc sa_cmdline_no_param_sentence)" "OK"
+chk "static-analyzer 14a: partition · offset · source · 경고 키 둘을 설명한다" "$(gc sa_cmdline_names_keys_and_warnings)" "OK"
+chk "memdump_observe.py: task_of 는 TASK_WINDOW 안을 고정 없이 검색한다 (^ 는 고정, 그룹 없으면 맞은 전체)" "$(gc task_regex_code_behaviour)" "OK"
+chk "runbook S7: 태스크 정규식은 처음 N 자에서 검색하고 고정하지 않는다 (^ 를 직접 붙인다)" "$(gc task_regex_doc_runbook)" "OK"
+chk "static-analyzer 14b: 태스크 정규식은 처음 N 자에서 검색하고 고정하지 않는다 (^ 를 직접 붙인다)" "$(gc task_regex_doc_static_analyzer)" "OK"
 HR=$(gc hash_row_shape_read)
 if [ "$HR" = "SKIP" ]; then echo "  (verify_gates.py 에 parse_hash_engine_rows 가 아직 없음 - hash_engine 행 모양 대조는 건너뜀)"
 else chk "static-analyzer: hash_engine 행 모양을 verify_gates.py 가 읽는다" "$HR" "OK"; fi

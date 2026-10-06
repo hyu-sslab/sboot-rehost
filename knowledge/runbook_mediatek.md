@@ -239,9 +239,11 @@ medium (S5), the bootloader's verification and jump (S6), the kernel (S7-S9).
   with a kernel timestamp and the task that printed it (`[pid:comm]`); that form was
   confirmed on one kernel only. A kernel whose ring lacks it needs
   `<workdir>/kernel_task_regex.txt` - write one regular expression (the subset ERE and
-  Python `re` share, first capture group = the task name) on its first non-empty line; it is
-  matched against the start of each kernel line and the round script hands it to the scan.
-  Say why in `STATIC.md`. Do not set an environment variable for it.
+  Python `re` share, first capture group = the task name) on its first non-empty line. It is
+  **searched, not anchored**, in the first 64 characters of the line's text (the part after
+  the timestamp), so a hit anywhere in that window counts: add `^` yourself when the task
+  must be the first thing on the line. The round script hands it to the scan. Say why in
+  `STATIC.md`. Do not set an environment variable for it.
 - **Do not:** stop because the kernel is quiet; set the dump interval longer than the
   ring can hold.
 

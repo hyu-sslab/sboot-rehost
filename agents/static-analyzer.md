@@ -589,19 +589,45 @@ device's and not yours):
 {
   "default": "console=ram loglevel=7 ignore_loglevel",
   "uart": "console=ttySAC0,115200n8 earlycon=exynos4210,mmio32,0x10840000",
-  "source": "PARAM partition",
+  "partition": "<the partition the bootloader reads it from, spelled as lu_manifest.json spells it>",
+  "offset": 0,
+  "source": "<free text: the code path that reads the command line, with its address>",
   "evidence": "init_cmdline default at 0x…; both strings present in <image> at 0x…"
 }
 ```
 
-`build_lu.py` writes the `uart` line into the PARAM partition of the synthesised
-medium. **This is not a bypass** - it uses the bootloader's own path (on the one bootloader
-the example comes from, `setup_param_info` -> `sbl_set_bootargs`; the function names are not
+`build_lu.py` writes the `uart` line (and a terminating NUL) into the partition **you name**.
+Which partition that is is a fact about this bootloader, so it comes from your derivation,
+never from this document:
+
+- `partition` - the partition the bootloader reads its command line from, spelled as
+  `lu_manifest.json` spells it (case does not matter). A name the medium does not have
+  writes nothing and prints `warning_cmdline`.
+- `offset` - optional; bytes from the start of that partition, default 0 (an integer, never
+  negative). A line that does not fit after the offset writes nothing and prints
+  `warning_cmdline`.
+- `source` - free-text **evidence** of where the line comes from. It does not choose the
+  partition: `build_lu.py` looks at it only when the plan has no `partition`, and then only if
+  the whole text, once the word "partition" is taken out, is a partition name. Any other text
+  means "this command line does not come from a partition of this medium" and nothing is
+  written.
+- When nothing names a partition - not the plan (`partition`, `source`) and not
+  `lu_manifest.json` (`cmdline_partition`) - `build_lu.py` falls back to a partition literally
+  called `param` if the medium has one, and prints `warning_cmdline_target`: that name is a
+  guess here, so name the partition instead.
+
+Both warnings are `warning_*` keys of the build output; the Build step reports them to the
+supervisor. The write is recorded in `lu_provenance.json` (`injected`, with the statement that
+chose the partition). **This is not a bypass** - it uses the bootloader's own path (on the one
+bootloader the example comes from, the partition its boot-parameter setup reads,
+`setup_param_info` -> `sbl_set_bootargs`; the function names and that partition's name are not
 yours either), and both strings already exist in the firmware. It is the same thing a boot
 option does on real hardware.
 
-If the command line does not come from a partition on this firmware, say where it
-does come from and leave `source` as what you found - do not guess.
+If the command line does not come from a partition on this firmware (it is built into the
+bootloader, or carried by the boot image header), write **no** `partition` and put the real
+origin in `source`: `build_lu.py` then writes nothing and prints `warning_cmdline`. Do not
+guess a partition.
 
 ### 14b) Memory-dump channel - write `memdump_plan.json`
 
@@ -665,10 +691,13 @@ rather than inventing one:
 - The kernel channel accepts a line as running-kernel evidence only with a kernel timestamp
   and the task that printed it (`[pid:comm]`). That form was confirmed on one kernel only; a
   kernel whose log lacks it needs `<workdir>/kernel_task_regex.txt`: write ONE regular
-  expression on its first non-empty line (the subset that ERE and Python `re` share; it is
-  matched against the start of each kernel line and its first capture group is the task name),
-  derived from the ring's own lines, which you quote in `STATIC.md`. The round script hands it to
-  the scan. Do not set an environment variable for it - a variable you set never reaches the
+  expression on its first non-empty line (the subset that ERE and Python `re` share), derived
+  from the ring's own lines, which you quote in `STATIC.md`. It is **searched, not anchored**,
+  in the first 64 characters of each kernel line's text (the part after the timestamp), so a hit
+  anywhere in that window counts: add `^` yourself when the task must be the first thing on the
+  line. Its first capture group is the task name (without a group, the whole match is). A
+  pattern that does not compile is reported on the round's stderr and the default shape applies.
+  The round script hands it to the scan. Do not set an environment variable for it - a variable you set never reaches the
   scan. No file means the default shape.
 
 ---
