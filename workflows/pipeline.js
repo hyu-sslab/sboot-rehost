@@ -93,14 +93,19 @@ const socFamily = String(args?.soc_family ?? 'generic').toLowerCase()
 // The architecture is DERIVED, never assumed (CLAUDE.md section 7, rules 3 and 4). An explicit
 // `arch` wins and is journaled as given. Absent, "auto" or "unknown" mean "derive it": Analyze
 // runs `stage_map.py --detect-arch` on the container, and an answer of "unknown" is not
-// replaced by a default - arm64 is then only PROVISIONAL, kept if the stage-map derivation
-// succeeds and turned into BLOCKED_ARCH (naming the detect-arch basis) if it does not.
+// replaced by a default. The stage-map tool is then run under BOTH readings (arm32 and arm64)
+// and the reading that finds an entry signature is used - PROVISIONALLY, because detect-arch
+// itself could not decide. No signature under either reading, one under both, or a reading that
+// could not be run at all is BLOCKED_ARCH (naming the detect-arch basis); no reading is ever
+// chosen by default. The signature is read from the tool's exit code (arm32: 3 = none) and its
+// entry_stubs list (arm64, which never exits 3), not from what an analyst reports.
 const ARCHES    = ['arm32', 'arm64']
 const archInput = String(args?.arch ?? '').trim().toLowerCase()
 const archGiven = ARCHES.includes(archInput)
 let arch        = archGiven ? archInput : 'arm64'   // provisional until Analyze has decided
-let archUnresolved = false      // detect-arch could not decide: `arch` above is a guess
+let archUnresolved = false      // detect-arch could not decide: `arch` above is not a derivation of its
 let archBasis   = []            // detect-arch's own evidence lines, for the log and BLOCKED_ARCH
+let archProbe   = null          // what stage_map.py found under each reading, once detect-arch was unknown
 const PLUGIN    = posix(args?.plugin_dir) ?? '${CLAUDE_PLUGIN_ROOT}'
 // Agents do not run with the plugin root as their working directory, so a path they are
 // told to READ (a knowledge table, the runbook, a template, the registry) is joined with the
@@ -281,6 +286,16 @@ function shq(value) {
   return "'" + text.replace(/'/g, "'\\''") + "'"
 }
 
+/* shq without the 400-character cap, for text the PIPELINE composed and a person has to read
+ * whole later: a journal decision, a blocker's detail. The cap suits strings an agent wrote. A
+ * stop reason that names the detect-arch basis and says how to resume is longer than that, and a
+ * record that ends mid-sentence has lost exactly the part that says what to do next. The quoting
+ * is the same as shq's, so the two differ only in the length. */
+function shqWhole(value) {
+  const text = String(value ?? '').replace(/[\r\n\t]+/g, ' ')
+  return "'" + text.replace(/'/g, "'\\''") + "'"
+}
+
 function shell(label, phaseName, command, schema) {
   return agent(
     'Run the following commands exactly as written and report their output ' +
@@ -312,7 +327,7 @@ function inBash(script, orTrue = false) {
  *
  * Every agent() call that hands work to static-analyzer, supervisor, fault-classifier,
  * a fixer or the machine-building agent must put this in its prompt - the checklist is
- * the DELEGATION_SITES list in tests/parts/pipeline_family.sh. */
+ * the DELEGATION_SITES list in tests/pipeline_sim/scenarios_guide.js (block S). */
 function familyContext() {
   return `Family knowledge: ${familyKnowledge.length ? familyKnowledge.map(abs).join(', ') : '(none)'}\n` +
          `Runbook: ${familyRunbook ? abs(familyRunbook) : '(none)'}\n`
@@ -852,6 +867,8 @@ const VERIFY_SCHEMA = {
     gates_passed: { type: 'integer' },
     gates_total: { type: 'integer' },
     verify_bypass: { type: ['object', 'null'] },
+    // verdict_script.json's top-level address_windows (reference item 8, mixed-arch machines only)
+    address_windows: { type: ['object', 'null'] },
   },
   required: ['verdict'],
 }
@@ -883,6 +900,19 @@ const DETECT_ARCH_SCHEMA = {
     exit_code: { type: 'integer' },
   },
   required: ['exit_code'],
+}
+
+// scripts/stage_map.py under each reading, when detect-arch could not decide (archProbeCmd):
+// the exit code and the number of entry stubs the map lists. null = not reported (the run
+// failed before it wrote its map, or the relay lost it) - never read as zero.
+const ARCH_PROBE_SCHEMA = {
+  type: 'object',
+  properties: {
+    arm32_exit: { type: ['integer', 'null'] },
+    arm32_entry_stubs: { type: ['integer', 'null'] },
+    arm64_exit: { type: ['integer', 'null'] },
+    arm64_entry_stubs: { type: ['integer', 'null'] },
+  },
 }
 
 // The kernel-side boot assets after scripts/extract_boot_assets.sh (stageAssetsCmd).
@@ -1138,25 +1168,109 @@ log(`[계열] ${familyName} — 지식표 ${KNOWLEDGE.split(', ').length}개 ` +
     `(계열 전용 ${familyKnowledge.length}개), 진행 가이드 ${familyRunbook || '없음'}`)
 await shell('family-decision', 'Analyze',
   `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('계열 자료')} ` +
-  `${shq(`${familyName}: 계열 지식표 ${familyKnowledge.join(', ') || '없음'} · ` +
+  `${shqWhole(`${familyName}: 계열 지식표 ${familyKnowledge.join(', ') || '없음'} · ` +
          `진행 가이드 ${familyRunbook || '없음'}`)} ` +
-  `${shq(`soc_family=${socFamily} 의 프로필(family_kit.py)` +
+  `${shqWhole(`soc_family=${socFamily} 의 프로필(family_kit.py)` +
          (kit.warnings.length ? ` — 주의: ${kit.warnings.join(' / ')}` : ''))} || true`,
   OK_SCHEMA)
 
 // The architecture of the first stage. An explicit `arch` input wins and is journaled as given.
 // Otherwise it is DERIVED from the container (stage_map.py --detect-arch: a header-declared
 // entry, a vector table, a start-up stub). "unknown" is a legitimate answer and nothing
-// defaults silently: arm64 is then PROVISIONAL, kept only if the stage-map derivation that
-// follows succeeds, and BLOCKED_ARCH - naming this basis - if it does not (see below).
+// defaults silently: the stage map is then drawn under BOTH readings (archProbeCmd) and the
+// reading that finds an entry signature is used, PROVISIONALLY - or BLOCKED_ARCH, naming this
+// basis, when no reading or both readings have one, or one could not be run (see below).
 function detectArchCmd() {
   return `bash "${PLUGIN}/scripts/py.sh" stage_map.py --detect-arch ${shq(bootloader_path)}; RC=$?\n` +
          `echo "detect_arch_exit=$RC"\n` +
          `# Report exit_code from the detect_arch_exit= line, and arch, entry_signature, basis and\n` +
          `# confidence from the ONE JSON object it printed on stdout (leave them out when it printed none).`
 }
+// The decision text is the pipeline's own and carries the detect-arch basis, so it goes in whole
+// (shqWhole): a journal line cut at 400 characters loses the reason and the way to resume.
 const archDecisionCmd = (what, why) =>
-  `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('아키텍처')} ${shq(what)} ${shq(why)} || true`
+  `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('아키텍처')} ${shqWhole(what)} ${shqWhole(why)} || true`
+
+/* The two readings of the container, drawn by the stage-map tool itself. detect-arch could not
+ * name an architecture, and the tool has two different ways to say "no entry signature": arm32
+ * exits 3 (arch_supported=false); arm64 NEVER exits 3 - its map always succeeds, with an `exec`
+ * stage even for random bytes - so there the signature is the map's `entry_stubs` list (a
+ * CurrentEL read with a vector-base write beside it), which is also the only AArch64 signature
+ * detect-arch knows. The maps go to 08_docs/arch_probe_<arch>.json, never to stage_map.json: they
+ * are evidence for the choice, not the analyst's map. The count is taken out of the JSON with awk
+ * (json.dump's two-space layout: a stub is a line of four spaces and an opening brace inside the
+ * top-level key), and a map with no such key prints "-", which the verdict reads as "could not
+ * tell", not as zero. */
+function archProbeCmd() {
+  return inBash(
+    `IMG=${shq(bootloader_path)}\n` +
+    `OUT=${shq(`${workdir}/08_docs`)}\n` +
+    `mkdir -p "$OUT"\n` +
+    `for A in arm32 arm64; do\n` +
+    `  F="$OUT/arch_probe_$A.json"; rm -f "$F"\n` +
+    `  bash "${PLUGIN}/scripts/py.sh" stage_map.py "$IMG" --arch "$A" --quiet --out "$F" >/dev/null 2>"$OUT/arch_probe_$A.err"; RC=$?\n` +
+    `  N=-\n` +
+    `  if [ -s "$F" ]; then\n` +
+    `    N=$(awk '/^  "entry_stubs":/ { seen = 1; if ($0 ~ /\\[\\],?[ ]*$/) { inb = 0 } else { inb = 1 }; next }\n` +
+    `             inb && /^  "/ { inb = 0 }\n` +
+    `             inb && /^    \\{/ { n++ }\n` +
+    `             END { if (seen) print n + 0; else print "-" }' "$F")\n` +
+    `  fi\n` +
+    `  echo "probe_$A exit=$RC entry_stubs=$N"\n` +
+    `done\n` +
+    `# Report arm32_exit and arm64_exit from the exit= values, arm32_entry_stubs and arm64_entry_stubs\n` +
+    `# from the entry_stubs= values (null where it printed -). Do not read the JSON files yourself.`)
+}
+
+/* What the two readings found. Pure, so a test can feed it the real tool's output. Outcomes:
+ *   one            exactly one reading has an entry signature -> `arch` is that reading (provisional)
+ *   none           neither does                               -> BLOCKED_ARCH
+ *   both           both do                                    -> BLOCKED_ARCH (not decided; no default)
+ *   unconfirmable  a reading could not be run or read         -> BLOCKED_ARCH (an absent answer is
+ *                  not "no signature": the tool may have failed, so nothing is concluded from it) */
+function archProbeVerdict(p) {
+  const num = v => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) ? null : Number(v)
+  const r32 = { exit: num(p?.arm32_exit), stubs: num(p?.arm32_entry_stubs) }
+  const r64 = { exit: num(p?.arm64_exit), stubs: num(p?.arm64_entry_stubs) }
+  // arm32: 0 = an entry signature (GFH entry, vector table, crt0), 3 = none, anything else = the run failed
+  const s32 = r32.exit === 0 ? 'found' : r32.exit === 3 ? 'none' : 'failed'
+  // arm64: no signature gate of its own (never exits 3), so a signature is a non-empty entry_stubs list
+  const s64 = r64.exit === 3 ? 'none'
+    : r64.exit !== 0 || r64.stubs === null ? 'failed'
+    : r64.stubs > 0 ? 'found' : 'none'
+  const say = [
+    s32 === 'found' ? 'arm32 해석: 종료코드 0 — 진입 시그니처 있음'
+      : s32 === 'none' ? 'arm32 해석: 종료코드 3 — 진입 시그니처 없음'
+      : `arm32 해석: 실행하지 못했거나 결과를 읽지 못함 (종료코드 ${r32.exit ?? '보고 없음'})`,
+    s64 === 'found' ? `arm64 해석: 종료코드 0, 진입 스텁 ${r64.stubs}개 — 진입 시그니처 있음`
+      : s64 === 'none' ? `arm64 해석: 종료코드 ${r64.exit}, 진입 스텁 0개 — 진입 시그니처 없음 ` +
+                         '(이 모드는 종료코드 3 을 내지 않아 스텁 수로 판단)'
+      : `arm64 해석: 실행하지 못했거나 결과를 읽지 못함 (종료코드 ${r64.exit ?? '보고 없음'}, 스텁 수 ${r64.stubs ?? '보고 없음'})`,
+  ]
+  const states = { arm32: s32, arm64: s64 }
+  if (s32 === 'failed' || s64 === 'failed') return { outcome: 'unconfirmable', arch: null, say, states }
+  if (s32 === 'found' && s64 === 'found') return { outcome: 'both', arch: null, say, states }
+  if (s32 === 'none' && s64 === 'none') return { outcome: 'none', arch: null, say, states }
+  return { outcome: 'one', arch: s32 === 'found' ? 'arm32' : 'arm64', say, states }
+}
+
+/* The BLOCKED_ARCH text for a probe that did not name exactly one reading. */
+function archProbeBlocker(v) {
+  const head = `아키텍처를 도출하지 못했고(stage_map.py --detect-arch: unknown — 근거 ${archBasis.join(' / ') || '없음'}) ` +
+               `스테이지 도출기를 arm32 · arm64 두 해석으로 돌려 봤으나 `
+  const resume = 'arch 입력으로 arm32 또는 arm64 를 명시하면 그 해석으로 이어서 진행합니다'
+  if (v.outcome === 'none') {
+    return head + `어느 쪽에서도 진입 시그니처(컨테이너 헤더가 선언한 진입점 · 페이로드 선두의 벡터 테이블 · 시작 코드 · ` +
+      `AArch64 CurrentEL/VBAR 스텁)를 찾지 못했습니다 — ${v.say.join('; ')}. arm64 를 기본값으로 삼지 않으므로 어느 쪽으로도 ` +
+      `진행하지 않고 정지합니다. 펌웨어의 한계가 아니라 도구의 결손입니다 — ${resume}`
+  }
+  if (v.outcome === 'both') {
+    return head + `양쪽 모두에서 진입 시그니처가 나와 어느 쪽인지 정하지 못했습니다 — ${v.say.join('; ')}. ` +
+      `기본값을 고르지 않고 정지합니다. 도출기가 정하지 못한 것이지 펌웨어가 실행 불가라는 판정이 아닙니다 — ${resume}`
+  }
+  return head + `그 결과를 확인하지 못했습니다 — ${v.say.join('; ')}. 이미지를 읽지 못했거나 도구가 실패한 경우라 ` +
+    `시그니처가 없다고 판단할 수 없어 정지합니다 (08_docs/arch_probe_<arch>.err 가 도구의 stderr 입니다). ${resume}`
+}
 
 if (archGiven) {
   log(`[분석] 아키텍처 ${arch} — arch 입력으로 지정됨 (도출하지 않습니다)`)
@@ -1188,12 +1302,43 @@ if (archGiven) {
     // detect-arch's own basis lines explain a clean "unknown"; any other failure adds its own reason first
     if (!archBasis.length || !exitOk || found !== 'unknown') archBasis.unshift(reason)
     log(`[분석] ★ 아키텍처를 도출하지 못했습니다 — ${reason}. 근거: ${archBasis.join(' / ')}. ` +
-        `arm64 를 기본값으로 삼지 않습니다: 임시로 arm64 로 스테이지 지도를 도출해 보고, 진입 시그니처를 ` +
-        `찾지 못하면 BLOCKED_ARCH 로 정지합니다.`)
+        `arm64 를 기본값으로 삼지 않습니다: stage_map.py 를 arm32 · arm64 두 해석으로 돌려 진입 시그니처가 ` +
+        `나온 쪽만 임시로 따르고, 어느 쪽에도 없거나 양쪽에 다 있거나 돌리지 못하면 BLOCKED_ARCH 로 정지합니다.`)
     await shell('arch-decision', 'Analyze',
-      archDecisionCmd('unknown — arm64 는 임시 (스테이지 도출이 성공할 때만 유지)',
+      archDecisionCmd('unknown — 기본값 없음, 스테이지 도출기의 두 해석(arm32 · arm64) 비교로 정함',
                       `${reason}. 근거: ${archBasis.join(' / ')}`), OK_SCHEMA)
   }
+}
+
+// detect-arch could not decide, so the container's reading is open - and it is closed by the
+// stage-map tool's own output under both readings, not by drawing an arm64 map and calling it a
+// success: that map succeeds (exit 0, an `exec` stage) for an AArch32 image and for random bytes
+// alike. Exactly one reading with an entry signature is used (still PROVISIONAL: detect-arch
+// did not confirm it, and the analyst is told so); anything else stops here as BLOCKED_ARCH,
+// before the analyst and before any build, with the detect-arch basis and what each reading found.
+if (archUnresolved) {
+  const probeRaw = await shell('arch-probe', 'Analyze', archProbeCmd(), ARCH_PROBE_SCHEMA)
+  archProbe = archProbeVerdict(probeRaw)
+  log(`[분석] 두 해석으로 스테이지 지도를 그려 봤습니다 — ${archProbe.say.join('; ')}`)
+  if (archProbe.outcome !== 'one') {
+    const detail = archProbeBlocker(archProbe)
+    await shell('arch-probe-decision', 'Analyze',
+      archDecisionCmd(`정하지 못함 (${archProbe.outcome}) — BLOCKED_ARCH`, detail), OK_SCHEMA)
+    return await stopForBlocker('BLOCKED_ARCH', detail,
+      archProbe.outcome === 'both'
+        ? '두 해석 모두에서 진입 시그니처가 나와 도출기가 어느 쪽인지 정하지 못했습니다. 펌웨어가 실행 불가하다는 판정이 아닙니다. ' +
+          'arch 입력으로 arm32 또는 arm64 를 명시한 뒤 같은 명령을 다시 실행하면 그 해석으로 이어서 진행됩니다.'
+        : null)
+  }
+  arch = archProbe.arch
+  log(`[분석] 진입 시그니처는 ${arch} 해석에서만 나왔습니다 — ${arch} 로 진행합니다. detect-arch 가 확인한 것이 ` +
+      `아니므로 임시입니다 (분석가의 스테이지 도출이 같은 해석으로 성공하는지 다시 봅니다).`)
+  await shell('arch-probe-decision', 'Analyze',
+    archDecisionCmd(`${arch} 임시 — 두 해석 중 ${arch} 에서만 진입 시그니처가 나옴`,
+      `detect-arch 는 unknown 이었음 (${archBasis.join(' / ')}). stage_map.py 를 두 해석으로 돌린 결과: ` +
+      `${archProbe.say.join('; ')}. 시그니처 유무는 종료코드와 진입 스텁 수로 읽었고 분석가의 응답이 아닙니다 ` +
+      `(지도는 08_docs/arch_probe_arm32.json · arch_probe_arm64.json). detect-arch 가 확인한 값이 아니므로 임시입니다`),
+    OK_SCHEMA)
 }
 
 // The kernel-side boot assets (Image, DTB, initrd, super). Staging them is mechanical - a
@@ -1203,8 +1348,10 @@ if (archGiven) {
 // default F2 run into a BLOCKED_ASSET that waited for a human. The script is idempotent and
 // non-interactive (it leaves fw/ as it was when it fails, and does not unpack a multi-GB super
 // that fw/ already holds), so the pipeline simply runs it each time. F1 needs no kernel side,
-// so it stages nothing. Exit codes: 0 staged, 4 the super could not be unpacked (the boot side
-// is staged), anything else failed.
+// so it stages nothing. Exit codes (the script's own header): 0 staged; 4 the super could not be
+// unpacked (the boot side is already in fw/, so it is `partial`, not a failure); 1 usage, 2 an input
+// missing, 3 boot.img unparseable - all `failed`, with fw/ left as it was (ASSET_EXIT_MEANING says
+// which). The result is read from fw/ itself, not from the exit code alone.
 function stageAssetsCmd() {
   return inBash(
     `WD=${shq(workdir)}\n` +
@@ -1237,18 +1384,33 @@ function stageAssetsCmd() {
     `# initrd / super as true for yes and false for no, super_source, summary and log from their lines.`)
 }
 
+/* What each exit code of scripts/extract_boot_assets.sh means (documented in its header).
+ * 0 staged; 4 is the PARTIAL case, handled by the `partial` state. An exit the header does not
+ * list gets no explanation - it is reported by its number and its log, not guessed at. */
+const ASSET_EXIT_MEANING = {
+  1: 'the script was called with too few arguments (a pipeline fault, not the package)',
+  2: 'an input file is missing or unreadable (boot.img, or the super image it was given)',
+  3: 'boot.img could not be parsed (not an Android boot image, truncated, no kernel in it, or a corrupt gzip kernel) - fw/ keeps what it held before',
+  4: 'the super image could not be unpacked (lz4 missing, or the unpack failed)',
+}
+const assetExitText = code => (ASSET_EXIT_MEANING[Number(code)] ? `: ${ASSET_EXIT_MEANING[Number(code)]}` : '')
+
 /* What staging left, for the analyst's prompt, the journal and the log. */
 function assetStagingText(st) {
   if (!st) return 'the pipeline could not report the staging result - look at what is in fw/ yourself'
   if (st.staging === 'skipped_f1') return 'not staged: the target is F1, which needs no kernel side'
   const have = `Image ${st.image ? 'yes' : 'no'}, dtb ${st.dtb ? 'yes' : 'no'}, ` +
                `initrd ${st.initrd ? 'yes' : 'no'}, super ${st.super ? 'yes' : 'no'}`
+  // The script's last line says what kind of super it left: a sparse one that was not converted
+  // to raw is still not a usable rootfs source, and the analyst must not read "super yes" as ready.
+  const sparse = /super=sparse\b/.test(st.summary ?? '')
+    ? '; the super image is still SPARSE, not converted to raw (the script retries on the next run)' : ''
   return ({
-    staged: `staged from 02_unpacked/boot.img by scripts/extract_boot_assets.sh (${have}${st.summary ? `; script: ${st.summary}` : ''})`,
+    staged: `staged from 02_unpacked/boot.img by scripts/extract_boot_assets.sh (${have}${st.summary ? `; script: ${st.summary}` : ''}${sparse})`,
     partial: `staged PARTIALLY: the kernel side is in fw/ but the super image could not be unpacked ` +
-             `(exit ${st.exit_code ?? 4}; log ${st.log ?? '08_docs/assets_staging.txt'}) (${have})`,
+             `(exit ${st.exit_code ?? 4}${assetExitText(st.exit_code ?? 4)}; log ${st.log ?? '08_docs/assets_staging.txt'}) (${have})`,
     no_boot_img: `NOT staged: the package has no 02_unpacked/boot.img (${have})`,
-    failed: `staging FAILED (exit ${st.exit_code ?? '?'}; log ${st.log ?? '08_docs/assets_staging.txt'}) (${have})`,
+    failed: `staging FAILED (exit ${st.exit_code ?? '?'}${assetExitText(st.exit_code)}; log ${st.log ?? '08_docs/assets_staging.txt'}) (${have})`,
   })[st.staging] ?? `staging reported "${st.staging}" (${have})`
 }
 
@@ -1260,7 +1422,7 @@ if (target !== 'F1') {
 log(`[분석] 커널 자산: ${assetStagingText(assetStaging)}`)
 await shell('assets-decision', 'Analyze',
   `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('커널 자산 적재')} ` +
-  `${shq(assetStagingText(assetStaging))} ` +
+  `${shqWhole(assetStagingText(assetStaging))} ` +
   `${shq('표준 boot image 언팩이라 도출이 아니며 파이프라인이 합니다 (scripts/extract_boot_assets.sh). ' +
          'assets_ok 판정은 적재된 fw/ 의 실제 내용으로 analyst 가 합니다')} || true`,
   OK_SCHEMA)
@@ -1275,12 +1437,18 @@ function archPromptNote() {
   if (archGiven) return `   (${arch} was given as an input and is used as given - it was not derived.)\n`
   if (archUnresolved) {
     return `   ★ ${arch} is PROVISIONAL: stage_map.py --detect-arch could not decide (${archBasis.join(' / ')}).\n` +
-           `   Run the stage map with it as asked. If it finds NO entry signature, do not switch to another\n` +
-           `   --arch on your own and do not invent a stage: report arch_supported=false - the caller then\n` +
-           `   stops with BLOCKED_ARCH and names that basis. If it does find one, say in STATIC.md that the\n` +
-           `   architecture was confirmed by the stage map and not by detect-arch.\n`
+           `   So the caller ran the stage map under BOTH readings (maps: ${workdir}/08_docs/arch_probe_arm32.json and\n` +
+           `   arch_probe_arm64.json) and read the entry signature from the tool's own output: ${(archProbe?.say ?? []).join('; ')}.\n` +
+           `   Only ${arch} has one, which is why you are told to use it - a reading the tool supports, not a default.\n` +
+           `   Run the stage map with it as asked, do not switch to another --arch on your own and do not invent a\n` +
+           `   stage. If YOUR run contradicts the probe (arm32: exit 3; arm64: an empty "entry_stubs" list in the\n` +
+           `   JSON - that mode never exits 3), report arch_supported=false and say what you saw: the caller then\n` +
+           `   stops with BLOCKED_ARCH and names that basis. If it agrees, say in STATIC.md that the architecture was\n` +
+           `   settled by the two-reading stage map and not by detect-arch, and copy the probe lines above.\n`
   }
-  return `   (${arch} was derived by stage_map.py --detect-arch: ${archBasis.join(' / ') || 'no basis lines given'}.)\n`
+  return `   (${arch} was derived by stage_map.py --detect-arch: ${archBasis.join(' / ') || 'no basis lines given'}.\n` +
+         `   Write those basis lines into STATIC.md: the pipeline journals the decision, but the classifier and the\n` +
+         `   fixers read STATIC.md, and a fact only in this prompt reaches nobody.)\n`
 }
 
 const prior = await agent(
@@ -1310,6 +1478,24 @@ const prior = await agent(
   `   from the MEDIUM (a later bootloader's partition) gets its own run:\n` +
   `     ... stage_map.py <that image> --arch <its arch> --profile ${socFamily} \\\n` +
   `       --origin medium --partition <name> --out ${workdir}/08_docs/stage_map_<name>.json\n` +
+  `   The architecture belongs to the IMAGE, not to the run: a chain can mix ISAs, so one --arch for\n` +
+  `   every image is wrong. The Architecture line above is the CONTAINER's. For each LATER image ask\n` +
+  `   the tool for that image's own, and pass the answer to that image's stage_map.py --arch (and to\n` +
+  `   its carve_disasm.py calls):\n` +
+  `     bash "${PLUGIN}/scripts/py.sh" stage_map.py --detect-arch <that image>\n` +
+  `   It prints ONE JSON object {arch, entry_signature, basis, confidence} and exits 0, "unknown"\n` +
+  `   included. Exit 2 = the file cannot be read; exit 64 = you combined the flag with an image or\n` +
+  `   --merge (your own mistake). Write the basis lines into STATIC.md. "unknown" is an answer, not a\n` +
+  `   default, and for a later image nobody else can decide it: run the stage map on it with\n` +
+  `   --arch arm32 and with --arch arm64 and read the ENTRY SIGNATURE out of each - the two modes do\n` +
+  `   not say "none" the same way. Under arm32 exit 3 = no entry signature. Under arm64 the tool NEVER\n` +
+  `   exits 3 (its map succeeds for an AArch32 image and for random bytes alike, with an exec stage), so\n` +
+  `   there a signature is a non-empty "entry_stubs" list in the JSON it wrote; an empty list is none.\n` +
+  `   Keep the reading that has a signature. If neither has one, report arch_supported=false; if both\n` +
+  `   do, do not pick one silently - record both in STATIC.md and leave that image's stages unconfirmed.\n` +
+  `   Say in STATIC.md how each image's arch was decided (detect-arch, or the reading that had a signature).\n` +
+  `   (The CONTAINER is different: its reading, provisional or not, is the caller's call and you never\n` +
+  `   swap it for another one yourself.)\n` +
   `   Each run numbers its stages from 0. With several images, write the first run to\n` +
   `   ${workdir}/08_docs/stage_map_container.json instead of ${stageMap}, then combine\n` +
   `   them in chain order with the tool (it renumbers the stages, records the image\n` +
@@ -1325,7 +1511,8 @@ const prior = await agent(
   `   That is NOT "no stages": report arch_supported=false and stop - the caller\n` +
   `   raises BLOCKED_ARCH, and says it is a gap in the tool, not a limit of the\n` +
   `   firmware. Exit 0 is never arch_supported=false, even when a stage comes back\n` +
-  `   unconfirmed.\n` +
+  `   unconfirmed. Only arm32 mode has this gate: --arch arm64 never exits 3, so its exit\n` +
+  `   code says nothing about a signature (the "entry_stubs" list does - see above).\n` +
   `   Then READ the JSON (schema v2: every stage has arch, origin, entered_by, entry_pc,\n` +
   `   anchors, confidence, container) and confirm each stage against the binary.\n` +
   `   state is "exec" (runnable), "encrypted" (skipped, needs a skip plan) or\n` +
@@ -1418,8 +1605,17 @@ const prior = await agent(
   `   false and "pass unpatched" is not on offer. The honest order is: (a) model the\n` +
   `   engine so the digest is really computed; only if that is not feasible, (b) a\n` +
   `   labelled bypass - every one carries the F mark in bypasses.md and the run reports\n` +
-  `   verify_ok as reached_bypassed with the count. Record which case this is and why;\n` +
-  `   never describe a stubbed comparison as a passed verification.\n` +
+  `   verify_ok as reached_bypassed with the count. Never describe a stubbed comparison as a\n` +
+  `   passed verification.\n` +
+  `   RECORD WHICH CASE THIS IS as the \`hash_engine\` row in STATIC.md - the shape and the rules are\n` +
+  `   step 14d of ${abs('agents/static-analyzer.md')}: a table row \`| hash_engine | hardware or\n` +
+  `   software | <evidence> |\` (the one-line form \`hash_engine: hardware (evidence: ...)\` is also read)\n` +
+  `   whose evidence cell holds a 0x function address or SMC id of the digest path. While it is\n` +
+  `   undecided write NO row (미확정 in the prose, and what would decide it): a row without a hex\n` +
+  `   address does not count. STATIC.md is append-only, so a corrected answer is a LATER row and the last\n` +
+  `   one wins; never put the row inside a code fence. Only you write this row - a fixer must not.\n` +
+  `   Without it fixer-secureboot and verify.py's hash_engine state never see an answer, and\n` +
+  `   check_change.sh rejects a labelled (F) hash, digest or signature bypass that has no hardware row.\n` +
   `   Also write ${workdir}/status_tokens.txt - the firmware's OWN status lines about secure-boot\n` +
   `   enablement, device lock state and hash/signature mismatch, one string per line, each\n` +
   `   located at a file offset in this firmware. The verification report looks them up in the\n` +
@@ -1471,17 +1667,37 @@ const prior = await agent(
   `   after a fault that does not exist.\n` +
   `     strings <bootloader> | grep -E 'console=|earlycon|bootargs'\n` +
   `   {"default": "<the one it selects>", "uart": "<console= plus earlycon= that\n` +
-  `   reach the UART>", "source": "<where the command line comes from, e.g. the\n` +
-  `   PARAM partition>", "evidence": "<addresses>"}\n` +
-  `   build_lu.py writes the "uart" line into that partition. This is NOT a\n` +
-  `   bypass - it uses the bootloader's own path and both strings already exist\n` +
-  `   in the firmware. If it does not come from a partition here, say where it\n` +
-  `   does come from and do not guess.\n\n` +
+  `   reach the UART>", "partition": "<the partition the bootloader reads the command line\n` +
+  `   from, exactly as lu_manifest.json names it>", "source": "<free-text evidence: where the\n` +
+  `   command line comes from>", "evidence": "<addresses>"}\n` +
+  `   plus an optional "offset": <bytes from the start of that partition, default 0>.\n` +
+  `   build_lu.py writes the "uart" line into the partition the plan names - or into the one\n` +
+  `   "source" names, only when that text is exactly a partition name. This is NOT a bypass - it\n` +
+  `   uses the bootloader's own path and both strings already exist in the firmware.\n` +
+  `   If the command line does not come from a partition on this firmware (built into the\n` +
+  `   bootloader, or carried by the boot image header), write NO "partition" and put the real\n` +
+  `   origin in "source": build_lu.py then writes nothing and prints warning_cmdline. A plan that\n` +
+  `   names no partition at all (no "partition", no "source") falls back to a partition literally\n` +
+  `   called param and prints warning_cmdline_target - that name is a guess, so name the partition.\n` +
+  `   Both are warning_* keys: the Build step reports them to the supervisor. Do not guess.\n\n` +
 
   `10. KERNEL SIDE (needed for the upper rungs): boot image layout, whether a\n` +
   `   ramdisk exists (ramdisk_size=0 means system-as-root - there is no\n` +
   `   initramfs and userspace does not exist until storage works), DTB skeleton\n` +
   `   (cpu / memory / GIC / UART / storage node), and the security gate sites.\n` +
+  (target === 'F1' ? '' :
+  `   Report storage_driver {form: "module" | "builtin" | "absent", evidence} (checklist K4 of your\n` +
+  `   instructions): only "absent" - no vendor .ko AND no driver in the kernel image - stops the run, and\n` +
+  `   the caller then records BLOCKED_KO from your answer, so quote the evidence that decides it.\n` +
+  `   Search for the drivers of THE MEDIUM THIS BOARD BOOTS FROM, not of one kind by habit: decide the kind first\n` +
+  `   (item 6: the DTB's storage node, detect_medium.py; "unknown" is an answer) and grep the names that kind\n` +
+  `   uses - eMMC: the mmc block and sdhci / dw_mmc host-controller drivers and the host driver the DTB node's\n` +
+  `   compatible string names; UFS: ufshcd and the host driver the DTB node names. A search that tries only the\n` +
+  `   other kind's names finds nothing and would read as "absent", which stops a run that can reach rootfs.\n` +
+  `   "absent" needs evidence that names each command you ran (find over the .ko files, strings | grep over\n` +
+  `   the kernel image) and its hit count. Without that - no evidence, or no count - the caller treats it as\n` +
+  `   unconfirmed and does NOT stop: when you could not run the search or the medium kind is open, leave\n` +
+  `   storage_driver out, write 미확정 in STATIC.md and say what would decide it.\n`) +
   `   Kernel patch sites, if the kernel genuinely needs any, go into\n` +
   `   ${workdir}/kernel_patch_sites.json as patch_kernel.py reads them\n` +
   `   ([{"off","expected","new","why"}], each derived from the kernel image and\n` +
@@ -1494,17 +1710,28 @@ const prior = await agent(
   `   memory table or the kernel command line it builds (ramoops.mem_address / mem_size /\n` +
   `   console_size), or the device tree. Write ${workdir}/memdump_plan.json:\n` +
   `     {"channel": "memdump", "region_base": "0x..", "region_size": <N>,\n` +
-  `      "console_size": <N>, "source": "lk_log|cmdline|dtb", "evidence": "<the line>"}\n` +
-  `   ONLY when region_base, region_size AND console_size are all derived; otherwise\n` +
-  `   write no file. The bootloader's own log is a runtime artifact, so the pipeline also\n` +
-  `   tries scripts/memdump_observe.py derive on the first rounds' console - not finding\n` +
-  `   the plan here is not an error. Record the evidence line in STATIC.md.\n` +
+  `      "console_size": <N or 0>, "source": "lk_log|cmdline|dtb", "evidence": "<the line>"}\n` +
+  `   ONLY when region_base AND region_size are derived; otherwise write no file. console_size is\n` +
+  `   the ring's own size when a source gives it, and 0 when none does (what\n` +
+  `   memdump_observe.py derive writes): the scan then assumes the whole region is the ring, which\n` +
+  `   lengthens the interval between dumps - say console_size is 미확정 in STATIC.md, never invent one.\n` +
+  `   Prefer the tool over typing the region (it refuses conflicting sources and prints the evidence line):\n` +
+  `     bash "${PLUGIN}/scripts/py.sh" memdump_observe.py derive --bootloader-log <console> \\\n` +
+  `       [--cmdline <text>] --out ${workdir}/memdump_plan.json\n` +
+  `   The one source it cannot read is a DTB reserved-memory node - a region read from one is written\n` +
+  `   by hand with the node path as its evidence and flagged in STATIC.md as hand-read. The bootloader's\n` +
+  `   own log is a runtime artifact, so the pipeline also tries that derivation on the first rounds'\n` +
+  `   console (it writes a plan only when it finds console_size as well) - not finding the plan here is\n` +
+  `   not an error. Record the evidence line in STATIC.md.\n` +
   `   The scan accepts a kernel log line as running-kernel evidence only with a kernel timestamp and\n` +
   `   the TASK that printed it, read from a \`[pid:comm]\` prefix - a shape confirmed on ONE kernel\n` +
   `   only. If this kernel's ring lines carry the task in another shape, derive that shape from the\n` +
   `   ring's own lines (quote them in STATIC.md) and write ${workdir}/kernel_task_regex.txt: its first\n` +
   `   non-empty line is ONE regular expression (the subset ERE and Python re share) whose first\n` +
-  `   capture group is the task name. The round script hands it to the scan. Do NOT set an\n` +
+  `   capture group is the task name (without a group the whole match is the name). It is SEARCHED,\n` +
+  `   not anchored, in the first 64 characters of each kernel line's text (the part after the\n` +
+  `   timestamp); a regex that does not compile is reported on the round's stderr and the default\n` +
+  `   shape applies. The round script hands it to the scan. Do NOT set an\n` +
   `   environment variable for it - the round command carries none, so a variable you set never\n` +
   `   reaches the scan. No file means the default shape.\n\n` +
 
@@ -1531,14 +1758,18 @@ const prior = await agent(
 // firmware - because reporting it as "no stages" would turn a missing tool into a
 // statement about the image.
 //
-// When the architecture itself could not be derived (archUnresolved), arm64 was only a
-// provisional reading, so the blocker says that, and names what detect-arch based its
-// "unknown" on: the person reading it needs to know it is the architecture that is open, not
-// the firmware that is unrunnable. Passing `arch: 'arm32'` or `'arm64'` resumes with that reading.
+// When the architecture itself could not be derived (archUnresolved), the reading in `arch` was
+// only provisional - chosen because the stage-map tool found an entry signature under it and
+// not under the other (archProbe), which the analyst's own run has now contradicted - so the
+// blocker says that, and names what detect-arch based its "unknown" on: the person reading it
+// needs to know it is the architecture that is open, not the firmware that is unrunnable.
+// Passing `arch: 'arm32'` or `'arm64'` resumes with that reading. (The cases where the tool's
+// two readings already told nothing - no signature, both, a reading that failed - stop earlier,
+// in archProbeBlocker, before the analyst runs.)
 const archBlocker = why => ['BLOCKED_ARCH',
   archUnresolved
     ? `아키텍처를 도출하지 못해(stage_map.py --detect-arch: unknown — 근거 ${archBasis.join(' / ') || '없음'}) ` +
-      `arm64 로 임시 진행했으나 ${why || '진입 시그니처(컨테이너 헤더가 선언한 진입점 · 페이로드 선두의 벡터 테이블 · 시작 코드)를 찾지 못했습니다'}. ` +
+      `${arch} 로 임시 진행했으나 ${why || '진입 시그니처(컨테이너 헤더가 선언한 진입점 · 페이로드 선두의 벡터 테이블 · 시작 코드)를 찾지 못했습니다'}. ` +
       '펌웨어의 한계가 아니라 도구의 결손입니다 — arch 입력으로 arm32 또는 arm64 를 명시하면 그 해석으로 이어서 진행합니다'
     : `${arch} 이미지에서 진입 시그니처(컨테이너 헤더가 선언한 진입점 · 페이로드 선두의 벡터 ` +
       '테이블 · 시작 코드)를 찾지 못했습니다 — 스테이지를 도출할 수단이 없습니다. ' +
@@ -1557,7 +1788,7 @@ if (archUnresolved) {
     : prior.arch_supported === false
       ? '스테이지 도출이 진입 시그니처를 찾지 못했습니다 (arch_supported=false)'
     : prior.carve_is_full === false
-      ? 'carve 판정이 부분 추출로 나왔습니다 (arm64 기준자가 이미지에 맞지 않았을 수 있습니다)'
+      ? `carve 판정이 부분 추출로 나왔습니다 (${arch} 기준자가 이미지에 맞지 않았을 수 있습니다)`
     : (prior.stages ?? []).filter(Boolean).length === 0
       ? '스테이지 지도가 비어 있습니다 (stage_map.py 가 지도를 내지 못했습니다)'
     : null
@@ -1585,12 +1816,30 @@ if (target !== 'F1' && prior?.assets_ok === false) {
 // image either (static-analyzer checklist K4, `storage_driver.form == "absent"`). Only "absent"
 // is a blocker: a missing module with a built-in driver is a reachable run. K4 belongs to the
 // kernel-side checklist, which is needed from F2 up and not for F1.
+// An "absent" with nothing behind it is a claim, not a finding: the recipe the analyst follows can
+// miss a driver (a search that names only one medium kind's drivers finds none on the other), so
+// the stop is raised only when the answer carries evidence - non-empty and with a hit count in it.
+// Anything less is UNCONFIRMED: the run goes on, and says so (koUnconfirmed, journaled below).
+// This is a floor, not a proof: that the commands named are the right ones is for a reader of the
+// evidence quoted in the stop message, and the emitter has been run against scripted agents only.
+function storageEvidenceText(ev) {
+  if (ev === null || ev === undefined) return ''
+  const t = String(typeof ev === 'string' ? ev : JSON.stringify(ev) ?? '').trim()
+  return ['', '{}', '[]', 'null', '""', "''"].includes(t) ? '' : t
+}
+let koUnconfirmed = null
 if (target !== 'F1' && String(prior?.storage_driver?.form ?? '').toLowerCase() === 'absent') {
-  const ev = prior.storage_driver.evidence
-  blockers.push(['BLOCKED_KO',
-                 `커널에 저장 매체 드라이버가 없습니다 — 벤더 .ko 가 없고 커널 이미지에 빌트인으로도 없습니다 ` +
-                 `(storage_driver.form=absent${ev ? `, 근거: ${typeof ev === 'string' ? ev : JSON.stringify(ev)}`.slice(0, 300) : ''}). ` +
-                 'F1 로 낮추면 부트로더 체인까지는 그대로 진행됩니다'])
+  const ev = storageEvidenceText(prior.storage_driver.evidence)
+  if (ev && /\d/.test(ev)) {
+    blockers.push(['BLOCKED_KO',
+                   `커널에 저장 매체 드라이버가 없습니다 — 벤더 .ko 가 없고 커널 이미지에 빌트인으로도 없습니다 ` +
+                   `(storage_driver.form=absent, 근거: ${ev.slice(0, 300)}). ` +
+                   'F1 로 낮추면 부트로더 체인까지는 그대로 진행됩니다'])
+  } else {
+    koUnconfirmed = ev
+      ? `storage_driver.form=absent 로 보고됐으나 근거에 적중 수가 없습니다 (근거: ${ev.slice(0, 200)})`
+      : 'storage_driver.form=absent 로 보고됐으나 근거가 없습니다'
+  }
 }
 
 // The stages the analyst confirmed. A stage is `exec` (runnable), `encrypted` (skipped
@@ -1719,16 +1968,19 @@ if (activeSurface === 'none') {
     OK_SCHEMA)
 }
 
-if (blockers.length) {
-  const [code, detail] = blockers[0]
+/* A hard blocker found while analysing: record it (blockers.jsonl and the journal), say it, and
+ * return the stop. The detail goes in WHOLE (shqWhole): it names the detect-arch basis, what each
+ * reading found, the evidence and the way to resume, and the 400-character cap of shq cut it in
+ * the middle of the sentence that says what to do. `noteOverride` replaces the code's default note. */
+async function stopForBlocker(code, detail, noteOverride = null) {
   await shell('record-blocker', 'Analyze',
-    `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=${code} detail=${shq(detail)}\n` +
-    `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ${shq(`하드 블로커 ${code}: ${detail}`)}`,
+    `bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" blocker code=${code} detail=${shqWhole(detail)}\n` +
+    `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" note ${shqWhole(`하드 블로커 ${code}: ${detail}`)}`,
     OK_SCHEMA)
   log(`★ 정지 — ${code}: ${detail}`)
   return {
     success: false, stopped: true, stop_reason: code, detail,
-    note: code === 'BLOCKED_ARCH'
+    note: noteOverride ?? (code === 'BLOCKED_ARCH'
       ? '도구의 결손입니다 — 이 이미지에서 진입 시그니처를 찾는 도출기가 해당 모양을 아직 모릅니다. ' +
         '펌웨어가 실행 불가하다는 판정이 아닙니다. 도출기를 보강한 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.'
       : code === 'BLOCKED_ASSET'
@@ -1738,19 +1990,42 @@ if (blockers.length) {
       : code === 'BLOCKED_KO'
         ? '이 커널은 저장 매체를 다룰 드라이버가 모듈로도 빌트인으로도 없어 rootfs 까지의 칸에 도달할 수 없습니다. ' +
           'static-analyzer 의 도출(STATIC.md 의 근거)이 틀렸다면 바로잡은 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.'
-      : '구조상 목표에 도달할 수 없습니다. 자산을 확보한 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.',
+      : '구조상 목표에 도달할 수 없습니다. 자산을 확보한 뒤 같은 명령을 다시 실행하면 이어서 진행됩니다.'),
   }
 }
 
-// The architecture was not derived and arm64 only stood in for it. The stage map succeeded, so the
-// run goes on - and says so, instead of letting a guess that happened to work read as a derivation.
+if (blockers.length) {
+  const [code, detail] = blockers[0]
+  return await stopForBlocker(code, detail)
+}
+
+// An absent storage_driver answer that could not stop the run: say why it did not, so the
+// analyst's claim is neither acted on nor silently dropped (it stays in STATIC.md and the journal).
+if (koUnconfirmed) {
+  log(`[분석] ⚠ ${koUnconfirmed} — 미확정으로 두고 BLOCKED_KO 로 정지하지 않습니다. 저장 매체 드라이버가 정말 없는지는 ` +
+      `실행이 매체 칸에서 멈추는지로 다시 드러납니다.`)
+  await shell('ko-unconfirmed', 'Analyze',
+    `bash "${PLUGIN}/scripts/journal.sh" "${workdir}" decision ${shq('BLOCKED_KO')} ` +
+    `${shqWhole(`미확정 — ${koUnconfirmed}. 정지하지 않고 계속합니다`)} ` +
+    `${shqWhole('absent 가 정지가 되려면 근거에 실행한 명령과 적중 수가 있어야 합니다. 이 매체 종류의 드라이버 이름으로 찾았는지도 확인되지 않았습니다')} || true`,
+    OK_SCHEMA)
+}
+
+// The architecture was not derived by detect-arch, so the reading in `arch` stood in for it on the
+// strength of the two-reading stage map (archProbe). The analyst's own derivation went through, so the run goes
+// on - and the journal says what was checked and by whom, instead of letting a working guess read
+// as a derivation. (The signature itself was found before the analyst ran, by the tool's output
+// under both readings; the analyst's answer only adds that its map was not empty and not refuted.)
 if (archUnresolved) {
-  log(`[분석] 아키텍처는 도출되지 않았고 arm64 는 임시였습니다 — 스테이지 도출은 성공해 계속합니다 ` +
+  log(`[분석] 아키텍처는 detect-arch 가 도출하지 못했고 ${arch} 는 임시였습니다 — 두 해석 비교에서 진입 시그니처가 ` +
+      `${arch} 에서만 나왔고 분석가의 스테이지 도출도 ${arch} 로 반박 없이 끝나 계속합니다 ` +
       `(${stageSummary(stagesNow) || '스테이지 없음'}). 스테이지별 arch 는 지도가 정합니다.`)
   await shell('arch-provisional-kept', 'Analyze',
-    archDecisionCmd('arm64 임시 유지 — 스테이지 도출 성공',
-                    `detect-arch 는 unknown 이었으나 stage_map.py 가 진입 시그니처를 찾았습니다: ` +
-                    `${stageSummary(stagesNow) || '스테이지 없음'}. 이후 아키텍처는 stage_map.json 의 스테이지별 arch 를 따릅니다`),
+    archDecisionCmd(`${arch} 임시 유지 — 두 해석 비교로 정했고 분석가의 스테이지 도출이 반박하지 않음`,
+                    `detect-arch 는 unknown 이었음. 확인한 것: ${(archProbe?.say ?? ['두 해석 비교 결과 없음']).join('; ')} ` +
+                    `(진입 시그니처는 종료코드와 진입 스텁 수로 읽음). 분석가의 스테이지 도출: ` +
+                    `${stageSummary(stagesNow) || '스테이지 없음'} (arch_supported 가 false 가 아니고 carve 판정이 부분 추출이 아님). ` +
+                    `이후 아키텍처는 stage_map.json 의 스테이지별 arch 를 따릅니다`),
     OK_SCHEMA)
 }
 
@@ -2046,6 +2321,13 @@ async function buildMachine(diagnosis) {
       `   offset, not a patch. The family runbook above says in what order to bring a\n` +
       `   machine of this kind up. The core patch it needs (an AArch32 CPU under TCG) is\n` +
       `   already applied by the pipeline (--family ${coreFamily}); do not apply it again.\n` +
+      `   ★ ADDRESS WINDOWS TABLE. Every window the machine opens, every read override and every\n` +
+      `   injected or assumed value is also one row of a table headed "address windows" in\n` +
+      `   ${staticDoc}: the classifier and the fixers read STATIC.md, not the machine source, so a\n` +
+      `   fact only in the source reaches nobody. Its columns are defined once, in the Conventions\n` +
+      `   block at the top of ${abs('templates/machine_mixed_arch.c.tmpl')} - read them there and use\n` +
+      `   them exactly; they are not repeated here. Append the rows (STATIC.md is never overwritten),\n` +
+      `   one per window, override and assumed value, and write 미확정 in a cell you cannot derive.\n` +
       `   If you cannot fill the template from derived facts alone, report build_ok=false\n` +
       `   saying which values are missing - do not guess.\n`
     : `★ Single-architecture chain: ${abs('templates/machine_full.c.tmpl')} models it. The core patch\n` +
@@ -2222,6 +2504,12 @@ async function runEscalation(round, goal, obs, tag, focus) {
     `literal word build. build is a build-layer row: the mechanism is a premise the machine was ` +
     `built on (entry level, entry PC, load address, CPU creation order) and no fixer can reach ` +
     `it, so no fixer is named - a fixer is never named for a premise only a rebuild can change.\n` +
+    `If the question is WHERE THE DIGEST IS COMPUTED (the stall sits at a verified-boot comparison, an SMC to a ` +
+    `monitor, a crypto engine's registers), the answer is one more row, not a stop-point row: the ` +
+    `\`hash_engine\` row of STATIC.md, in the shape step 14d of ${abs('agents/static-analyzer.md')} defines ` +
+    `(\`| hash_engine | hardware or software | <evidence with a 0x function address or SMC id> |\`). Write it ` +
+    `only when the digest path is read and decided; undecided means NO row. Only you write it - a fixer ` +
+    `must not, and without a hardware row check_change.sh rejects a labelled hash bypass.\n` +
     `If the mechanism is still undetermined, write no row. A row without a ` +
     `derived mechanism is a guess, and a guessed row sends a fixer down a wrong ` +
     `branch - honesty rule 1.`,
@@ -2696,7 +2984,7 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
             `${obs?.rx_polls} console polls\n`
           : `  the machine does not report RX consumption, so how much of our ` +
             `input the firmware actually took is unknown (rebuild picks up the ` +
-            `counters from templates/machine_full.c.tmpl)\n`) +
+            `counters from ${abs('templates/machine_full.c.tmpl')})\n`) +
         (obs?.input_starved
           ? `  ★ STARVED: the gate polled and got none of our bytes. This is the ` +
             `harness, not the firmware. Do not prescribe a fixer for it.\n`
@@ -3362,7 +3650,7 @@ const observedCount = () => reachedGoals().length
  * A stop cannot wait for that phase: the ledger is written by the fixers DURING the loop,
  * so by the time the run stops it knows whether the verify_ok it observed stands on one.
  * Fenced blocks are skipped and a heading starts an entry, as in verify_gates.parse_ledger;
- * tests/parts/pipeline_family.sh compares the two on the same ledgers. */
+ * tests/pipeline_sim/scenarios_flow.js (block Q) compares the two on the same ledgers. */
 function ledgerBypassCmd() {
   return inBash(
     `LEDGER=${shq(`${workdir}/06_machine/bypasses.md`)}\n` +
@@ -3564,7 +3852,38 @@ function verifyCommand() {
     `if [ -n "$VOK" ]; then set -- "$@" --verify-ok-token "$VOK"; fi\n` +
     surfaceArgs +
     `bash "${PLUGIN}/scripts/py.sh" verify.py "$@"\n` +
-    `# Report verdict, verdict_label, gates_passed, gates_total and verify_bypass from the JSON.`)
+    `# Report verdict, verdict_label, gates_passed, gates_total, verify_bypass and address_windows from the JSON.`)
+}
+
+/* verify.py's verify_bypass.hash_engine, kept only when a ledger entry leans on it. It answers one
+ * question - does STATIC.md carry the `hash_engine` row the hardware-hash exception hangs on - and
+ * adds nothing to the count. `needed_by` are the labelled hash / digest / signature entries,
+ * `unbacked` the ones among them with no hardware row. null when nothing leans on the row (a run
+ * without such an entry has nothing to report), or when the measurement carried no such object. */
+function hashEngineSummary(vb) {
+  const he = vb && typeof vb === 'object' ? vb.hash_engine : null
+  if (!he || typeof he !== 'object') return null
+  const idOf = n => String(n && typeof n === 'object' ? (n.id ?? n.heading ?? '?') : n)
+  const needed = (Array.isArray(he.needed_by) ? he.needed_by : []).map(idOf)
+  const unbacked = (Array.isArray(he.unbacked) ? he.unbacked : []).map(idOf)
+  if (!needed.length && !unbacked.length) return null
+  return { row: he.row === true, status: he.status ?? null, value: he.value ?? null,
+           line: he.line ?? null, needed_by: needed, unbacked }
+}
+const hashEngineText = h =>
+  `hash_engine 행: ${h.row ? `있음 (${h.value ?? 'hardware'}, STATIC.md ${h.line ?? '?'}줄)` : `없음 (상태 ${h.status ?? '?'})`}` +
+  ` · 이 행에 기대는 기록: ${h.needed_by.join(', ') || '없음'}` +
+  ` · 근거 없는 기록: ${h.unbacked.join(', ') || '없음'}` +
+  (h.unbacked.length ? ' — 전제 없이 쓰인 해시 우회입니다 (하드웨어 해시 경로가 정당하다고 서술하지 마십시오)' : '')
+
+/* verify.py's address_windows (reference item 8): only a mixed-architecture machine is asked for the
+ * STATIC.md table, so anything else is null here. A reference indicator, never a gate. */
+function addressWindowsText(w) {
+  if (!w || typeof w !== 'object' || w.applicable !== true) return null
+  const missing = Array.isArray(w.missing_columns) && w.missing_columns.length
+    ? ` · 빠진 열 ${w.missing_columns.join(', ')}` : ''
+  return `주소 창 표 (혼합 아키텍처 머신, 참고): ${w.status ?? '?'} · 창 ${w.windows ?? '?'}행 · ` +
+         `보안 영향 칸이 빈 행 ${w.security_effect_empty ?? '?'}${missing}`
 }
 
 // A negative console from an EARLIER run belongs to an earlier machine and medium. Reading
@@ -3665,6 +3984,10 @@ await shell('verify-negative-record', 'Verify',
           : negative.reason)} || true`,
   OK_SCHEMA)
 
+// What the script itself measured about the hardware-hash precondition, handed to the verifier
+// so it reports on the same row (null when no ledger entry leans on one).
+const hashEngineMeasured = hashEngineSummary(stage1?.verify_bypass)
+
 const verifier = await agent(
   `This is stage 2 of the origin verification (3 gates).\n\n` +
   `1. Stage 1 (the script measurement) was already run by the pipeline` +
@@ -3694,7 +4017,16 @@ const verifier = await agent(
   `   Put the verification-bypass count (verify_bypass.count, plus any bypass you found that the\n` +
   `   script did not flag) in the FIRST lines, with the label\n` +
   `   "VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed" when it is above\n` +
-  `   zero. Report the same count as verify_bypass {count, unproven} in your answer.\n\n` +
+  `   zero. Report the same count as verify_bypass {count, unproven} in your answer.\n` +
+  `   When a ledger entry changes a hash, digest or signature comparison, say whether STATIC.md carries\n` +
+  `   the \`hash_engine\` row it leans on (verdict_script.json verify_bypass.hash_engine: row, line, evidence,\n` +
+  `   needed_by, unbacked - rule 5 of agents/verifier.md) and report it as verify_bypass.hash_engine {row,\n` +
+  `   unbacked} in your answer. The row is a necessary condition, not a proof.\n` +
+  `${hashEngineMeasured ? `   The script measured: ${hashEngineText(hashEngineMeasured)}.\n` : ''}` +
+  `${mixedChain ? `   This machine is mixed-architecture: also give the address-window table in one line ` +
+    `(verdict_script.json address_windows: status, windows, security_effect_empty) - a reference item, not a gate` +
+    `${addressWindowsText(stage1?.address_windows) ? `; the script measured: ${addressWindowsText(stage1.address_windows)}` : ''}.\n` : ''}` +
+  `\n` +
   `4. Finally record:\n` +
   `   bash "${PLUGIN}/scripts/py.sh" record.py "${workdir}" metric phase=Verify ` +
   `event=verify_end tokens_total=${budget.spent()}` +
@@ -3720,6 +4052,14 @@ log(`[검증] 스크립트 ${verifier?.script_passes ?? stage1?.gates_passed ?? 
 if (bypassCount > 0) {
   log(`[검증] ${stage1?.verdict_label ?? `${verdict} · 검증 우회 ${bypassCount}건 · verify_ok: reached_bypassed`}`)
 }
+// The hardware-hash precondition (CLAUDE.md section 11) and the address-window table, as verify.py
+// measured them. Neither adds to the count and neither is a gate; they are said out loud so a
+// labelled hash bypass without its STATIC.md row, or a mixed-arch machine whose window table was
+// never written, cannot pass unnoticed. The pipeline reads the script's own JSON, not the verifier's account.
+const hashEngine = hashEngineMeasured ?? hashEngineSummary(verifier?.verify_bypass)
+if (hashEngine) log(`[검증] ${hashEngineText(hashEngine)}`)
+const windowsLine = addressWindowsText(stage1?.address_windows)
+if (windowsLine) log(`[검증] ${windowsLine}`)
 log(`[검증] 등급 보고: ${grade}` +
     (finalStates.verify_ok === 'reached_bypassed'
       ? ' — verify_ok 는 도달했으나 검증이 우회된 상태입니다 (reached_bypassed)' : ''))
@@ -3820,7 +4160,7 @@ return {
   rung_states: finalStates,
   autoboot: autobootState,
   kernel_alive_basis: kernelAliveBasis,
-  verify_bypass: { count: bypassCount, unproven },
+  verify_bypass: { count: bypassCount, unproven, hash_engine: hashEngine },
   milestone_token_problems: tokenProblems,
   negative_test: negative,
   rounds_run: round, rounds_this_invocation: round - roundBase, round_start: roundBase + 1,

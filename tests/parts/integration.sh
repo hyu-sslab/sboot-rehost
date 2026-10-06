@@ -595,6 +595,97 @@ rel = d['knowledge'] + [d['runbook']]
 print(all(not os.path.isabs(p) and os.path.isfile(os.path.join(sys.argv[1], p)) for p in rel) and len(rel) >= 2)" "$REPO")" "True"
 chk "K9: pipeline.js 는 그 상대 경로 앞에 플러그인 루트를 붙여 에이전트에게 준다 (familyContext 의 지식표·진행 가이드, 분류기의 지식표)" \
     "$(grep -c 'familyKnowledge.map(abs).join' "$PJS"):$(grep -c 'abs(familyRunbook)' "$PJS"):$(grep -c 'all.map(abs).join' "$PJS")" "1:1:1"
-rm -rf "$XW" "$IT/boot_v0.img" "$IT/bad_boot.img" "$IT/xassets.out" "$IT/xassets2.out" "$IT/noise_arch.bin"
+# 종료코드 표: 파이프라인이 설명을 붙이는 종료코드 = 스크립트 머리말이 문서화한 종료코드 (0 은 성공이라 제외)
+chk "K8: pipeline.js 의 ASSET_EXIT_MEANING 이 extract_boot_assets.sh 머리말의 종료코드 표와 같은 번호(1 · 2 · 3 · 4)를 말한다" \
+    "$(python3 - "$PJS" "$S/extract_boot_assets.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+mine = sorted(int(x) for x in re.findall(r"^\s{2}(\d):", re.search(r"const ASSET_EXIT_MEANING = \{(.*?)\n\}", src, re.S).group(1), re.M))
+hdr = open(sys.argv[2], encoding="utf-8").read().split("set -e")[0]
+theirs = sorted(int(x) for x in re.findall(r"^#\s+(\d)\s{2}\S", hdr.split("종료코드:")[1].split("마지막 줄")[0], re.M) if int(x) > 0)
+print((mine, theirs))
+PY
+)" "([1, 2, 3, 4], [1, 2, 3, 4])"
+# K1: 뒤 이미지마다 묻는 --detect-arch 의 종료코드 (분석가 프롬프트가 2 = 읽을 수 없음, 64 = 호출 실수라고 말한다)
+python3 "$S/stage_map.py" --detect-arch "$IT/a64.bin" "$IT/a64.bin" > /dev/null 2>&1; K1RC=$?
+python3 "$S/stage_map.py" --detect-arch "$IT/does_not_exist.bin" > /dev/null 2>&1; K1RC2=$?
+chk "K1: --detect-arch 를 이미지와 함께 부르면 종료 64, 읽을 수 없는 파일은 종료 2 — 분석가 프롬프트가 말하는 뜻과 같다" \
+    "$K1RC:$K1RC2:$(grep -c 'Exit 2 = the file cannot be read' "$PJS"):$(grep -c 'exit 64 = you combined the flag' "$PJS")" "64:2:1:1"
+# cmdline_plan.json: 프롬프트가 보이는 키 · 경고 키를 build_lu.py 가 실제로 정의한다
+chk "분석가 프롬프트의 cmdline_plan.json 키(partition · offset · source)와 경고 키(warning_cmdline · warning_cmdline_target)를 build_lu.py 가 읽고 낸다" \
+    "$(python3 - "$PJS" "$S/build_lu.py" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+blu = open(sys.argv[2], encoding="utf-8").read()
+item9 = src.split("9. KERNEL COMMAND LINE")[1].split("10. KERNEL SIDE")[0]
+keys = ["partition", "offset", "source"]
+warns = ["warning_cmdline", "warning_cmdline_target"]
+print(([k for k in keys if '"%s": ' % k not in item9], [w for w in warns if w not in item9],
+       [k for k in keys if 'plan.get("%s"' % k not in blu and 'plan["%s"]' % k not in blu],
+       [w for w in warns if w not in blu]))
+PY
+)" "([], [], [], [])"
+# verify.py 가 내는 hash_engine · address_windows 객체의 키를 파이프라인이 읽는다
+chk "verify 의 hash_engine · address_windows: pipeline.js 가 읽는 키를 verify_gates.py 가 실제로 낸다" \
+    "$(python3 - "$PJS" "$S/verify_gates.py" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+vg = open(sys.argv[2], encoding="utf-8").read()
+he = re.search(r"function hashEngineSummary\(vb\) \{(.*?)\n\}\n", src, re.S).group(1)
+aw = re.search(r"function addressWindowsText\(w\) \{(.*?)\n\}\n", src, re.S).group(1)
+hk = sorted(set(re.findall(r"\bhe\.([a-z_]+)", he)))
+wk = sorted(set(re.findall(r"\bw\.([a-z_]+)", aw)))
+print(([k for k in hk if '"%s"' % k not in vg], [k for k in wk if '"%s"' % k not in vg], len(hk) >= 6, len(wk) >= 5))
+PY
+)" "([], [], True, True)"
+# K1: the unknown-architecture probe (archProbeCmd in pipeline.js) against the REAL stage_map.py. The two readings do not say "no entry
+# signature" the same way: arm32 exits 3, but --arch arm64 NEVER does (its map always succeeds, with an exec stage and no entry point, for an
+# AArch32 image and for random bytes alike) - so under arm64 a signature is a non-empty entry_stubs list. The count is read by the awk inside the
+# emitted command out of the JSON layout json.dump writes; both are checked here against the real files. If stage_map.py ever starts to
+# exit 3 under arm64, or writes entry_stubs in another layout, this is where the pipeline's reading stops being true.
+# (The checker is written to a file first: bash 3.2 cannot parse a heredoc with backticks inside $( ).)
+cat > "$IT/probe_check.py" <<'PY'
+import json, os, re, struct, subprocess, sys
+S, IT, PJS = sys.argv[1:4]
+src = open(PJS, encoding="utf-8").read()
+body = src.split("function archProbeCmd()")[1].split("/* What the two readings found")[0]
+unesc = lambda t: re.sub(r"\\(.)", lambda m: {"n": "\n", "\\": "\\"}.get(m.group(1), m.group(1)), t)
+script = "".join(unesc(x) for x in re.findall(r"`((?:[^`\\]|\\.)*)`", body))
+am = re.search(r"awk '(.*?)' \"\$F\"\)", script, re.S)
+w32 = lambda n: struct.pack("<I", n & 0xFFFFFFFF)
+a32 = b"".join(w32(0xE92D4010) + w32(0xE8BD8010) for _ in range(0x800))
+vt = b"".join(w32(0xEAFFFFFE) for _ in range(8))
+open(IT + "/probe_vt.bin", "wb").write(vt + a32)
+open(IT + "/probe_a32plain.bin", "wb").write(a32)
+open(IT + "/probe_noise.bin", "wb").write(b"x" * 4096)
+def reading(path, arch):
+    out = IT + "/probe_" + arch + ".json"
+    if os.path.exists(out):
+        os.remove(out)
+    p = subprocess.run([sys.executable, S + "/stage_map.py", path, "--arch", arch, "--quiet", "--out", out],
+                       capture_output=True, text=True)
+    j = json.load(open(out))
+    a = subprocess.run(["awk", am.group(1), out], capture_output=True, text=True).stdout.strip()
+    st = j["stages"][0] if j["stages"] else None
+    return [p.returncode, len(j["entry_stubs"]), a, j["arch_supported"], len(j["stages"]), (st or {}).get("entry_pc"), (st or {}).get("state")]
+res = {"awk_found": bool(am), "keys": all(k in src for k in ("arm32_exit", "arm32_entry_stubs", "arm64_exit", "arm64_entry_stubs"))}
+for name, f in (("noise", "probe_noise.bin"), ("a32plain", "probe_a32plain.bin"), ("vt", "probe_vt.bin"), ("a64", "a64.bin")):
+    res[name] = {"arm32": reading(IT + "/" + f, "arm32"), "arm64": reading(IT + "/" + f, "arm64")}
+print(json.dumps(res))
+PY
+K1P=$(python3 "$IT/probe_check.py" "$S" "$IT" "$PJS")
+chk "K1: 파이프라인의 두 해석 비교(archProbeCmd)가 읽는 awk 와 키 네 개가 있다" \
+    "$(echo "$K1P" | it_j '(d["awk_found"], d["keys"])')" "(True, True)"
+chk "  AArch32 시그니처 없는 이미지와 무작위 바이트: arm32 는 종료 3, arm64 는 종료 0 (arch_supported true, exec 스테이지 하나, 진입점 없음) — 종료코드 0 은 시그니처 증거가 아니다" \
+    "$(echo "$K1P" | it_j '(d["noise"]["arm32"][0], d["noise"]["arm64"][:2] + d["noise"]["arm64"][3:], d["a32plain"]["arm32"][0], d["a32plain"]["arm64"][:2] + d["a32plain"]["arm64"][3:])')" \
+    "(3, [0, 0, True, 1, None, 'exec'], 3, [0, 0, True, 1, None, 'exec'])"
+chk "  ARM 벡터 테이블 이미지: arm32 는 종료 0 에 스텁 1, arm64 는 종료 0 에 스텁 0 — 시그니처가 한 해석에만 있다" \
+    "$(echo "$K1P" | it_j '(d["vt"]["arm32"][:2], d["vt"]["arm64"][:2])')" "([0, 1], [0, 0])"
+chk "  AArch64 스텁 이미지: arm32 는 종료 3, arm64 는 종료 0 에 스텁이 있다" \
+    "$(echo "$K1P" | it_j '(d["a64"]["arm32"][0], d["a64"]["arm64"][0], d["a64"]["arm64"][1] > 0)')" "(3, 0, True)"
+chk "  명령 안의 awk 가 읽은 스텁 수 = 실제 지도의 entry_stubs 길이 (여덟 경우 전부)" \
+    "$(echo "$K1P" | it_j 'all(str(d[n][a][1]) == d[n][a][2] for n in ("noise", "a32plain", "vt", "a64") for a in ("arm32", "arm64"))')" "True"
+rm -rf "$XW" "$IT/boot_v0.img" "$IT/bad_boot.img" "$IT/xassets.out" "$IT/xassets2.out" "$IT/noise_arch.bin" \
+       "$IT"/probe_*.bin "$IT"/probe_arm32.json "$IT"/probe_arm64.json "$IT/probe_check.py"
 
 parts_finish
