@@ -241,9 +241,24 @@ EMMC_ROWS=$(printf '%s\n' "$RES" | sed -n 's/^emmc_rows=//p')
 chk "faults_storage.md eMMC 절의 행 수" "$EMMC_ROWS" "6"
 
 hdr "에이전트 프롬프트에 계열 자료가 연결됨"
-for a in fixer-memory fixer-el3 fixer-bootflow fixer-kernel fixer-storage fixer-general; do
-  grep -q 'Family knowledge:' "$REPO/agents/$a.md" && grep -q 'Runbook:' "$REPO/agents/$a.md"
-  chk "$a: 계열 지식·가이드를 읽으라는 문장" "$?" "0"
+# 여섯 전문가와 마지막 수단 fixer 가 계열 자료를 읽으라는 문장은 파이프라인이 모든 fixer 프롬프트에 붙이는 FIXER_RULES(workflows/pipeline.js)
+# 에 한 번만 있다. 에이전트 파일에는 그 규칙이 파이프라인 프롬프트로 온다는 한 줄만 남는다 (규칙이 사라진 것으로 읽히지 않게).
+# FIXER_RULES 의 글은 tests/pipeline_sim/fixer_rules.js 가 pipeline.js 에서 그 상수만 잘라 평가해 낸다 (node 가 없으면 이 문구 시험은 건너뛴다).
+NEU_FR_FILE="$FT/fixer_rules.txt"; : > "$NEU_FR_FILE"
+NEU_NODE=no
+if command -v node >/dev/null 2>&1; then NEU_NODE=yes; node "$REPO/tests/pipeline_sim/fixer_rules.js" "$REPO" > "$NEU_FR_FILE" 2>/dev/null; fi
+NEU_FR=$(tr '\n' ' ' < "$NEU_FR_FILE" | tr -s ' ')
+if [ "$NEU_NODE" = yes ]; then
+  chk "pipeline.js 의 FIXER_RULES 를 읽었다 (한 상수, 다른 이름을 참조하지 않는다)" "$([ -s "$NEU_FR_FILE" ] && echo yes || echo no)" "yes"
+  case "$NEU_FR" in *'`Family knowledge:`'*'`Runbook:`'*'as absolute paths - open them as given'*'Read them before you act'*) NEU_FRV=yes ;; *) NEU_FRV=no ;; esac
+  chk "FIXER_RULES: 계열 지식·가이드 줄을 절대 경로로 열고 행동 전에 읽으라는 문장 (fixer 일곱에 한 번)" "$NEU_FRV" "yes"
+else
+  ok "SKIP node 가 없어 FIXER_RULES 문구 시험을 건너뜁니다"
+fi
+for a in fixer-memory fixer-el3 fixer-bootflow fixer-kernel fixer-storage fixer-general fixer-secureboot; do
+  AN=$(tr '\n' ' ' < "$REPO/agents/$a.md" | tr -s ' ')
+  case "$AN" in *'arrive with the pipeline prompt as `FIXER_RULES` (`workflows/pipeline.js`)'*) PTR=yes ;; *) PTR=no ;; esac
+  chk "$a: 공통 규칙은 파이프라인 프롬프트(FIXER_RULES)로 온다는 한 줄이 있다" "$PTR" "yes"
 done
 grep -q 'Runbook:' "$REPO/agents/supervisor.md"
 chk "supervisor: 가이드를 라우팅·계층 판정에 쓴다" "$?" "0"
@@ -256,8 +271,8 @@ chk "fault-classifier: 최대 3명을 순서대로 묻는다" "$?" "0"
 # 떠돌던 registry 줄이 입력 표 안(첫 '## ' 절 앞)으로 들어왔다
 chk "fault-classifier: registry 입력 줄의 위치" \
     "$(awk '/^\| registry \|/{r=NR} /^## Before naming/{b=NR} END{print (r>0 && r<b) ? "ok" : "no"}' "$REPO/agents/fault-classifier.md")" "ok"
-grep -q -- '--arch arm32' "$REPO/agents/static-analyzer.md" && grep -q 'carve_check' "$REPO/agents/static-analyzer.md"
-chk "static-analyzer: carve 단계에 --arch" "$?" "0"
+grep -q -- '--arch <arch> --family <family> carve_check' "$REPO/agents/static-analyzer.md"
+chk "static-analyzer: carve 단계에 --arch 와 --family (기준자는 계열이 고른다)" "$?" "0"
 grep -q 'memdump_plan.json' "$REPO/agents/static-analyzer.md" && grep -q '<channel>' "$REPO/agents/static-analyzer.md"
 chk "static-analyzer: memdump_plan.json 과 세 번째 열" "$?" "0"
 
@@ -426,10 +441,11 @@ if plan is not None:
         {"name": "boot_x", "kind": "zero", "size": 65536},
         {"name": "param", "kind": "zero", "size": 65536}]},
         open(os.path.join(ws, "lu_manifest.json"), "w"))
-    def build(p):
+    def build(p, family=None):
         json.dump(p, open(os.path.join(ws, "cmdline_plan.json"), "w"))
         r = subprocess.run([sys.executable, os.path.join(root, "scripts", "build_lu.py"), ws,
-                            "--out", os.path.join(ws, "fw", "lu0.img")],
+                            "--out", os.path.join(ws, "fw", "lu0.img")]
+                           + (["--family", family] if family else []),
                            capture_output=True, text=True)
         try: return json.loads(r.stdout)
         except ValueError: return {"ok": False, "raw": r.stdout[-200:] + r.stderr[-200:]}
@@ -448,10 +464,24 @@ if plan is not None:
          "OK" if r.get("cmdline_written") is False and "warning_cmdline" in r and "warning_cmdline_target" not in r
          else "BAD:%s" % {k: r.get(k) for k in ("cmdline_written", "warning_cmdline", "warning_cmdline_target")})
     bare = {k: v for k, v in plan.items() if k not in ("partition", "offset", "source")}
-    r = build(bare)            # 아무 파티션도 말하지 않은 계획: param 으로 가고 추측이라고 경고한다
+    r = build(bare, "exynos")  # 아무 파티션도 말하지 않은 계획: exynos 일 때만 param 으로 가고 추측이라고 경고한다
     emit("sa_cmdline_names_nothing_falls_to_param",
          "OK" if r.get("cmdline_written") is True and r.get("cmdline_target", {}).get("partition") == "param"
          and "warning_cmdline_target" in r else "BAD:%s" % r.get("cmdline_target"))
+    # 14a 의 두 번째 항: 다른 계열(그리고 모르는 계열)은 같은 계획에서 아무것도 쓰지 않고 warning_cmdline 만 낸다.
+    # 매니페스트에 param 이 있어도 그렇다 - 폴백은 한 계열의 레이아웃이고 이름을 추측하지 않는다.
+    other = []
+    for fam in ("mediatek", "generic", "someotherfamily"):
+        r = build(bare, fam)
+        if not (r.get("cmdline_written") is False and "warning_cmdline" in r
+                and "warning_cmdline_target" not in r and "warning_family" not in r):
+            other.append("%s:%s" % (fam, {k: r.get(k) for k in ("cmdline_written", "warning_cmdline", "warning_cmdline_target")}))
+    emit("sa_cmdline_param_fallback_exynos_only", "OK" if not other else "BAD:" + ";".join(other))
+    # --family 를 주지 않은 옛 호출자: 예전 동작(param) 그대로이고 warning_family 가 붙는다 (14a 의 셋째 항)
+    r = build(bare)
+    emit("sa_cmdline_no_family_old_behaviour",
+         "OK" if r.get("cmdline_written") is True and r.get("cmdline_target", {}).get("partition") == "param"
+         and "warning_family" in r else "BAD:%s" % {k: r.get(k) for k in ("cmdline_written", "warning_family")})
 emit("sa_cmdline_no_param_sentence",
      "OK" if "into the PARAM partition" not in sa and '"source": "PARAM partition"' not in sa else "OLD")
 emit("sa_cmdline_names_keys_and_warnings",
@@ -481,6 +511,103 @@ try:
 except Exception as exc:                       # noqa: BLE001
     emit("task_regex_code_behaviour", "ERR:%s" % exc)
     emit("task_regex_doc_runbook", "ERR"); emit("task_regex_doc_static_analyzer", "ERR")
+
+# ---- 10. 분석가 문서가 말하는 동작이 코드가 하는 동작과 같다: carve 기준자(계열) · 입력 계획(기본값 없음) · param 폴백(exynos 만)
+# 에이전트 문서가 지워진 동작(CR 세 번 기본값 · --arch 로 고르는 기준자 · 모든 계열의 param 폴백)을 계속 말하면
+# 분석가가 문서대로 따라 해서 파이프라인 프롬프트와 어긋난 일을 한다. 문서의 문장마다 그 문장이 약속하는 동작을 코드로 돌린다.
+import types
+try:
+    import capstone                              # noqa: F401  (진짜 capstone 이 있는지는 stub 을 끼우기 전에 본다)
+    have_cap = True
+except ImportError:
+    have_cap = False
+carve_raw = section(sa, "### 1) Carve verdict", "### 2) Entry offset")
+carve = norm(carve_raw)
+a12_raw = section(sa, "### 12a)", "### 12c)")
+a12 = norm(a12_raw)
+sa_out2 = sa[sa.index("## Output (JSON)"):]
+
+# 10a. carve: 모든 carve_check 명령이 --arch 와 --family 를 싣고, 기준자 표는 --arch 가 아니라 --family 로 키를 단다
+cmds = re.findall(r"^[^\n]*carve_disasm\.py[^\n]*carve_check[^\n]*$", sa, re.M)
+emit("sa_carve_commands_carry_family",
+     "OK" if cmds and all("--family" in c and "--arch" in c for c in cmds) else "BAD:%s" % cmds)
+emit("sa_carve_table_keyed_by_family",
+     "OK" if "| `--family` | `full` means |" in carve_raw and "| `--arch` | `full` means |" not in sa
+     and "never run the default on an AArch32" in carve else "BAD")
+# 표의 숫자와 문자열은 코드의 CARVE_YARDSTICKS 와 같다 (한쪽만 고치면 이 시험이 낸다)
+try:
+    if not have_cap:
+        sys.modules["capstone"] = types.ModuleType("capstone")      # 표 대조에는 디스어셈블러가 필요 없다
+    cd = load("carve_disasm")
+    bad = []
+    if set(cd.CARVE_YARDSTICKS) != {"exynos", "mediatek"}:
+        bad.append("families:%s" % sorted(cd.CARVE_YARDSTICKS))
+    for fam, prof in cd.CARVE_YARDSTICKS.items():
+        row = [l for l in carve_raw.splitlines() if l.startswith("| `%s` |" % fam)]
+        row = norm(row[0]) if row else ""
+        ms = prof["min_size"]
+        size = ("%d MB" % (ms // 1048576)) if ms % 1048576 == 0 else ("%d KB" % (ms // 1024))
+        if not row:
+            bad.append(fam + ":no row"); continue
+        if (">= " + size) not in row: bad.append("%s:size %s" % (fam, size))
+        if ("at least %d of" % prof["need"]) not in row: bad.append("%s:need %d" % (fam, prof["need"]))
+        for s in prof["strings"]:
+            if ("`%s`" % s.decode()) not in row: bad.append("%s:token %s" % (fam, s.decode()))
+    grow = [l for l in carve_raw.splitlines() if l.startswith("| `generic`")]
+    if not grow or "no yardstick" not in grow[0]: bad.append("generic row")
+    emit("sa_carve_table_matches_code", "OK" if not bad else "BAD:" + ";".join(bad))
+except Exception as exc:                       # noqa: BLE001
+    emit("sa_carve_table_matches_code", "ERR:%s" % exc)
+# 세 값 (true · false · null) 과 carve_note 가 문서에 있고, 출력 예와 아래 요약이 null 을 막힘으로 세지 않는다
+emit("sa_carve_null_documented",
+     "OK" if ("`null`" in carve and "is_full_note" in carve and "`carve_note`" in carve
+              and "only `false` stops the run" in carve and "not a carve" in carve
+              and '"carve_note"' in sa_out2 and "`carve_is_full=null` is not" in norm(sa_out2)) else "BAD")
+# 문서가 약속하는 동작을 돌려 본다: 합성한 빈 이미지 (헤더도 문자열도 없다)
+if have_cap:
+    img = os.path.join(sys.argv[2], "blank.img")
+    open(img, "wb").write(bytes(4096))
+    def carve_out(*flags):
+        r = subprocess.run([sys.executable, os.path.join(root, "scripts", "carve_disasm.py")] + list(flags)
+                           + ["carve_check", img], capture_output=True, text=True)
+        return r.stdout
+    g = carve_out("--arch", "arm64", "--family", "generic")
+    x = carve_out("--arch", "arm64", "--family", "exynos")
+    o = carve_out("--arch", "arm64")
+    emit("sa_carve_doc_behaviour",
+         "OK" if ("is_full: null" in g and "is_full_note:" in g and "family: generic" in g
+                  and "is_full: False" in x and "family: exynos" in x
+                  and "family:" not in o and "warning" not in o.lower()) else "BAD:%r|%r|%r" % (g, x, o))
+else:
+    emit("sa_carve_doc_behaviour", "SKIP")
+
+# 10b. 12a: 쓰지 않은 계획은 "문서화된 기본값" 이 아니다 - 하니스는 아무것도 보내지 않고 출처를 absent 로 적는다
+emit("sa_12a_no_default_promise",
+     "OK" if ("documented default" not in sa and "CR x3" not in sa and "no** interrupt pattern" in a12
+              and "`absent`" in a12 and "미확정" in a12) else "BAD")
+try:
+    uh = load("uart_harness")
+    def plan_of(obj, name):
+        pth = os.path.join(sys.argv[2], name)
+        if obj is not None: json.dump(obj, open(pth, "w"))
+        return uh.load_plan(pth)
+    none = plan_of(None, "plan_missing.json")
+    bytes_only = plan_of({"autoboot_interrupt": {"bytes": "\r"}}, "plan_bytes.json")
+    count_only = plan_of({"autoboot_interrupt": {"count": 3}}, "plan_count.json")
+    both = plan_of({"autoboot_interrupt": {"bytes": "\\r", "count": 3}}, "plan_both.json")
+    ok10 = (all(p["source"] == "absent" and p["byte"] == "" and p["count"] == 0 for p in (none, bytes_only, count_only))
+            and both["source"] == "derived" and both["byte"] == "\r" and both["count"] == 3
+            and bool(none["note"]))
+    emit("sa_12a_matches_harness", "OK" if ok10 else "BAD:%s" % [none, bytes_only, count_only, both])
+except Exception as exc:                       # noqa: BLE001
+    emit("sa_12a_matches_harness", "ERR:%s" % exc)
+
+# 10c. 14a: param 폴백은 exynos 만 (위의 build() 시험이 코드를 돌렸고, 여기서는 문서가 같은 말을 하는지)
+emit("sa_cmdline_doc_fallback_per_family",
+     "OK" if ("`exynos`: it falls back to a partition literally called `param`" in s14a
+              and "any other family" in s14a and "**no fallback.**" in s14a
+              and "`build_lu.py` falls back to a partition literally" not in s14a
+              and "`--family` left out" in s14a and "`warning_family`" in s14a) else "BAD")
 print("\n".join(out))
 PY
 GC=$(python3 "$FT/guide_check.py" "$REPO" "$FT")
@@ -522,6 +649,18 @@ chk "static-analyzer 14a: 자리표시 이름을 그대로 두면 build_lu.py �
 chk "static-analyzer 14a: partition 이 없고 source 가 파티션 이름이 아니면 아무것도 안 쓰고 warning_cmdline" "$(gc sa_cmdline_no_partition_writes_nothing)" "OK"
 chk "static-analyzer 14a: 아무것도 말하지 않으면 param 으로 가고 warning_cmdline_target" "$(gc sa_cmdline_names_nothing_falls_to_param)" "OK"
 chk "static-analyzer 14a: 'PARAM 파티션에 쓴다'는 옛 문장이 없다" "$(gc sa_cmdline_no_param_sentence)" "OK"
+chk "static-analyzer 14a: param 폴백은 --family exynos 일 때만이고, mediatek · generic · 모르는 계열은 같은 계획에서 아무것도 쓰지 않고 warning_cmdline 만 낸다 (build_lu.py 를 돌려 확인)" "$(gc sa_cmdline_param_fallback_exynos_only)" "OK"
+chk "static-analyzer 14a: --family 를 주지 않은 옛 호출자는 param 으로 가고 warning_family 가 붙는다 (build_lu.py 를 돌려 확인)" "$(gc sa_cmdline_no_family_old_behaviour)" "OK"
+chk "static-analyzer 14a: 문서가 폴백을 계열별로 서술한다 (exynos 만 param, 그 밖은 폴백 없음, --family 생략은 warning_family)" "$(gc sa_cmdline_doc_fallback_per_family)" "OK"
+chk "static-analyzer 1): 모든 carve_check 명령이 --arch 와 --family 를 싣는다" "$(gc sa_carve_commands_carry_family)" "OK"
+chk "static-analyzer 1): 기준자 표는 --arch 가 아니라 --family 로 키를 단다" "$(gc sa_carve_table_keyed_by_family)" "OK"
+chk "static-analyzer 1): 기준자 표의 크기 · 개수 · 토큰이 carve_disasm.py 의 CARVE_YARDSTICKS 와 같다" "$(gc sa_carve_table_matches_code)" "OK"
+chk "static-analyzer 1): true · false · null 세 값과 is_full_note · carve_note 를 서술하고 null 은 막힘이 아니다 (출력 예 포함)" "$(gc sa_carve_null_documented)" "OK"
+GCB=$(gc sa_carve_doc_behaviour)
+if [ "$GCB" = "SKIP" ]; then echo "  (capstone 이 없어 carve_check 동작 대조는 건너뜀)"
+else chk "static-analyzer 1): 문서가 약속한 carve_check 동작 (generic 은 null + is_full_note, exynos 기준자는 False, --family 를 빼면 family 줄도 경고도 없다)" "$GCB" "OK"; fi
+chk "static-analyzer 12a: 계획이 없으면 '문서화된 기본값(CR x3)' 이 아니라 패턴을 보내지 않고 출처를 absent 로 적는다고 서술하고 미확정을 쓰라고 한다" "$(gc sa_12a_no_default_promise)" "OK"
+chk "static-analyzer 12a: 서술이 uart_harness.load_plan 과 같다 (파일 없음 · bytes 만 · count 만은 absent, 둘 다 있어야 derived)" "$(gc sa_12a_matches_harness)" "OK"
 chk "static-analyzer 14a: partition · offset · source · 경고 키 둘을 설명한다" "$(gc sa_cmdline_names_keys_and_warnings)" "OK"
 chk "memdump_observe.py: task_of 는 TASK_WINDOW 안을 고정 없이 검색한다 (^ 는 고정, 그룹 없으면 맞은 전체)" "$(gc task_regex_code_behaviour)" "OK"
 chk "runbook S7: 태스크 정규식은 처음 N 자에서 검색하고 고정하지 않는다 (^ 를 직접 붙인다)" "$(gc task_regex_doc_runbook)" "OK"
@@ -530,14 +669,24 @@ HR=$(gc hash_row_shape_read)
 if [ "$HR" = "SKIP" ]; then echo "  (verify_gates.py 에 parse_hash_engine_rows 가 아직 없음 - hash_engine 행 모양 대조는 건너뜀)"
 else chk "static-analyzer: hash_engine 행 모양을 verify_gates.py 가 읽는다" "$HR" "OK"; fi
 
-hdr "가이드 본문: 장부 규칙 문장이 일곱 fixer 에 같고, 게이트가 실제로 하는 일과 같다"
-for a in fixer-memory fixer-el3 fixer-bootflow fixer-storage fixer-kernel fixer-general fixer-secureboot; do
-  F="$REPO/agents/$a.md"; N=$(tr '\n' ' ' < "$F" | tr -s ' ')
+hdr "가이드 본문: 장부 규칙 문장은 FIXER_RULES 에 한 번 있고, 게이트가 실제로 하는 일과 같다"
+if [ "$NEU_NODE" = yes ]; then
   ALL=yes
   for frag in 'never `(기록 없음)`' 'heading `#<id>`' '- 메타: 종류=…; 표지=…; 출처=…; 도출=…' '/* bypass:<id> */' 'rejects a **new or edited** entry' '(exit 2, naming the entry)' 'only when at least one tag exists' 'tag every row' 'as absolute paths - open them as given'; do
-    case "$N" in *"$frag"*) ;; *) ALL="no: $frag" ;; esac
+    case "$NEU_FR" in *"$frag"*) ;; *) ALL="no: $frag" ;; esac
   done
-  chk "$a: 장부 규칙 문장 (비움 금지 · #<id> · 메타 · 행 태그 · 새·고친 항목만 반려 · 태그 점검의 한계)와 계열 자료 절대 경로 안내" "$ALL" "yes"
+  chk "FIXER_RULES: 장부 규칙 문장 (비움 금지 · #<id> · 메타 · 행 태그 · 새·고친 항목만 반려 · 태그 점검의 한계)와 계열 자료 절대 경로 안내 - fixer 일곱이 이 한 본문을 받는다" "$ALL" "yes"
+else
+  ok "SKIP node 가 없어 FIXER_RULES 의 장부 규칙 문구 시험을 건너뜁니다"
+fi
+# 에이전트 파일에는 그 문장의 사본이 없다 (한 곳에서 고치면 일곱 곳이 같이 고쳐지게)
+for a in fixer-memory fixer-el3 fixer-bootflow fixer-storage fixer-kernel fixer-general fixer-secureboot; do
+  N=$(tr '\n' ' ' < "$REPO/agents/$a.md" | tr -s ' ')
+  COPY=none
+  for frag in 'rejects a **new or edited** entry' 'as absolute paths - open them as given' '## Rules shared by every fixer' '## Output language' 'tag every row'; do
+    case "$N" in *"$frag"*) COPY="has: $frag" ;; esac
+  done
+  chk "$a: 공통 규칙(장부 규칙 · 계열 자료 안내 · 공통 규칙 절 · 출력 언어 절)의 사본이 없다" "$COPY" "none"
 done
 SBN=$(tr '\n' ' ' < "$REPO/agents/fixer-secureboot.md" | tr -s ' ')
 case "$SBN" in *"or the gate rolls it back"*) SBR=old ;; *) SBR=fixed ;; esac
@@ -590,6 +739,166 @@ listed = set(re.findall(r"^  (fixer-[a-z0-9-]+):", reg, re.M))
 print("OK" if known <= listed and listed - known == {"fixer-general"} else "DIFF known=%s listed=%s" % (sorted(known), sorted(listed)))
 PY
 chk "registry 의 fixer 블록 = KNOWN_FIXERS + fixer-general (머리말이 말하는 두 목록의 관계)" "$(cat "$FT/kf.txt")" "OK"
+
+hdr "text-neutral: 에이전트 · 지식표 · 예제 · .gitignore 에 한 기기의 값이 기본값처럼 남지 않는다"
+# 문구가 있는지만 보는 시험이다. 값이 다시 들어오거나(옛 문장) 라벨이 빠지면 실패한다.
+cat > "$FT/neutral_check.py" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+out = []
+def emit(k, v): out.append("%s=%s" % (k, v))
+def rd(p): return open(os.path.join(root, p), encoding="utf-8").read()
+def norm(t): return re.sub(r"\s+", " ", t)
+# FIXER_RULES (pipeline.js 의 규칙 본문): 세 번째 인자가 그 글을 담은 파일이다. 비어 있으면(node 없음) 그것을 보는 시험은 SKIP.
+frp = sys.argv[2] if len(sys.argv) > 2 else ""
+fr = norm(open(frp, encoding="utf-8").read()) if frp and os.path.exists(frp) else ""
+def blocks(text):
+    """[(앞 400자 정규화, 블록 본문)] - 코드 펜스 ```json 마다"""
+    res = []
+    for m in re.finditer(r"```json\n(.*?)```", text, re.S):
+        res.append((norm(text[max(0, m.start() - 400):m.start()]), m.group(1)))
+    return res
+LABEL = "the values are not yours, derive them from your target"
+FIXERS = ["fixer-memory", "fixer-el3", "fixer-bootflow", "fixer-secureboot", "fixer-storage", "fixer-kernel", "fixer-general"]
+
+# ---- E10 / CC6: 파이프라인이 읽지 않는 필드가 fixer 의 JSON 에도 말에도 없다
+bad = []
+for f in FIXERS:
+    t = rd("agents/%s.md" % f)
+    sec = t[t.index("## Output (JSON)"):]
+    for key in ("escalate", "suspect_prior_bypass", "bypass_doc", "category"):
+        if re.search(r'"%s"\s*:' % key, sec): bad.append("%s:json:%s" % (f, key))
+    for word in ("escalate.needed", "suspect_prior_bypass", "bypass_doc"):
+        if word in t: bad.append("%s:text:%s" % (f, word))
+for word in ("escalate.needed", "suspect_prior_bypass", "bypass_doc", '"escalate"', '"category"'):
+    if word in fr: bad.append("FIXER_RULES:text:%s" % word)
+emit("fixer_removed_fields", "OK" if not bad else "BAD:" + ",".join(bad))
+# 열린 질문은 no_new_change=true 와 rationale 로 답한다: 그 문장은 FIXER_RULES 에 한 번 있고, 일곱 fixer 가 모두 받는다
+need_oq = 'An open question you cannot settle yourself goes in "rationale", with no_new_change=true'
+emit("fixer_open_question_in_rationale", "SKIP" if not fr else ("OK" if need_oq in fr else "MISSING"))
+# 전문가 여섯의 JSON 예에는 공통 기본값(거절 깃발 · 바이트를 안 고칠 때의 null)이 없다: 파이프라인 프롬프트가 말한다. 마지막 수단 fixer 는 자기 필드를 가진다
+moved = []
+for f in FIXERS:
+    if f == "fixer-general": continue
+    t = rd("agents/%s.md" % f)
+    for _, body in blocks(t[t.index("## Output (JSON)"):]):
+        for key in ('"not_mine"', '"no_new_change"'):
+            if key in body: moved.append("%s:%s" % (f, key))
+        if re.search(r'"(encoding|pre_image)":\s*null', body): moved.append("%s:null" % f)
+emit("fixer_json_common_keys_moved", "OK" if not moved else "BAD:" + ",".join(moved))
+
+# ---- E1: 처방이 한 SoC 의 정렬을 말하지 않는다
+fm = rd("agents/fixer-memory.md")
+row = [l for l in fm.splitlines() if l.startswith("| `data_abort_unmapped`")]
+r0 = norm(row[0]) if row else ""
+emit("memory_no_fixed_alignment", "OK" if row and "0x10000000" not in fm and "DTB node" in r0 and "never a fixed alignment" in r0 else "NO")
+
+# ---- E2: 값이 든 JSON 예는 라벨이 붙어 있다
+unl = []
+for f in FIXERS:
+    t = rd("agents/%s.md" % f)
+    sec = t[t.index("## Output (JSON)"):]
+    bl = blocks(sec)
+    pre = norm(sec[:sec.index("```json")]) if bl else ""
+    if not bl or LABEL not in pre: unl.append(f)
+sup = rd("agents/supervisor.md")
+for needle, name in (('"route": "rebuild"', "supervisor-rebuild"), ('"route": "revert"', "supervisor-revert"), ('"round": 12', "supervisor-output")):
+    ok = [lab for lab, body in blocks(sup) if needle in body and LABEL in lab]
+    if not ok: unl.append(name)
+sa = rd("agents/static-analyzer.md")
+sa_out = sa[sa.index("## Output (JSON)"):]
+if LABEL not in norm(sa_out[:sa_out.index("```json")]): unl.append("static-analyzer-output")
+emit("json_examples_labelled", "OK" if not unl else "UNLABELLED:" + ",".join(unl))
+emit("static_analyzer_output_no_device_value", "OK" if "0x9B983000" not in sa and '"track"' not in sa_out else "NO")
+
+# ---- E3: 한 기기의 커널 줄이 '칸이 찍는 줄' 로 박혀 있지 않다
+lad = []
+for path in ("agents/fixer-storage.md", "knowledge/faults_storage.md"):
+    t = rd(path)
+    for s in ("sda: sda1 sda2 sda3 sda4", "M(1)G(3)L(2)HS-series(2)", "dm-0/dm-4", "supermount: SUCCESS"):
+        if s in t: lad.append("%s:%s" % (path, s))
+    if "line shape (seen on one device; derive yours)" not in t: lad.append(path + ":header")
+    if "line the kernel prints" in t: lad.append(path + ":old-header")
+emit("storage_ladder_shapes", "OK" if not lad else "BAD:" + ";".join(lad))
+
+# ---- E4: 중립 표의 다운로드 모드 신호는 일반형이고, S-Boot 문자열은 한 기기로 표시한다
+fu = rd("knowledge/faults_unified.md")
+rows = {m.group(1): norm(m.group(0)) for m in re.finditer(r"^\| `(handoff_slot_empty|download_mode_entry)` .*$", fu, re.M)}
+vendor = ("Entering odin mode", "parallel_download_init", "[CC MODE] Failed")
+ok4 = len(rows) == 2
+for name, r in rows.items():
+    ok4 = ok4 and "download or flash mode" in r and "Exynos" in r and "one device" in r
+only = [l for l in fu.splitlines() if any(v in l for v in vendor) and not re.match(r"^\| `(handoff_slot_empty|download_mode_entry)` ", l)]
+mt = norm(rd("knowledge/faults_mediatek.md"))
+emit("faults_unified_download_generic", "OK" if ok4 and not only and "Extends the row of the same name in `faults_unified.md`" in mt else "NO")
+
+# ---- E5: BLOCKED_KO 의 증거 탐색은 매체 종류에 따른다 (pipeline.js 의 프롬프트와 같다)
+k4 = sa[sa.index("### K4) Storage driver provenance"):sa.index("### K5)")]
+k4n = norm(k4)
+pj = norm(rd("workflows/pipeline.js"))
+bad5 = []
+for need in ("Decide the medium kind first", "detect_medium.py", "UFS", "eMMC", "`ufshcd`", "`sdhci`", "`dw_mmc`", "compatible",
+             'storage_driver: { form: "module" | "builtin" | "absent", evidence: … }', "do **not** report `absent`", "its hit count"):
+    if need not in k4n: bad5.append(need)
+for gone in ("ufs-exynos", "exynos-ufs", "ufs_qcom", "CONFIG_SCSI_UFS", "*ufs*.ko"):
+    if gone in k4n: bad5.append("still:" + gone)
+for need in ("sdhci / dw_mmc", "ufshcd"):
+    if need not in pj: bad5.append("pipeline:" + need)
+emit("k4_medium_aware", "OK" if not bad5 else "BAD:" + ";".join(bad5))
+
+# ---- E6 / E7: 참조 예제가 값 차용을 권하지 않고 죽은 참조가 없다
+ex = "examples/s921n-exynos2400/"
+rm = rd(ex + "README.md"); inp = rd(ex + "INPUT.md"); mc = rd(ex + "machine.c")
+bad6 = []
+if "값을 차용하지 않는다" not in rm: bad6.append("banner")
+for s in ("byte-identical", "재사용할 수 있다", "폐기된 트랙 1", "md5"):
+    if s in rm: bad6.append("readme:" + s)
+for s in ("md5", "file_size", "carrier", "samfw", "rehost-setup", "rehost-sboot", "methodology/worked_example"):
+    if s in inp: bad6.append("input:" + s)
+if "09_another_people_analyze" in mc or "sm_s921b.c" in mc: bad6.append("machine:path")
+if "reference implementation by another analyst" not in mc or "not in this repository" not in mc: bad6.append("machine:reworded")
+emit("s921n_example_neutral", "OK" if not bad6 else "BAD:" + ",".join(bad6))
+print("\n".join(out))
+PY
+NEU=$(python3 "$FT/neutral_check.py" "$REPO" "$NEU_FR_FILE" 2>&1)
+neu() { printf '%s\n' "$NEU" | sed -n "s/^$1=//p"; }
+chk "fixer 일곱: JSON 과 본문에 escalate · suspect_prior_bypass · bypass_doc · category 가 없다 (파이프라인이 읽지 않는 필드)" "$(neu fixer_removed_fields)" "OK"
+if [ "$(neu fixer_open_question_in_rationale)" = SKIP ]; then ok "SKIP node 가 없어 FIXER_RULES 의 열린 질문 문구 시험을 건너뜁니다"
+else chk "FIXER_RULES: 열린 질문은 no_new_change=true 와 rationale 로 답하라고 적었다 (fixer 일곱이 이 한 본문을 받는다)" "$(neu fixer_open_question_in_rationale)" "OK"; fi
+chk "전문가 여섯의 JSON 예에 공통 기본값(not_mine · no_new_change · null 인 encoding/pre_image)이 없다 (파이프라인 프롬프트가 말한다)" "$(neu fixer_json_common_keys_moved)" "OK"
+chk "fixer-memory: data_abort_unmapped 처방이 정렬 값 대신 DTB 노드 범위를 말한다" "$(neu memory_no_fixed_alignment)" "OK"
+chk "JSON 예(fixer 일곱 · supervisor 셋 · static-analyzer 출력)에 '값은 당신 것이 아니다' 라벨이 붙었다" "$(neu json_examples_labelled)" "OK"
+chk "static-analyzer 출력 예에 한 기기의 값(릴로케이션 상수)과 폐기된 track 필드가 없다" "$(neu static_analyzer_output_no_device_value)" "OK"
+chk "마일스톤 사다리: 한 기기의 커널 줄 대신 모양(정규식 꼴)과 '이 기기에서 본 것, 직접 도출' 머리글" "$(neu storage_ladder_shapes)" "OK"
+chk "faults_unified: handoff_slot_empty · download_mode_entry 는 일반 신호이고 S-Boot 문자열은 (Exynos, 한 기기) 로 표시, faults_mediatek 이 확장 관계를 유지" "$(neu faults_unified_download_generic)" "OK"
+chk "static-analyzer K4: BLOCKED_KO 증거 탐색이 매체 종류(UFS · eMMC 이름 묶음, DTB compatible)에 따르고 pipeline.js 와 같다" "$(neu k4_medium_aware)" "OK"
+chk "s921n 예제: 값 차용 금지 배너, byte-identical 기준 없음, md5 · 판매처 · 죽은 명령 · 다른 분석가의 경로 없음" "$(neu s921n_example_neutral)" "OK"
+
+# .gitignore: 추적 중인 파일을 가리지 않는다 (대소문자를 가리지 않는 파일시스템 포함)
+NEU_BARE=""
+for n in INPUT.md STATIC.md STUBS.md KERNEL_STATIC.md PROGRESS.md VERIFICATION.md JOURNAL.md ANALYSIS.md fixer_candidates.md; do
+  grep -qxF "$n" "$REPO/.gitignore" && NEU_BARE="$NEU_BARE $n"
+  grep -qxF "/$n" "$REPO/.gitignore" || NEU_BARE="$NEU_BARE missing:/$n"
+done
+chk ".gitignore: 문서 이름은 루트에 고정(/NAME)하고 이름만 쓴 줄이 없다" "${NEU_BARE:-none}" "none"
+chk ".gitignore: 더는 필요 없는 !docs/mediatek/verification.md 예외가 없다" "$(grep -c '^!docs/mediatek/verification.md' "$REPO/.gitignore")" "0"
+chk ".gitignore: 지워진 /rehost-* 명령 · 트랙 표현이 주석에 남지 않았다" "$(grep -c '/rehost-\|트랙' "$REPO/.gitignore")" "0"
+if command -v git >/dev/null 2>&1; then
+  NEU_GR="$FT/gi"; rm -rf "$NEU_GR"; mkdir -p "$NEU_GR"
+  ( cd "$NEU_GR" && git init -q . && cp "$REPO/.gitignore" .gitignore ) >/dev/null 2>&1
+  neu_gi() { ( cd "$NEU_GR" && git -c core.ignorecase=true check-ignore -q "$1" ) >/dev/null 2>&1 && echo ignored || echo tracked; }
+  chk ".gitignore(대소문자 무시): docs/mediatek/verification.md 와 예제 INPUT.md 는 무시되지 않는다" \
+      "$(neu_gi docs/mediatek/verification.md) $(neu_gi examples/s921n-exynos2400/INPUT.md) $(neu_gi examples/a136u-mt6833/README.md)" "tracked tracked tracked"
+  chk ".gitignore: 워크스페이스 문서와 로컬 폴더는 계속 무시된다 (루트 INPUT.md · rehost_workspaces · analyze · _design · portfolio · .omc)" \
+      "$(neu_gi INPUT.md) $(neu_gi STATIC.md) $(neu_gi rehost_workspaces/w/INPUT.md) $(neu_gi analyze/x/STATIC.md) $(neu_gi _design/a.md) $(neu_gi portfolio/a.md) $(neu_gi .omc/a)" \
+      "ignored ignored ignored ignored ignored ignored ignored"
+  if [ -d "$REPO/.git" ]; then
+    chk ".gitignore: 추적 중인 파일 중 무시 목록에 걸리는 것이 없다 (git ls-files -ci --exclude-standard)" \
+        "$(cd "$REPO" && git ls-files -ci --exclude-standard | wc -l | tr -d ' ')" "0"
+  fi
+else
+  echo "  (git 이 없어 .gitignore 동작 시험은 건너뜀)"
+fi
 
 rm -rf "$FT"
 parts_finish

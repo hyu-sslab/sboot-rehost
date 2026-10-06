@@ -206,7 +206,8 @@ Ask specifically:
 
 ### Routing `rebuild`
 
-Only with a **concrete, previously untried** change:
+Only with a **concrete, previously untried** change. Shape only (example of the shape from
+one device - the values are not yours, derive them from your target):
 
 ```json
 { "route": "rebuild", "layer": "build",
@@ -232,6 +233,9 @@ A bypass is a hypothesis about the hardware. Some of them are wrong, and until
 now nothing could remove one: every later change then rested on a model already
 known to be false, and the bypass list that verification item 5 reports stopped
 being an honest account of the machine.
+
+Shape only (example of the shape from one device - the values are not yours, derive them from
+your target):
 
 ```json
 { "route": "revert",
@@ -290,6 +294,9 @@ that is `static-analyzer`, not `fixer-general`: a fixer with unlimited scope and
 understood mechanism is exactly the guessing the honesty rules forbid.
 
 ## Output (JSON)
+
+Shape only (example of the shape from one device - the values are not yours, derive them from
+your target):
 
 ```json
 {

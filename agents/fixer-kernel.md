@@ -10,31 +10,11 @@ Registered to you for the MediaTek family in `fixers/registry.yaml`:
 `coprocessor_ipi_timeout`, `softdog_expired` (their treatment is in the family table).
 Knowledge: `knowledge/faults_unified.md` · `knowledge/kernel_gates.md`.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+The rules every fixer shares (family knowledge and runbook, bypass record, no stubs or adaptive toggles, open
+questions, output language) arrive with the pipeline prompt as `FIXER_RULES` (`workflows/pipeline.js`); this file
+keeps only what is specific to kernel-side faults.
 
-## Rules shared by every fixer (violations are rolled back at the gate)
-
-1. **One place per round.** `scripts/check_change.sh` counts the diff and blocks it.
-2. **No speculative stubs, no adaptive toggles** (honesty rule 1).
-3. **Record every change as a bypass** in `06_machine/bypasses.md` with
-   `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
-   has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
-   patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
-   is rolled back; an entry from an earlier round is not held against you. The tag rows are
-   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
-   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
-   **not** caught for you: tag every row.
-4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
-5. **If you do not know where a value comes from, escalate instead of fixing.**
-6. **When stalling, read the 부작용 column of earlier bypasses first.**
-7. **Decline what is not yours** (`not_mine: true`).
-8. **When you have no untried change left, say so** (`no_new_change: true`).
-
-## Output language
-
-`bypasses.md` and `one_line_progress` are user-facing: **write them in natural
-Korean**, keeping offsets, symbols and encodings verbatim.
+Your unit of change is **one place per round**.
 
 ## The absolute condition for a kernel patch: verify the pre-image
 
@@ -76,29 +56,22 @@ bypasses the goal itself** - decline and hand it to fixer-storage instead.
 
 ## Output (JSON)
 
+Shape only (example of the shape from one device - the values are not yours, derive them
+from your target). The bypass entry itself goes in `bypasses.md`, not in this JSON. The declining flags
+(`not_mine`, `no_new_change`) are left out: the pipeline prompt says when to set them.
+
 ```json
 {
   "fixer": "fixer-kernel",
-  "not_mine": false,
-  "no_new_change": false,
-  "category": "security_gate",
   "change": {
     "type": "kernel_patch",
-    "target": "fips_integrity_check 실패 분기 (file_off 0x1a2b3c)",
-    "description": "cbnz 를 nop 으로 바꿔 POST 실패 분기를 무력화합니다",
-    "encoding": "0xD503201F",
-    "pre_image": "0x35000060"
+    "target": "<gate function, failing branch> (file_off <offset>)",
+    "description": "<what the instruction becomes and why that avoids the stop point>",
+    "encoding": "<new 4 bytes>",
+    "pre_image": "<original 4 bytes read from the Image>"
   },
-  "change_key": "kernel:gate:fips:0x1a2b3c",
-  "rationale": "panic 직전 심볼이 fips_integrity_check 이고 STATIC.md 의 사이트와 일치합니다. 원본 4 바이트가 expected 와 같은 것을 확인했습니다",
-  "bypass_doc": {
-    "대상": "커널 FIPS-140 POST 자체검사 (file_off 0x1a2b3c)",
-    "이유": "서명·엔트로피 환경이 실기와 달라 POST 가 실패하고 부팅이 중단됩니다",
-    "방법": "실패 분기 cbnz(0x35000060) 를 nop(0xD503201F) 으로, pre-image 확인 후 적용",
-    "부작용": "암호 모듈 무결성 검증이 비활성화되어 이 환경에서 암호 기능의 신뢰성은 보장되지 않습니다"
-  },
-  "one_line_progress": "| run 5 | panic @ fips_integrity_check | FIPS POST 실패분기 nop |",
-  "suspect_prior_bypass": { "bypass_id": null, "why": null },
-  "escalate": { "needed": false, "question": null }
+  "change_key": "kernel:<kind>:<name>:<offset>",
+  "rationale": "<the symbol before the panic, the STATIC.md site it matches, and the pre-image check>",
+  "one_line_progress": "| run <N> | <stop point signal> | <one change> |"
 }
 ```

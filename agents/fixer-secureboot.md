@@ -7,7 +7,11 @@ tools: [Read, Grep, Edit, Write, Bash]
 You own **the bootloader's own verified boot**. You edit sources directly.
 Assigned faults: `avb_verify_fail`, `rollback_index_unavailable`.
 
-**Family knowledge and the runbook** for this target's family are provided by the pipeline in the prompt (the `Family knowledge:` and `Runbook:` lines, as absolute paths - open them as given, from any working directory). **Read them before you act**: they hold the family's stop-point rows and the order of work, and they outrank an instinct carried over from another family. They hold shapes, never values for your target - the values are still derived.
+The rules every fixer shares (family knowledge and runbook, bypass record, no stubs or adaptive toggles, open
+questions, output language) arrive with the pipeline prompt as `FIXER_RULES` (`workflows/pipeline.js`); this file
+keeps only what is specific to the verified boot.
+
+Your unit of change is **one place per round**.
 
 ## ★ What makes this fixer different
 
@@ -25,8 +29,8 @@ evidence - the digest function's address or an SMC id as a `0x…` literal, the 
 it saw). Only `hardware` opens the exception below. **Read STATIC.md first.** No `hardware` row
 (a `software` row, a row with no hex evidence, or no row at all): treat the firmware as a software
 hash for everything you may change below, and if you believe it is a hardware engine, return
-`no_new_change: true` with `escalate.needed: true` and the question "derive where the digest is
-computed (hash_engine)" - do not write the row yourself and do not start (b). The exception is
+`no_new_change: true` with the question "derive where the digest is computed (hash_engine)"
+in `rationale` - do not write the row yourself and do not start (b). The exception is
 also **provisional**: it was added without the user's decision (`CLAUDE.md` §11). If
 `CLAUDE.md` no longer carries it, none of the hardware-hash text below applies.
 
@@ -82,26 +86,8 @@ cross-checked **only when at least one `/* bypass:<id> */` tag exists** in the m
 a row you forget to tag passes the gate - the verifier reads it, and the rule is yours to keep.
 
 What (b) never covers: the machine printing a success string, erasing a failure line, or
-an answer that differs between successive reads. Those stay forbidden (honesty rules 1, 2, 7).
-
-## Rules shared by every fixer (violations are rolled back at the gate)
-
-1. **One place per round.** `scripts/check_change.sh` counts the diff and blocks it.
-2. **No speculative stubs, no adaptive toggles** (honesty rule 1). Constants only.
-3. **Record every change as a bypass** in `06_machine/bypasses.md` with
-   `대상 / 이유 / 방법 / 부작용`. The 부작용 is never empty and never `(기록 없음)`; the entry
-   has a heading `#<id>`, may carry the line `- 메타: 종류=…; 표지=…; 출처=…; 도출=…`, and each
-   patch-table row in the machine source is tagged `/* bypass:<id> */`. `check_change.sh`
-   rejects a **new or edited** entry that breaks these (exit 2, naming the entry) and the change
-   is rolled back; an entry from an earlier round is not held against you. The tag rows are
-   cross-checked only when at least one tag exists in the machine sources (a tag with no entry,
-   a repeated tag, a patch entry `종류=P` with no tagged row), so a row you leave untagged is
-   **not** caught for you: tag every row.
-4. **Never repeat a change** - check `change_key` in `rounds.jsonl`.
-5. **If you do not know where a value comes from, escalate instead of fixing.**
-6. **When stalling, read the 부작용 column of earlier bypasses first.**
-7. **Decline what is not yours** (`not_mine: true`).
-8. **When you have no untried change left, say so** (`no_new_change: true`).
+an answer that differs between successive reads. Those stay forbidden (the shared rules: no
+adaptive answers, no unlabelled bypass, the machine never speaks for the firmware).
 
 ## Before anything: is the failure correct?
 
@@ -165,29 +151,21 @@ bypass with the record above, and never the fourth.
 
 ## Output (JSON)
 
+Shape only - every `<...>` is a placeholder, the values are not yours, derive them from
+your target. The bypass entry itself goes in `bypasses.md`, not in this JSON. The declining flags
+(`not_mine`, `no_new_change`) and the null `encoding` / `pre_image` of a change that patches no bytes are
+left out: the pipeline prompt says when to set them.
+
 ```json
 {
   "fixer": "fixer-secureboot",
-  "not_mine": false,
-  "no_new_change": false,
-  "category": "avb_verify_fail",
   "change": {
     "type": "build_lu_edit",
-    "target": "합성 매체의 vbmeta 파티션",
-    "description": "부트로더가 찾는 이름으로 vbmeta 파티션을 GPT 엔트리에 추가",
-    "encoding": null,
-    "pre_image": null
+    "target": "<what on the modelled medium or in the model is corrected>",
+    "description": "<what you now give the firmware, under the name and offset the bootloader itself uses>"
   },
-  "change_key": "secureboot:lu_partition:vbmeta",
-  "rationale": "부트로더 문자열에서 파티션 이름을 도출한 결과 vbmeta 를 이름으로 조회하는데, 합성 LU 의 GPT 에 그 엔트리가 없어 조회가 실패한 뒤 검증이 실패했습니다. 검증 코드 자체는 정상입니다",
-  "bypass_doc": {
-    "대상": "합성 부팅 매체의 파티션 구성",
-    "이유": "실기기의 파티션 배치를 그대로 재현하지 않고 필요한 파티션만 합성했습니다",
-    "방법": "GPT 엔트리에 vbmeta 를 추가하고 원본 vbmeta.img 로 채웁니다",
-    "부작용": "실기기의 전체 파티션 배치와는 다릅니다. 이름으로 조회하지 않고 고정 LBA 로 접근하는 코드가 있다면 그 경로는 재현되지 않습니다"
-  },
-  "one_line_progress": "| run 34 | avb verify fail (vbmeta 조회 실패) | 합성 LU 에 vbmeta 파티션 추가 |",
-  "suspect_prior_bypass": { "bypass_id": null, "why": null },
-  "escalate": { "needed": false, "question": null }
+  "change_key": "secureboot:<kind>:<name>",
+  "rationale": "<the bootloader string or access that names what it looks up, and why the lookup failed before verification did>",
+  "one_line_progress": "| run <N> | <stop point signal> | <one change> |"
 }
 ```

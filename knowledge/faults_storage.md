@@ -52,13 +52,16 @@ window reads and writes, UTRD/UPIU transactions).
 
 ## Milestone ladder - the completion bar
 
-| stage | milestone | line the kernel prints | walls to clear |
+| stage | milestone | line shape (seen on one device; derive yours) | walls to clear |
 |---|---|---|---|
-| — | `link_up` | `scsi host0: ufshcd`, or `… UFS link established` | PHY calibration (`poll_stall`) |
-| — | `power_mode` | `Power mode change(0): M(1)G(3)L(2)HS-series(2)` | `desc_addr_corrupt`, `pwrmode_timeout`, `gear_source` |
-| — | `scsi_attach` | `[sda] Attached SCSI disk` | Query device, `vendor_telemetry_null` |
-| **최소 완료** | **`partitions_up`** | `sda: sda1 sda2 sda3 sda4` | `upiu_field_off`, `block_size`, `prdt_stride` |
-| **최종 칸** | `super_mounted` | `erofs: (device dm-0/dm-4): mounted` plus `supermount: SUCCESS` | async probe timing |
+| — | `link_up` | `scsi host\d+: ufshcd`, or a `… UFS link established` line | PHY calibration (`poll_stall`) |
+| — | `power_mode` | `Power mode change\(\d+\): M\(\d+\)G\(\d+\)L\(\d+\)<mode>\(\d+\)` | `desc_addr_corrupt`, `pwrmode_timeout`, `gear_source` |
+| — | `scsi_attach` | `\[sd[a-z]+\] Attached SCSI disk` | Query device, `vendor_telemetry_null` |
+| **최소 완료** | **`partitions_up`** | `sd[a-z]+: sd[a-z]+\d+( sd[a-z]+\d+)*` | `upiu_field_off`, `block_size`, `prdt_stride` |
+| **최종 칸** | `super_mounted` | `erofs: \(device dm-\d+(/dm-\d+)?\): mounted` plus the super-mount success line the target prints | async probe timing |
+
+The patterns are shapes: the literal text, the device names and the counts differ per kernel and per
+device. The line to watch for is the one your own target prints, derived from its kernel strings.
 
 **`partitions_up` is minimum completion; `super_mounted` is the
 final rung - the full UFS controller.** Below `partitions_up` the controller is unfinished:

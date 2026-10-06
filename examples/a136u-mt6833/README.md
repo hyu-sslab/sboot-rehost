@@ -10,7 +10,7 @@
 |---|---|
 | AArch32 프리로더 → AArch64 EL3 모니터 → 부트로더 → 커널이 **한 머신에서** 이어지는 체인을 사람이 어떻게 구현했는지의 **구조** 예 | 플러그인이 도출한 머신. 수동 진행의 도출 기록(`STATIC.md`, `stage_map.json`)은 최종 체인 사실을 한 줄도 담지 않는다 |
 | 구조 골격(`templates/machine_mixed_arch.c.tmpl`)의 각 절이 실제로 어떤 모습이었는지 보는 자료 | 복사해서 쓸 시작점. 칩 상수가 전부 박혀 있다 |
-| 관측 문자열의 **예** (`EXPECTED_MILESTONES.txt`) | 바이트 단위 정답. `examples/s921n-exynos2400/EXPECTED_OUTPUT.txt` 처럼 `diff` 로 비교하지 않는다 |
+| 관측 문자열의 **예** (`EXPECTED_MILESTONES.txt`) | 바이트 단위 정답이나 `diff` 의 통과 기준. `examples/s921n-exynos2400/EXPECTED_OUTPUT.txt` 도 같다 |
 
 ## 파일
 

@@ -187,6 +187,9 @@ note the self-injection.
 
 ## Output (JSON)
 
+Shape only (example of the shape from one device - the values are not yours, derive them from
+your target):
+
 ```json
 {
   "category": "pwrmode_timeout",

@@ -205,21 +205,27 @@ the evidence per slot. Only the slots that are actually called need modelling.
 
 ### 1) Carve verdict (do this first)
 ```bash
-python3 scripts/carve_disasm.py --arch arm64 carve_check <bl3.bin>    # AArch64
-python3 scripts/carve_disasm.py --arch arm32 carve_check <bl3.bin>    # AArch32 / Thumb
+python3 scripts/carve_disasm.py --arch <arch> --family <family> carve_check <bl3.bin>
 ```
-Take the architecture from the stage's `arch` in the stage map (`aarch32` ->
-`arm32`). **The yardstick depends on it, so never run the default on an AArch32
-image.**
+`<arch>` is the stage's `arch` in the stage map (`aarch32` -> `arm32`), and `<family>` is the
+`--family` value the pipeline hands you on the prompt (`exynos`, `mediatek` or `generic`). Pass both
+to **every** `carve_disasm.py` call. **The architecture decides how the image is decoded, so never run
+the default on an AArch32 image. The family decides the carve yardstick**, because the architecture
+does not say whose banner an image carries: an AArch64 bootloader of another family measured against
+the wrong set comes back `False` for want of strings it never had, and that false stop is exactly
+what the family key removes.
 
-| `--arch` | `full` means |
+| `--family` | `full` means |
 |---|---|
-| `arm64` | size >= 4 MB **and** at least 3 of the AArch64 bootloader's tokens (`S-BOOT`, `autoboot`, `Following commands`, `help`, `reset`, `dramtest`) |
-| `arm32` | size >= 512 KB **and** at least 2 of the LK tokens (`Little Kernel`, `lk build`, `fastboot`, `preloader`, `boot mode`, `help`, `printenv`) |
+| `exynos` | size >= 4 MB **and** at least 3 of the S-Boot style tokens (`S-BOOT`, `autoboot`, `Following commands`, `help`, `reset`, `dramtest`) |
+| `mediatek` | size >= 512 KB **and** at least 2 of the LK style tokens (`Little Kernel`, `lk build`, `fastboot`, `preloader`, `boot mode`, `help`, `printenv`) |
+| `generic`, or any family nobody measured | **no yardstick.** Only the image's own container header can say anything |
 
-A real 2 MB MediaTek LK image came back `is_full: False` under the `arm64`
-yardstick and `True` under `arm32`: the default would have raised a carve blocker
-on a complete image.
+Each set was measured on **one** bootloader of its family; `CARVE_YARDSTICKS` in
+`scripts/carve_disasm.py` is the definition and this table only mirrors it. Leaving `--family` out
+keeps the old behaviour (the architecture picks the set: every arm64 image is judged by the
+S-Boot one) and prints no `family:` line and no warning - so an output without a `family:` line means
+the flag was missing, run it again.
 
 `carve_check` also reads the image's **own container header**: when a recognised header
 (a payload size field, or the length a GFH block declares) is confirmed and the file holds
@@ -229,13 +235,19 @@ token count. It prints the extent it compared and `is_full_basis` (`컨테이너
 almost none of the bootloader tokens) judgeable; a header larger than the file is exactly a
 carve and stays `False`.
 
-Anything less than `full` is a **carve suspicion, which is a hard blocker**: report
-`carve_is_full=false` and stop rather than analysing a partial image. **The token
-lists are bootloader strings.** For an image that is not the bootloader and has no
-recognised header, do not report `carve_is_full=false` on a token miss alone:
-compare whatever size the image declares about itself with the file size, record
-the parse in `STATIC.md`, and report `carve_is_full=true` or `false` on that
-evidence. If nothing can be parsed either, report `null` with the reason - only
+The verdict has **three** values and you report it as printed:
+
+| `is_full` | meaning | what you report |
+|---|---|---|
+| `True` | the yardstick or the header says the image is whole | `carve_is_full: true` |
+| `False` | a yardstick or the header measured it and it came up short - a **carve suspicion, which is a hard blocker** | `carve_is_full: false`, and stop rather than analysing a partial image |
+| `null` | nothing measurable applies: the family has no yardstick **and** the image carries no recognised header (`carve_check` prints `is_full_note` with the reason). Undetermined is not a carve | `carve_is_full: null` and the note as `carve_note` (verbatim, or what you added) - the run goes on and the caller journals it as undetermined |
+
+Never turn `null` into `true` or `false` by guessing. **The token lists are bootloader strings.**
+For an image that is not the bootloader and has no recognised header, do not report
+`carve_is_full=false` on a token miss alone: compare whatever size the image declares about itself
+with the file size, record the parse in `STATIC.md`, and report `carve_is_full=true` or `false` on
+that evidence. If nothing can be parsed either, report `null` with the reason in `carve_note` - only
 `false` stops the run.
 
 `carve_disasm.py disasm` decodes **Thumb-2** under `--arch arm32`; `score_entry` decodes
@@ -344,9 +356,14 @@ Omitting a field means "the strictest reading", which costs a few extra bytes of
 input. Guessing a lenient value costs the surface, silently.
 
 `scripts/uart_harness.py` reads this and types that pattern from outside QEMU.
-**If you cannot derive the byte or the count, write no file** - the harness then
-uses a documented default (CR x3) and records that it was a default. A guessed
-count in the file would look derived and stop anyone from questioning it.
+**A plan is usable only with both `bytes` and `count`. If you cannot derive either, write no
+file** - the harness then sends **no** interrupt pattern at all (it has no built-in default to
+fall back on) and records the plan source as `absent` (`source: "absent"` in the input summary, with
+`plan_note` saying why). A file that names one of the two is not completed from a default either:
+it counts as absent. Write 미확정 in `STATIC.md` and name what would decide it (the gate not
+located, the compare operand not resolved). A gate that needs an interrupt then stays closed - an
+observation to report, not a gap to fill with a guessed pattern. A guessed count in the file would
+look derived and stop anyone from questioning it.
 
 ### 12c) Partition table availability — write `storage_tokens.txt`
 
@@ -612,9 +629,17 @@ never from this document:
   means "this command line does not come from a partition of this medium" and nothing is
   written.
 - When nothing names a partition - not the plan (`partition`, `source`) and not
-  `lu_manifest.json` (`cmdline_partition`) - `build_lu.py` falls back to a partition literally
-  called `param` if the medium has one, and prints `warning_cmdline_target`: that name is a
-  guess here, so name the partition instead.
+  `lu_manifest.json` (`cmdline_partition`) - the result depends on the family `build_lu.py` is told
+  (`--family`; the pipeline always passes it, and the Build step's command line shows which):
+  - `exynos`: it falls back to a partition literally called `param` if the medium has one, and
+    prints `warning_cmdline_target`. That name is one family's layout and a guess here, so name the
+    partition instead.
+  - any other family (`mediatek`, `generic`, one not listed): **no fallback.** Nothing is written
+    and `warning_cmdline` is printed, so the kernel keeps the command line the bootloader chose
+    (possibly `console=ram`, which is silent). Name the partition in `partition`, or - when the line
+    does not come from a partition - say so in `source` (next paragraph).
+  - `--family` left out of the command (an old caller): the Exynos behaviour, plus
+    `warning_family`.
 
 Both warnings are `warning_*` keys of the build output; the Build step reports them to the
 supervisor. The write is recorded in `lu_provenance.json` (`injected`, with the statement that
@@ -767,28 +792,39 @@ kind `modified`, bypass type I) the bypass record must say.
 ### K4) Storage driver provenance
 
 A missing vendor `.ko` does **not** by itself mean the goal is unreachable. Many
-kernels compile the vendor storage driver in (`CONFIG_SCSI_UFS_*=y`), so no
+kernels compile the vendor storage driver in (a `=y` driver option), so no
 module exists by design while the real vendor driver is still present and will
 still drive a modelled controller.
 
-Determine which case this firmware is, as a fact:
+**Decide the medium kind first**, then search the driver names **of that kind**
+(`scripts/detect_medium.py` on the bootloader log, then the DTB - step 12d; `unknown` is an
+answer). A search that tries only the other kind's names finds nothing, and that reads as
+"absent", which stops a run that can reach rootfs.
+
+| medium kind | what to look for, as a module and as built-in | where the host driver's name comes from |
+|---|---|---|
+| UFS | the UFS core (`ufshcd`) and the UFS host driver | the `compatible` string of the DTB's UFS node |
+| eMMC | the mmc block driver (`mmc_block` / `mmcblk`), the generic host drivers (`sdhci`, `dw_mmc`) and the eMMC host-controller driver | the `compatible` string of the DTB's mmc node |
+| unknown | no search is conclusive: do **not** report `absent` | leave `storage_driver` out, write 미확정 in `STATIC.md` and say what would decide it |
 
 ```bash
-# module form: is there a vendor storage .ko in vendor/ or the ramdisk?
-find <vendor_or_ramdisk> -name '*ufs*.ko' -o -name '*scsi*.ko'
+# module form: is there a storage .ko of this kind in vendor/ or the ramdisk?
+find <vendor_or_ramdisk> -name '*<core or host driver name>*.ko'
 # built-in form: does the kernel image itself carry the driver?
-strings <Image> | grep -iE 'ufshcd|ufs-exynos|exynos-ufs|ufs_qcom|Power mode change'
+strings <Image> | grep -iE '<core name>|<host driver name from the compatible string>'
 ```
 
 | finding | verdict | what it means |
 |---|---|---|
-| vendor `.ko` present | module | load the real module against the modelled HCI |
-| no `.ko`, but driver strings/symbols in `Image` | **built-in** | model the real HCI; the built-in vendor driver drives it |
-| no `.ko` and no driver in `Image` | **`BLOCKED_KO`** | genuinely unreachable - report as a hard blocker |
+| vendor `.ko` present | module | load the real module against the modelled controller |
+| no `.ko`, but driver strings/symbols in `Image` | **built-in** | model the real controller; the built-in vendor driver drives it |
+| no `.ko` and no driver in `Image`, for the names of the **decided** kind | **`BLOCKED_KO`** | genuinely unreachable - report as a hard blocker |
 
 Report this as `storage_driver: { form: "module" | "builtin" | "absent", evidence: … }`.
-Only `absent` is a blocker. Declaring a blocker on `builtin` would refuse a run
-that is actually reachable, which is the worst kind of stop.
+Only `absent` is a blocker, and `absent` carries evidence that names each command you ran
+and its hit count: without that the caller treats it as unconfirmed and does not stop.
+Declaring a blocker on `builtin` would refuse a run that is actually reachable, which is
+the worst kind of stop.
 
 ### K5) Rootfs topology (decides the final rung)
 
@@ -831,15 +867,18 @@ stop condition, so inflating it means the loop never terminates.
 
 ## Output (JSON)
 
+Shape only - every `<...>` is a placeholder, the values are not yours, derive them from your
+target:
+
 ```json
 {
   "mode": "prior",
-  "track": 1,
   "carve_is_full": true,
+  "carve_note": null,
   "assets_ok": null,
   "facts": [
-    { "slot": "delta", "value": "0x9B983000", "status": "derived",
-      "evidence": { "kind": "capstone", "ref": "bl3+0x1a40", "bytes": "e0 03 1f aa" },
+    { "slot": "<slot name>", "value": "<derived value>", "status": "derived",
+      "evidence": { "kind": "capstone", "ref": "<image>+<offset>", "bytes": "<instruction bytes>" },
       "confirm_plan": null },
     { "slot": "load_base", "value": null, "status": "undetermined",
       "evidence": null,
@@ -855,5 +894,7 @@ stop condition, so inflating it means the loop never terminates.
 - `new_facts_count` counts only what **this call** newly determined. Report 0 when
   that is the truth.
 - `carve_is_full=false` and `arch_supported=false` are hard blockers; the pipeline
-  records them as fact and stops. `bl_surface="none"` is not (see step 13). `assets_ok=false`
+  records them as fact and stops. `carve_is_full=null` is not: it is "undetermined" (no yardstick for
+  the family and no header evidence) - say why in `carve_note`; the run goes on and the journal
+  records it. `bl_surface="none"` is not a blocker either (see step 13). `assets_ok=false`
   blocks only F2 and above.
