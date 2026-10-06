@@ -1113,9 +1113,9 @@ def source_negative_verdict(res, n_sources, timed_out=False):
     return True, note
 
 
-def check_source_negative(sources, console_bytes, protected=None, skipped=(), full=False):
-    """(ok, evidence). Leak-only unless `full` (the legacy tracks count TX paths
-    themselves)."""
+def check_source_negative(sources, console_bytes, protected=None, skipped=()):
+    """(ok, evidence). Leak-only: the TX-path, stdout and guest-write findings are
+    reported by verify.py's gate 1, not here."""
     if not sources:
         return source_negative_verdict({}, 0)
     deadline = time.monotonic() + SCAN_BUDGET
@@ -1124,8 +1124,7 @@ def check_source_negative(sources, console_bytes, protected=None, skipped=(), fu
         res = source_negative(facts, ConsoleView.of(console_bytes), protected, skipped, deadline)
     except ScanTimeout:
         return source_negative_verdict({}, len(sources), timed_out=True)
-    if not full:
-        res = dict(res, tx_paths=[], stdout_writers=[], protected_hits=[], guest_writes=[])
+    res = dict(res, tx_paths=[], stdout_writers=[], protected_hits=[], guest_writes=[])
     return source_negative_verdict(res, len(sources))
 
 
@@ -1319,8 +1318,8 @@ def check_input_origin(sources, harness_paths=(), input_token=None):
 FIXED_WORD = re.compile(rb"[A-Za-z][A-Za-z_]{3,}")
 # A console the machine invented would fail to match almost everywhere. A handful
 # of unmatched words means the reference set is incomplete - the console is
-# written by every firmware component that shares the UART (ldfw, tzsw, the ACPM
-# firmware), and an exported kit may not carry all of them.
+# written by every firmware component that shares the UART, and an exported kit may
+# not carry all of them.
 ORIGIN_MIN_RATIO = 0.98
 
 IMAGE_DIRS = ("03_bootloader", "02_unpacked", "fw", "verify_ref")
@@ -1449,9 +1448,9 @@ def load_medium_kinds(workdir, provenance=None, manifest=None):
 def reference_images(workdir, extra=(), provenance=None, manifest=None):
     """Firmware components whose strings the console may legitimately contain.
 
-    The console is not produced by sboot.bin alone - ldfw, tzsw, the ACPM firmware
-    and the DTB all print through the same UART, and their strings live in their
-    own files. What is NOT reference: the synthesized medium image itself, and any
+    The console is not produced by the bootloader container alone - the other firmware
+    components that share the UART (and the DTB) print through it too, and their
+    strings live in their own files. What is NOT reference: the synthesized medium image itself, and any
     partition build_lu.py made up (kind synthesized/forged) - bytes we wrote cannot
     be the evidence for output we want to prove genuine."""
     bs = BlobSet()
@@ -1685,8 +1684,8 @@ def output_origin(console, blobs, names=(), shape_budget=SHAPE_BUDGET):
         if ratio >= ORIGIN_MIN_RATIO:
             evidence, ok = detail + " · %d%% 이상이라 통과" % int(ORIGIN_MIN_RATIO * 100), True
         else:
-            evidence = detail + (" — 지어낸 출력이거나, 같은 UART 를 쓰는 다른 펌웨어 성분"
-                                 "(ldfw·tzsw·ACPM)이 02_unpacked/ 에 없습니다")
+            evidence = detail + (" — 지어낸 출력이거나, 같은 UART 를 쓰는 다른 펌웨어 성분이 "
+                                 "02_unpacked/ 에 없습니다")
             ok = False
     bc = shapes["by_class"]
     evidence += (" · 줄 형태 %d 개 중 미발견 %d (런타임 조립 %d · 서식+함수명 %d · 의심 %d)"

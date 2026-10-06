@@ -59,7 +59,7 @@ for f in VERIFICATION.md ANALYSIS.md PROGRESS.md JOURNAL.md STATIC.md STUBS.md I
          fingerprint.json observation.json; do
   [ -f "$WS/$f" ] && cp "$WS/$f" "$DEST/evidence/"
 done
-cp "$WS"/07_logs/console_*.txt "$WS"/07_logs/*.summary.txt "$WS"/07_logs/kboot_*.txt "$DEST/evidence/" 2>/dev/null || true
+cp "$WS"/07_logs/console_*.txt "$WS"/07_logs/*.summary.txt "$DEST/evidence/" 2>/dev/null || true
 # 관측 채널의 나머지: 메모리 덤프로 복원한 커널 로그(게스트 증거), QEMU 호스트 줄(증거 아님),
 # 덤프 통계, 게스트 리셋 신호, 음성 시험 콘솔. 커널 로그가 UART 가 아니라 여기로만 나오는
 # 펌웨어는 이 파일이 없으면 kernel_alive 를 키트에서 확인할 수 없다.

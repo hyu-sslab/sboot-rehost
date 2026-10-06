@@ -180,8 +180,6 @@ def carried_facts(lines, lo, hi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workdir")
-    # Accepted and ignored: there is one record per firmware now.
-    parser.add_argument("--track", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--max-bytes", type=int, default=120000,
                         help="rotate only once the record is larger than this")
     parser.add_argument("--keep", type=int, default=3,

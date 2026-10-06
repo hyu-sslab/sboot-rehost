@@ -1132,15 +1132,7 @@ chk "GPT 가 없으면 매니페스트의 lba 로 위치를 찾는다"          
 # =============================================================================
 # 10. 개별 도구 · 호환 · 문법
 # =============================================================================
-BW="$VT/bm"; mkdir -p "$BW"
-printf 'Following commands are supported\0' > "$BW/bl3.bin"
-printf '1791179918.1 qemu-system-aarch64: info: Following commands are supported\nFollowing commands are supported\n' > "$BW/con.txt"
-printf 'static const char *s = "Following commands are supported";\n' > "$BW/m.c"
-chk "verify_byte_match.py: 소스 리터럴이 콘솔에 있으면 #3 불통과 (호스트 줄은 세지 않음)" \
-    "$(python3 "$S/verify_byte_match.py" "$BW/bl3.bin" "$BW/con.txt" "$BW/m.c" | vgp_j '(d["byte_match_pass"], d["source_neg_pass"], d["host_lines_dropped"])')" "(True, False, 1)"
-printf 'info_report("Following commands are supported");\n' > "$BW/m.c"
-chk "  호스트 진단 안의 같은 문자열은 통과"  "$(python3 "$S/verify_byte_match.py" "$BW/bl3.bin" "$BW/con.txt" "$BW/m.c" | vgp_j 'd["source_neg_pass"]')" "True"
-chk "verify.py: 옛 플래그와 JSON 키가 그대로 (items·gates_passed·inputs.console)" \
+chk "verify.py: JSON 키가 그대로 (items·gates_passed·inputs.console)" \
     "$(W=$(vgp_ws compat); vgp_v "$W" --target F2 --container "$W/03_bootloader/fw.bin" | vgp_j '(sorted(k for k in ("items","gates_passed","gates_total","reference_passed","verdict","verdict_label","inputs","note","flow") if k in d), d["flow"], [i["n"] for i in d["items"]], [bool(i.get("gate")) for i in d["items"]])')" \
     "(['flow', 'gates_passed', 'gates_total', 'inputs', 'items', 'note', 'reference_passed', 'verdict', 'verdict_label'], 'unified', [1, 2, 3, 4, 5, 6, 7], [True, True, True, False, False, False, False])"
 chk "  verdict_script.json 도 쓴다"  "$(W="$VT/compat"; [ -s "$W/verdict_script.json" ] && echo yes)" "yes"
@@ -1148,8 +1140,45 @@ chk "게이트 모듈이 verify.py 에서 불러지는 이름 (g1test 호환): c
     "$(python3 -c "
 import importlib.util
 spec = importlib.util.spec_from_file_location('verify', '$S/verify.py'); v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
-print(all(callable(getattr(v, n)) for n in ('check_source_negative','check_output_origin','check_input_origin','find_console','find_trace','find_machine_sources','check_bypass','firmware_images','stage_entries')))")" "True"
+print(all(callable(getattr(v, n)) for n in ('check_source_negative','check_output_origin','check_input_origin','find_console','find_trace','check_bypass','firmware_images','stage_entries')))")" "True"
 chk "판정 문구 규칙 (C8)" "$(vgp_u "(vg.verdict_label(True, 0), vg.verdict_label(True, 3), vg.verdict_label(False, 0))")" "('출처 검증 통과', 'VERIFIED (출처 검증 통과) · 검증 우회 3건 · verify_ok: reached_bypassed', '출처 검증 실패')"
+
+# --- 옛 두 트랙 흐름의 제거 (--track · --bl3 · verify_track1/2) ----------------------------
+# 파이프라인은 verifyCommand() 로 통합 흐름만 부른다. 옛 플래그가 조용히 되살아나면 REAL/FORCED
+# 같은 옛 판정어가 다시 나올 수 있어, 받지 않는다는 것과 옛 이름이 모듈에 없다는 것을 못박는다.
+LW=$(vgp_ws legacy)
+chk "verify.py 는 옛 --track 을 받지 않는다 (argparse 종료 2)" \
+    "$(python3 "$S/verify.py" "$LW" --track 1 --container "$LW/03_bootloader/fw.bin" >/dev/null 2>&1; echo $?)" "2"
+chk "  옛 --bl3 도 받지 않는다" \
+    "$(python3 "$S/verify.py" "$LW" --bl3 "$LW/03_bootloader/fw.bin" >/dev/null 2>&1; echo $?)" "2"
+chk "  --container 가 없으면 종료 1 (옛 별칭으로 대신하지 않는다)" \
+    "$(python3 "$S/verify.py" "$LW" --target F2 >/dev/null 2>&1; echo $?)" "1"
+cat > "$VT/legacy_gone.py" <<'PY'
+import importlib.util, inspect, os
+spec = importlib.util.spec_from_file_location("verify", os.path.join(os.environ["VG_SCRIPTS"], "verify.py"))
+v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+gone = ("verify_track1", "verify_track2", "ROOTFS_PATTERNS", "code_literals", "derive_pcs",
+        "find_machine_sources", "RX_SEED")
+kept = ("K3_PROGRESS", "K3_STAGES", "any_match", "check_bypass", "k3_stage_report", "verify_full")
+print([n for n in gone if hasattr(v, n)], all(hasattr(v, n) for n in kept),
+      list(inspect.signature(v.find_console).parameters), list(inspect.signature(v.find_trace).parameters),
+      v._round_of("/x/kboot_3.txt"), v._round_of("/x/console_3.txt"))
+PY
+chk "옛 흐름의 함수·상수는 모듈에 없고, 통합 흐름이 쓰는 것은 남아 있다 (find_console·find_trace 는 track 인자 없이, kboot_N 은 회차 이름이 아니다)" \
+    "$(VG_SCRIPTS="$S" python3 "$VT/legacy_gone.py")" "[] True ['workdir', 'rnd'] ['workdir', 'rnd'] None 3"
+chk "옛 두 번째 게이트 2 정의(verify_byte_match.py)는 저장소에 없다" \
+    "$([ -e "$S/verify_byte_match.py" ] && echo present || echo absent)" "absent"
+chk "derived_facts · static_rotate · analyze_run 도 옛 --track 을 받지 않는다 (각각 종료 2)" \
+    "$(for sc in derived_facts static_rotate analyze_run; do python3 "$S/$sc.py" "$LW" --track 1 >/dev/null 2>&1; echo -n "$? "; done)" "2 2 2 "
+chk "파이프라인·내보내기·스킬·에이전트 어디에도 --track 을 넘기지 않는다" \
+    "$(grep -rl -e '--track' "$REPO/workflows" "$S/make_export.sh" "$REPO/skills" "$REPO/agents" 2>/dev/null | wc -l | tr -d ' ')" "0"
+chk "make_export.sh 는 사라진 kboot_*.txt 를 복사하지 않는다" "$(grep -c 'kboot' "$S/make_export.sh" | head -1)" "0"
+# 게이트 2 불통과 문구는 한 벤더의 성분 이름 대신 '같은 UART 를 쓰는 다른 펌웨어 성분' 이라 쓴다
+printf 'invented words appear nowhere inside firmware images\nsecond invented fixture sentence here\n' > "$LW/07_logs/console_1.txt"
+chk "게이트 2 불통과 문구: 같은 UART 를 쓰는 다른 펌웨어 성분 (벤더 이름 없음)" \
+    "$(vgp_v "$LW" --target F2 --container "$LW/03_bootloader/fw.bin" | vgp_j '(d["items"][1]["pass"], "같은 UART 를 쓰는 다른 펌웨어 성분이 02_unpacked/ 에 없습니다" in d["items"][1]["evidence"], any(w in d["items"][1]["evidence"] for w in ("ldfw", "tzsw", "ACPM")))')" "(False, True, False)"
+chk "verify_gates.py 에 한 벤더의 성분 이름(ldfw · tzsw · ACPM · sboot.bin)이 없다" \
+    "$(grep -c -E 'ldfw|tzsw|ACPM|sboot\.bin' "$S/verify_gates.py" | head -1)" "0"
 
 # --- 실물 (환경변수가 있을 때만) ---------------------------------------------
 if [ -n "${SBOOT_MT_KIT:-}" ] && [ -n "${SBOOT_MT_RUN:-}" ] && [ -f "$SBOOT_MT_KIT/machine/machine_preloader.c" ] && [ -f "$SBOOT_MT_RUN/console.txt" ]; then
@@ -1178,7 +1207,7 @@ fi
 # --- 문법 ---------------------------------------------------------------------
 # 컴파일만 한다 (py_compile 은 저장소에 __pycache__ 를 남긴다)
 python3 -c 'import sys; [compile(open(f, encoding="utf-8").read(), f, "exec") for f in sys.argv[1:]]' \
-    "$S/verify.py" "$S/verify_gates.py" "$S/verify_byte_match.py" "$S/verify_prep.py" "$S/make_negative_image.py" 2>/dev/null
+    "$S/verify.py" "$S/verify_gates.py" "$S/verify_prep.py" "$S/make_negative_image.py" 2>/dev/null
 chk "구문 검사 (verify*.py, make_negative_image.py)" "$?" "0"
 bash -n "$S/check_change.sh" 2>/dev/null
 chk "구문 검사 (check_change.sh)" "$?" "0"
