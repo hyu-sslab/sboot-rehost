@@ -164,15 +164,5 @@ digest 가 SMC → 모니터 → 엔진 레지스터 경로에서 계산되는 �
 
 ## 7. 정지 조건
 
-| 코드 | 뜻 |
-|---|---|
-| `BLOCKED_VERSION` | 로드된 플러그인이 최신이 아님 |
-| `BLOCKED_ENV` | 실행 환경 미비, 또는 환경 매니페스트 불일치. `init` 에서는 apt 설치가 필요한데 sudo 가 비밀번호를 요구함 |
-| `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함 |
-| `BLOCKED_CARVE` | 컨테이너가 부분 추출 (판정이 `false` 일 때만. 판정 불가 `null` 은 정지가 아니라 기록하고 계속) |
-| `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로 없음 |
-| `BLOCKED_ASSET` | F2 이상인데 파이프라인이 `02_unpacked` 에서 적재한 뒤에도 커널 자산 없음 |
-| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 (F2 이상에서 분석가의 보고로) |
-| `BLOCKED_BUILD` | 머신 재빌드(ninja) 실패 |
-| `BLOCKED_TEE` | 시큐어 월드. 설계상 범위 밖 |
-| `EXHAUSTED` | 시도 소진 |
+정지 코드와 각 조건은 [README](../../README.md) 의 「정지」 표가 정본이다. 정지는 중단이 아니라 인계이고,
+`RESUME.md` 로 재개한다.

@@ -2,19 +2,24 @@
 
 ## 1. 루프
 
+```mermaid
+flowchart TD
+  RUN["실행 (QEMU): run_full.sh"] --> FP["실행 지문 추출: 스크립트"]
+  FP --> SV{"supervisor: 라우팅과 계층 판정"}
+  SV -->|"국소 결함"| FC["이름 붙이기: fault-classifier"]
+  FC -->|"unknown"| SA["static-analyzer 재도출"]
+  SV -->|"재도출 필요"| SA
+  SA --> FC
+  FC --> FX["한 곳만 고치기: 담당 fixer"]
+  FX --> CK["검문 + 재빌드: check_change.sh · sync_machine.sh · ninja"]
+  CK --> RUN
+  SV -->|"build 계층"| RB["머신 재생성"] --> RUN
+  SV -->|"우회 반증"| RV["그 회차 변경만 철회"] --> RUN
+  SV -->|"목표 도달"| NX["다음 칸"] --> RUN
+  SV -->|"정지 조건"| STOP["정지와 RESUME.md"]
 ```
-실행 (QEMU)          run_full.sh
-   ↓
-실행 지문 추출        스크립트
-   ↓
-이름 붙이기          fault-classifier
-   ↓
-한 곳만 고치기        담당 fixer
-   ↓
-검문 + 재빌드        check_change.sh · sync_machine.sh · ninja
-   ↓
-(반복)
-```
+
+호출 순서까지 보려면 [설계 근거 3.2](../design-rationale.md#32-흐름)를 본다.
 
 측정과 정지 판정은 스크립트가, 해석과 수정은 에이전트가 맡는다. 이 분리가 없으면
 "고칠 것이 있어야 하니까" 없는 원인을 지목하게 된다.
@@ -165,9 +170,9 @@ AND 담당 fixer 전원이 "시도할 변경 없음"
 
 ## 6. 검증
 
-```
-1단계  verify.py        → verdict_script.json    (측정)
-2단계  verifier 에이전트  → 원시 로그·바이트 재검증  (최종 판정)
+```mermaid
+flowchart LR
+  S1["1단계: verify.py<br/>verdict_script.json (측정)"] --> S2["2단계: verifier 에이전트<br/>원시 로그 · 바이트 재검증 (최종 판정)"]
 ```
 
 | 방향 | 규칙 |

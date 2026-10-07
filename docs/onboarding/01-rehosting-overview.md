@@ -27,11 +27,7 @@
 | ⑧ | init 2단계 | 미해결 (`/data` FBE → TEE) |
 | ⑨ | Android UI | 범위 밖 |
 
-```
-컨테이너 적재 → stage0 → stage1 → … → 부트로더 → 커널 → rootfs
-                  ↑                        │
-            리셋 PC (도출값)          부트로더가 매체에서 커널을 읽어 적재
-```
+연속 실행의 전체 그림은 [README](../../README.md) 첫머리에 있다.
 
 - `-kernel Image` · `-dtb` · `-initrd` 를 쓰지 않는다
 - 암호화되었거나 없는 스테이지는 **다음 실행 가능 스테이지로 진입을 재지정**한다
@@ -53,9 +49,19 @@
 
 ## 3. 목표 단계와 등급
 
-```
-stage_entry × N → [<표면>] → medium_up → partitions → verify_ok
-                → kernel_entry → kernel_alive → userspace → rootfs
+```mermaid
+flowchart LR
+  subgraph F1 ["F1"]
+    SE["stage_entry × N"] --> SF["표면 (선택)"]
+  end
+  subgraph F2 ["F2 = F1 +"]
+    MU["medium_up"] --> PA["partitions"] --> VO["verify_ok"] --> KE["kernel_entry"] --> KA["kernel_alive"]
+  end
+  subgraph F3 ["F3 = F2 +"]
+    US["userspace"] --> RF["rootfs"]
+  end
+  SF --> MU
+  KA --> US
 ```
 
 `[<표면>]` 은 선택 칸이다. 입력 없이 커널까지 가는 부트로더는 사다리에서 표면을 빼고 `autoboot` 로 기록한다.

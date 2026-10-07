@@ -5,10 +5,11 @@
 부트로더 컨테이너를 한 번 적재하고, 첫 스테이지부터 커널이 rootfs 를 마운트할 때까지
 **하나의 연속 실행**으로 간다. 다음 단계 적재는 펌웨어 자신의 코드가 한다.
 
-```
-컨테이너 적재 → stage0 → stage1 → … → 부트로더 → 커널 → rootfs
-                  ↑                        │
-            리셋 PC (도출값)          부트로더가 매체에서 커널을 읽어 적재
+```mermaid
+flowchart LR
+  C["컨테이너 적재"] --> S0["stage0"] --> S1["stage1"] --> D["…"] --> BL["부트로더"] --> K["커널"] --> R["rootfs"]
+  PC["리셋 PC (도출값)"] -.-> S0
+  BL -. "매체에서 커널을 읽어 적재" .-> K
 ```
 
 ---
@@ -127,4 +128,6 @@ _inbox/ 에 펌웨어 배치
 | [CLAUDE.md](CLAUDE.md) | 운영 규칙 정본 |
 | [온보딩](docs/onboarding/README.md) | 읽는 순서 |
 | [구성 요소](docs/components.md) | 파일별 역할 |
+| [설계 근거](docs/design-rationale.md) | 에이전트를 이렇게 나눈 이유와 호출 순서 |
+| [백로그](docs/backlog.md) | 측정 근거와 아직 반영하지 않은 제안 |
 | [변경 이력](CHANGELOG.md) | 버전별 변경 |
