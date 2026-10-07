@@ -55,37 +55,168 @@ flowchart LR
 
 ### 3.2 흐름
 
+흐름은 네 장으로 나눠 그린다. 준비(`start` 한 번), 회차 루프(목표 칸마다 반복), 정지점 처리(회차 루프가 분류로 넘긴 경우), 검증과 포장(마지막 칸에 도달한 뒤)이다. 그림의 참가자 가운데 `pipeline.js` · `run_round.sh` · `check_change.sh` 등 파일 이름은 스크립트이고, `supervisor` · `fault-classifier` · `static-analyzer` · fixer · `verifier` · 빌드 에이전트는 LLM 에이전트다.
+
+#### 3.2.1 준비: 펌웨어 투입부터 첫 빌드까지
+
 ```mermaid
-flowchart TD
-  IN["펌웨어 투입"] --> X["스크립트: 버전 · 환경 점검, 언팩, 계열 판별"] --> SA["static-analyzer: STATIC.md 에 도출"]
-  SA --> B["스크립트: 머신 생성 · 매체 합성 · 빌드"] --> RUN
-  subgraph LOOP ["회차 루프 (목표 칸마다)"]
-    RUN["run_round.sh: 실행 · 지문 · 출처 검증 · 정지 조건"] --> SV{"supervisor"}
-    SV -->|"국소 결함"| FC["fault-classifier"]
-    SV -->|"재도출 필요"| SA2["static-analyzer 재도출"]
-    FC -->|"unknown"| SA2
-    SA2 --> FC
-    FC --> FX["담당 fixer: 변경 1건과 우회 기록"]
-    FX -->|"전문가 전원 반려"| FG["fixer-general: 한 메커니즘"]
-    FX --> CK["check_change.sh 검문, sync_machine.sh, ninja"]
-    FG --> CK
-    CK --> RUN
-    SV -->|"build 계층"| RG["머신 재생성"] --> RUN
-    SV -->|"우회 반증"| RV["revert_change.sh: 그 회차 변경 철회"] --> RUN
-    SV -->|"목표 도달"| NX["다음 칸"] --> RUN
+sequenceDiagram
+  autonumber
+  actor U as 사용자
+  participant ST as start 스킬
+  participant P as pipeline.js
+  participant S as scripts
+  participant SA as static-analyzer
+  participant BA as 빌드 에이전트
+
+  U->>ST: start F2 (펌웨어는 _inbox/ 에 둔다)
+  ST->>S: 버전 · 환경 점검
+  opt 점검 실패
+    ST-->>U: BLOCKED_VERSION 또는 BLOCKED_ENV 로 정지
   end
-  SV -->|"정지 조건 (파이프라인이 강제)"| STOP["정지와 RESUME.md"]
-  B -->|"빌드 실패"| STOP
-  SV -->|"최종 칸 도달"| VS["verify.py: 게이트 3항 측정"] --> VA["verifier: VERIFIED 또는 UNVERIFIED"]
-  VA --> KIT["재현 키트"]
+  ST->>S: 언팩, sparse 해제
+  ST->>ST: 계열 판별, INPUT.md 슬롯표 작성
+  ST->>P: 파이프라인 실행
+
+  Note over P,SA: Analyze
+  P->>S: 커널 자산 적재 (F2 이상)
+  opt 적재 뒤에도 자산 없음
+    P-->>U: BLOCKED_ASSET 으로 정지
+  end
+  P->>SA: 도출 요청 (prior 모드)
+  SA-->>P: STATIC.md 에 도출을 추가
+
+  Note over P,BA: Build
+  P->>S: QEMU 트리 복원, 계열 코어 패치
+  P->>BA: 머신 소스 생성, 매체 합성, 빌드
+  BA-->>P: ninja 결과
+  opt 빌드 실패
+    P-->>U: BLOCKED_BUILD 로 정지
+  end
+  P->>P: 회차 루프 시작
+```
+
+- 점검 · 언팩 · 자산 적재처럼 판단이 필요 없는 일은 스크립트가 한다. 계열 판별은 탐색 힌트와 자료 묶음을 고르는 일이고, 스테이지별 아키텍처는 판별이 아니라 도출한다. 판별 결과와 근거는 `INPUT.md` 에 적는다
+- 도출은 `static-analyzer` 가 하고, 결과는 `STATIC.md` 에 덮어쓰지 않고 **추가**한다. 머신 생성 단계가 이 파일을 읽는다
+- 머신 소스는 빌드 에이전트가 템플릿과 `STATIC.md` 의 도출값으로 생성한다. QEMU 트리 복원과 코어 패치는 에이전트에 맡기지 않고 스크립트가 먼저 적용한다. 패치가 앵커를 찾지 못하면 에이전트가 우회하지 않고 정지한다
+
+#### 3.2.2 회차 루프: 측정과 라우팅
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pipeline.js
+  participant R as run_round.sh
+  participant SV as supervisor
+  participant SA as static-analyzer
+  participant BA as 빌드 에이전트
+
+  loop 목표 칸마다 (회차 N)
+    P->>R: 회차 실행
+    R-->>P: observation.json (지문, 출처 검증, 정지 조건)
+    P->>SV: 관측 문서 전달
+    SV-->>P: route 선택
+    Note over P,SV: stop=true 이면 정지만 허용되고,<br/>마일스톤이 뒷받침하지 않는 도달 주장은 인정하지 않는다
+    alt stop
+      P->>P: 정지, RESUME.md 생성
+    else next_goal 또는 verify
+      P->>P: 다음 칸으로 (마지막 칸이면 검증 단계)
+    else rebuild (build 계층)
+      P->>BA: 머신 전제를 고쳐 재생성
+    else revert (우회 반증)
+      P->>P: revert_change.sh 로 그 회차 변경만 철회
+    else static-analyzer (재도출)
+      P->>SA: 재도출 요청 (escalation 모드)
+      SA-->>P: STATIC.md 에 줄 추가, 이어서 분류
+    else fault-classifier (국소 결함)
+      P->>P: 정지점 처리로 (3.2.3)
+    end
+  end
 ```
 
 - **측정이 먼저다.** `run_round.sh` 가 실행 한 번을 관측 문서 하나(`observation.json`)로 만든다. 지문, 출력 출처 검증, 정지 조건(`stop_conditions.py`)이 모두 여기서 계산된다
-- **supervisor 는 라우팅과 계층 판정을 맡는다.** 다음 칸, 정지, 머신 재생성, 우회 철회, 재도출, 분류 중 하나를 고른다. 정지 조건이 서 있는데 계속을 지시하면 파이프라인이 강제로 정지하고 모순을 기록한다
+- **supervisor 는 라우팅과 계층 판정을 맡는다.** 정지 조건이 서 있는데 계속을 지시하면 파이프라인이 강제로 정지하고 모순을 기록한다
 - **원인이 머신 생성 전제(build 계층)에 있으면 회차로 고치지 않는다.** 진입 EL, 진입 PC, 적재 주소 같은 전제는 머신을 다시 만들어 바로잡는다
+
+#### 3.2.3 정지점 처리: 분류, 수정, 검문
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pipeline.js
+  participant FC as fault-classifier
+  participant SA as static-analyzer
+  participant FX as 담당 fixer
+  participant FG as fixer-general
+  participant CK as check_change.sh
+  participant BD as sync_machine.sh + ninja
+
+  P->>FC: 지문, 최초 예외, 도출된 정지점 표
+  alt 정지점을 식별함
+    FC-->>P: 정지점 이름과 담당 fixer 순위
+  else unknown
+    FC-->>P: unknown
+    P->>SA: 재도출 요청 (escalation 모드)
+    SA-->>P: 도출된 정지점 표에 줄 추가
+    P->>FC: 갱신된 표로 재분류
+    Note over P,FC: 표에서도 담당을 찾지 못하면<br/>fixer 를 부르지 않고 회차를 끝낸다
+  end
+
+  loop 변경을 내는 담당이 나올 때까지 (최대 3명)
+    P->>FX: 변경 1건 요청
+    alt 변경함
+      FX-->>P: 변경과 우회 기록, rationale
+    else 반려 (not_mine 또는 no_new_change)
+      FX-->>P: 반려와 rationale
+    end
+  end
+  opt 전문가 전원 반려
+    P->>FG: 하나의 메커니즘으로 변경 요청
+    FG-->>P: 변경 또는 시도할 변경 없음
+  end
+
+  P->>CK: 변경 검문 (diff, 우회 기록 4항목, 표 행 대응)
+  alt 통과
+    CK-->>P: 통과
+    P->>BD: 머신 반영과 빌드
+    BD-->>P: 다음 회차에서 실행할 머신
+  else 위반
+    CK-->>P: 반려 (변경을 되돌리고 reverted 로 기록)
+  end
+```
+
 - **분류가 `unknown` 이면 추측하지 않고 static-analyzer 가 재도출한다.** 그 결과는 `STATIC.md` 의 「도출된 정지점」 표 한 줄로 남아야 분류기와 fixer 가 읽는다
+- **fixer 를 부르는 순서는 supervisor 의 처방, 분류기의 순위, 도출표가 지목한 담당 순이다.** 담당이 틀렸을 수 있으므로 한 명이 반려해도 다음 후보에게 묻는다
 - **회차당 변경은 1건이다.** fixer 의 변경은 `check_change.sh` 검문을 통과해야 빌드되고, 위반이면 되돌린다. 담당 전문가가 전부 반려했을 때만 `fixer-general` 이 하나의 일관된 메커니즘을 한 건으로 처리한다
-- **최종 칸에 도달하면** `verify.py` 가 게이트 3항과 검증 우회 보고를 측정하고(목표가 F2 이상이고 1단계가 VERIFIED 이면 훼손한 매체로 음성 시험을 한 번 더 돌린다. negative_test: false 로 끌 수 있다), `verifier` 가 원시 로그와 바이트로 재검증해 최종 판정을 쓴다
+
+#### 3.2.4 검증과 포장: 마지막 칸에 도달한 뒤
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as pipeline.js
+  participant VS as verify.py
+  participant R as run_round.sh
+  participant VA as verifier
+  participant KT as 키트 작성 에이전트
+
+  P->>VS: 게이트 3항 + 검증 우회 보고 측정
+  VS-->>P: verdict_script.json
+  opt 목표 F2 이상이고 1단계가 VERIFIED
+    P->>R: 훼손한 매체 사본으로 회차를 한 번 더 실행
+    R-->>P: avb_negative.txt
+    P->>VS: 다시 측정
+    VS-->>P: verdict_script.json 갱신
+  end
+  P->>VA: 원시 로그와 바이트로 재검증 요청
+  VA-->>P: VERIFICATION.md (VERIFIED 또는 UNVERIFIED)
+  P->>P: ANALYSIS.md 작성
+  P->>KT: 재현 키트 작성
+  KT-->>P: 10_reproduce/
+```
+
+- **1단계는 스크립트의 측정, 2단계는 verifier 의 재검증이다.** 검증 우회가 있으면 판정 문구에 건수를 병기한다
+- **음성 시험은 한 번 더 도는 회차다.** 매체 사본의 한 비트를 훼손해 검증이 실패하는지 본다. `negative_test: false` 로 끌 수 있고, 끄면 보고가 "펌웨어의 검증은 증명되지 않음"이라고 적는다
 
 세부 흐름은 [CLAUDE.md](../CLAUDE.md) 5절과 [회차 루프와 정직성](onboarding/04-loop-and-honesty.md) 에 있다.
 
