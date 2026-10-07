@@ -4,6 +4,7 @@
 # 2차 작업 뒤: 정본·문서가 코드의 동작을 말하는 곳은 코드의 표식과 같이 본다 (canon 2b), start 의 입력 슬롯표와
 # pipeline.js 가 읽는 방식의 일치 (canon 3), 문서가 서로 같은 번호·같은 사실을 말하는지 (canon 5),
 # 키트가 회차처럼 메모리 덤프 환경을 내보내는지 (canon 8), STATIC.md 회전이 검증이 읽는 사실을 잃지 않는지 (canon 8b).
+# 0.29.2: 정본 · 스킬 · pipeline.js 의 지시는 영어이고, 스크립트가 바이트 그대로 맞추는 한국어 계약 문자열은 번역되지 않았는지 (canon 9).
 #
 # check_release.sh 의 로직은 여기서 돌리지 않는다 (smoke.sh 가 가짜 저장소로 양방향 확인한다).
 # 이 시험은 문서가 서로 어긋나지 않는지와, 정본에 넣기로 한 문장이 실제로 들어 있는지를 본다.
@@ -28,10 +29,68 @@ cn_fr_chk() {   # cn_fr_chk <설명> <고정 문자열>   (FRT 는 cn_main 이 �
     case "$FRT" in *"$2"*) chk "$1" "yes" "yes" ;; *) chk "$1" "no" "yes" ;; esac
 }
 
+# 한국어 계약 문자열 (canon 9): 스크립트 · verifier · 시험이 바이트 그대로 맞추는 문자열이라 번역하면 조용히 깨진다.
+# 한 줄 = 정본 표의 문자열 | 파서 쪽 문자열(비면 같은 것) | 파서 파일(repo 상대, 공백으로 구분) | 에이전트 쪽 조각
+# 에이전트 쪽 조각 = "<파일>=<고정 문자열>" 을 ";;" 로 이은 것. 나열한 조각이 모두 그 파일에 있어야 한다. '-' = 요구 없음.
+# 장부 필드 · 메타 줄 · 빈 기록 표지만 이 층을 둔다. 이 낱말들은 pipeline.js 어디에나 흔하므로 낱말 하나가 아니라
+# 에이전트에게 쓰라고 하는 문장 조각(여러 낱말)에 고정한다: 흔한 낱말만 찾으면 FIXER_RULES 를 번역해도 통과한다.
+# 파서 쪽 문자열이 표의 것과 다른 줄은 코드가 그 문구를 조각으로 쓰기 때문이다 (예: 검증 우회 %d건).
+CN_AG_LEDGER='workflows/pipeline.js=`대상 / 이유 / 방법 / 부작용`;;agents/fixer-secureboot.md=대상 / 이유 / 방법 / **부작용**'
+CN_AG_META='workflows/pipeline.js=`- 메타: 종류=…; 표지=…; 출처=…; 도출=…`;;agents/fixer-secureboot.md=- 메타: 종류=P; 표지=F; 출처=A; 도출=semi'
+CN_LIT_ROWS='대상||scripts/check_change.sh scripts/verify_gates.py scripts/verify.py|'"$CN_AG_LEDGER"';;agents/fixer-secureboot.md=대상 / 이유 / 방법 that talk about verification
+이유||scripts/check_change.sh scripts/verify_gates.py|'"$CN_AG_LEDGER"';;agents/fixer-secureboot.md=in the entry'"'"'s 이유
+방법||scripts/check_change.sh scripts/verify_gates.py scripts/verify.py|'"$CN_AG_LEDGER"';;agents/fixer-secureboot.md=대상 / 이유 / 방법 that talk about verification
+부작용||scripts/check_change.sh scripts/verify_gates.py scripts/verify.py|'"$CN_AG_LEDGER"';;workflows/pipeline.js=The 부작용 is never empty;;agents/fixer-secureboot.md=the 부작용 names what
+알려진 부작용|알려진|scripts/check_change.sh scripts/verify_gates.py scripts/verify.py|-
+메타||scripts/verify_gates.py|'"$CN_AG_META"'
+종류||scripts/verify_gates.py|'"$CN_AG_META"';;workflows/pipeline.js=a patch entry `종류=P`;;agents/fixer-secureboot.md=or 종류=M
+표지||scripts/verify_gates.py|'"$CN_AG_META"';;agents/fixer-secureboot.md=with **표지 F**
+출처||scripts/verify_gates.py|'"$CN_AG_META"'
+도출||scripts/verify_gates.py|'"$CN_AG_META"'
+근거||scripts/verify_gates.py|-
+(기록 없음)||scripts/verify_gates.py|workflows/pipeline.js=never `(기록 없음)`;;agents/fixer-secureboot.md=never `(기록 없음)`
+## 도출된 정지점|도출된 정지점|scripts/derived_facts.py|-
+시그니처||scripts/derived_facts.py scripts/static_rotate.py|-
+미확정||scripts/verify_gates.py scripts/stage_map.py workflows/pipeline.js|-
+주소 창||scripts/verify_gates.py scripts/static_rotate.py scripts/verify.py workflows/pipeline.js|-
+VERIFIED (출처 검증 통과)||scripts/verify_gates.py scripts/verify.py workflows/pipeline.js|-
+검증 우회 N건|검증 우회 %d건|scripts/verify_gates.py|-
+verify_ok: reached_bypassed||scripts/verify_gates.py scripts/verify.py workflows/pipeline.js|-
+UNVERIFIED (출처 검증 실패)||scripts/verify_gates.py|-
+F2 (verify_ok 우회 N건)|(verify_ok 우회 ${|workflows/pipeline.js|-
+배너 미관측||workflows/pipeline.js|-'
+
+cn_lit_path() {   # <repo 상대 경로> -> 파일 경로. CN_OVERLAY 에 같은 경로가 있으면 그것을 쓴다 (변조한 사본으로 시험을 시험하려고)
+    if [ -n "${CN_OVERLAY:-}" ] && [ -f "$CN_OVERLAY/$1" ]; then printf '%s' "$CN_OVERLAY/$1"; else printf '%s' "$REPO/$1"; fi
+}
+cn_lit_scan() {   # 줄마다 "<정본 표의 문자열><TAB><표>/<파서>/<에이전트>". 전부 맞으면 ok/ok/ok, 아니면 어느 층이 비었는지
+    local tbl tl pl pf af f ts ps as miss rest pair
+    tbl=$(awk '/^\|.*\| Matched by \|[[:space:]]*$/{f=1} f && /^\|/{print; next} f{exit}' "$(cn_lit_path CLAUDE.md)")
+    while IFS='|' read -r tl pl pf af; do
+        [ -n "$tl" ] || continue
+        [ -n "$pl" ] || pl="$tl"
+        # 표에서는 코드 조각(`…`)으로 감싼 채 찾는다: 다른 칸의 낱말 속에 있는 같은 글자가 이 칸을 대신하지 않게
+        if printf '%s\n' "$tbl" | grep -qF -- "\`$tl\`"; then ts=ok; else ts=table_missing; fi
+        miss=""
+        for f in $pf; do grep -qF -- "$pl" "$(cn_lit_path "$f")" 2>/dev/null || miss="$miss,$f"; done
+        if [ -z "$miss" ]; then ps=ok; else ps="parser_missing:${miss#,}"; fi
+        miss=""
+        rest="$af"
+        if [ "$rest" = "-" ]; then rest=""; fi   # 요구가 없는 줄은 이 층을 충족한 것으로 센다
+        while [ -n "$rest" ]; do   # "<파일>=<조각>;;<파일>=<조각>": 조각마다 그 파일에 있어야 한다
+            pair="${rest%%;;*}"
+            if [ "$pair" = "$rest" ]; then rest=""; else rest="${rest#*;;}"; fi
+            grep -qF -- "${pair#*=}" "$(cn_lit_path "${pair%%=*}")" 2>/dev/null || miss="$miss,${pair%%=*}"
+        done
+        if [ -z "$miss" ]; then as=ok; else as="agent_missing:${miss#,}"; fi
+        printf '%s\t%s/%s/%s\n' "$tl" "$ts" "$ps" "$as"
+    done <<< "$CN_LIT_ROWS"
+}
+
 cn_main() {
     # smoke.sh 가 이 파일을 source 하므로 변수를 지역으로 둔다 (다른 절의 변수를 덮지 않는다)
     local CN PV MV FIRST DESC MDESC C28 CM EX ST SS FS FU RM CP O2 O5 EMD NDOC MISS WS K0 K1 K2 RUN1 R_NONE RC_NONE R_OK R_BAD RC_BAD R_SKIP H1 H2 sk f b n sc v
-    local PJ SU PA CODE_HAS EXPECT_UNIMPL FRT C29 NEU_N O4 GS FCTX
+    local PJ SU PA CODE_HAS EXPECT_UNIMPL FRT C29 C292 NEU_N O4 GS FCTX CL_OUT CL_N CL_ROWS_N lit res af_file af_str ST_H LANG_N CL_FLAG CL_BASE
     CN="$ROOT/canon_t"; rm -rf "$CN"; mkdir -p "$CN"
     export PYTHONDONTWRITEBYTECODE=1
 
@@ -78,80 +137,80 @@ hdr "canon 2. CLAUDE.md 의 새 서술"
 
 CM="$REPO/CLAUDE.md"
 # 3절: 표면 선택, 칸 상태, kernel_alive 일반화, 채널, 계열
-chk "§3 표면 칸은 선택"                       "$(cn_has "$CM" '**표면 칸은 선택이다.**')" "yes"
+chk "§3 표면 칸은 선택"                       "$(cn_has "$CM" '**The surface rung is optional.**')" "yes"
 chk "§3 칸 상태 셋"                           "$(cn_has "$CM" '`reached_bypassed`')" "yes"
 chk "§3 도달 서술 'F2 (verify_ok 우회 N건)'"  "$(cn_has "$CM" 'F2 (verify_ok 우회 N건)')" "yes"
-chk "§3 kernel_alive 는 어느 채널에서든"     "$(cn_has "$CM" '커널만 낼 수 있는 줄이 어느 관측 채널에서든')" "yes"
+chk "§3 kernel_alive 는 어느 채널에서든"     "$(cn_flat_has "$CM" 'line only the kernel can emit is confirmed on any observation channel')" "yes"
 chk "§3 대체 토큰이면 '배너 미관측' 기록"     "$(cn_has "$CM" '배너 미관측')" "yes"
-chk "§3 토큰 파일의 채널 열"                  "$(cn_has "$CM" '<칸><TAB><토큰>[<TAB><채널>]')" "yes"
+chk "§3 토큰 파일의 채널 열"                  "$(cn_has "$CM" '<rung><TAB><token>[<TAB><channel>]')" "yes"
 chk "§3 관측 채널 표 (memdump)"               "$(cn_has "$CM" '| `memdump` |')" "yes"
 chk "§3 memdump_plan.json"                    "$(cn_has "$CM" 'memdump_plan.json')" "yes"
-chk "§3 계열은 start 가 판별"                 "$(cn_has "$CM" '`start` 가 펌웨어를 받은 시점에')" "yes"
+chk "§3 계열은 start 가 판별"                 "$(cn_has "$CM" 'detects the family **when it receives the firmware**')" "yes"
 chk "§3 family_kit.py 와 프롬프트 줄"         "$(cn_has "$CM" 'Family knowledge:')" "yes"
-chk "§3 계열 자료에 값이 없다"                "$(cn_has "$CM" '계열 자료에는 값')" "yes"
-chk "§3 MediaTek 은 한 대에서 도출한 후보"    "$(cn_has "$CM" '**SM-A136U 한 대**')" "yes"
-chk "§3 입력 대기가 관측될 때만 NO_INPUT_PATH" "$(cn_has "$CM" '회차가 입력을 기다리며 멈춘 것이 관측됐는데 입력 경로가 없을 때만')" "yes"
+chk "§3 계열 자료에 값이 없다"                "$(cn_has "$CM" '**Kits contain no values**')" "yes"
+chk "§3 MediaTek 은 한 대에서 도출한 후보"    "$(cn_has "$CM" '**one SM-A136U**')" "yes"
+chk "§3 입력 대기가 관측될 때만 NO_INPUT_PATH" "$(cn_flat_has "$CM" 'only when a round was observed stopped waiting for input and no input path exists')" "yes"
 # 4절: KNOWN_FIXERS, 새 스크립트
 chk "§4 KNOWN_FIXERS 하드코딩을 적는다"      "$(cn_has "$CM" 'KNOWN_FIXERS')" "yes"
-chk "§4 '새 fixer 는 파일 하나' 서술을 정정"   "$(cn_has "$CM" '**새 fixer 는 파일 하나와 등록 몇 줄이 아니다.**')" "yes"
-chk "§4 옛 서술이 남아 있지 않다"             "$(cn_has "$CM" '새 fixer 는 파일 하나와 등록 몇 줄이다.')" "no"
+chk "§4 '새 fixer 는 파일 하나' 서술을 정정"   "$(cn_has "$CM" '**A new fixer is not one file plus a few registration lines.**')" "yes"
+chk "§4 옛 서술이 남아 있지 않다"             "$(cn_has "$CM" 'A new fixer is one file plus a few registration lines.')" "no"
 chk "§4 프로필의 knowledge:/runbook: 키"      "$(cn_has "$CM" '`knowledge:` · `runbook:`')" "yes"
 for sc in clean_env.sh qemu_tree.sh family_kit.py detect_medium.py memdump_observe.py verify_gates.py verify_prep.py make_negative_image.py env_manifest.json; do
     chk "§4 스크립트 표에 $sc" "$(cn_has "$CM" "\`$sc\`")" "yes"
 done
 # 7절: 우회 기록
-chk "§7 부작용 비움 금지"                     "$(cn_has "$CM" '`(기록 없음)` 이면 무효')" "yes"
+chk "§7 부작용 비움 금지"                     "$(cn_has "$CM" 'or `(기록 없음)` is invalid')" "yes"
 chk "§7 메타 한 줄"                           "$(cn_has "$CM" '- 메타: 종류=P; 표지=F,L; 출처=A; 도출=semi')" "yes"
 chk "§7 패치 표 행 태그"                      "$(cn_has "$CM" '/* bypass:<id> */')" "yes"
-for v in '`M` 모델' '`I` 이미지 수정' '`X` 근거 부족'; do
+for v in '`M` model' '`I` image modification' '`X` insufficient basis'; do
     chk "§7 메타 어휘 $v" "$(cn_has "$CM" "$v")" "yes"
 done
-chk "§7 호스트 진단은 게스트 증거가 아니다"   "$(cn_has "$CM" '머신의 호스트 진단')" "yes"
+chk "§7 호스트 진단은 게스트 증거가 아니다"   "$(cn_has "$CM" "machine's host diagnostics")" "yes"
 # 8절: 커널 채널
-chk "§8 정체는 채널별로"                      "$(cn_has "$CM" '**정체는 채널별로 계산한다.**')" "yes"
+chk "§8 정체는 채널별로"                      "$(cn_has "$CM" '**Stall is computed per channel.**')" "yes"
 # 10절: 정지 조건
-chk "§10 BLOCKED_ARCH 의 새 의미"             "$(cn_has "$CM" '진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함')" "yes"
-chk "§10 옛 BLOCKED_ARCH 서술이 없다"         "$(cn_has "$CM" '해당 아키텍처의 진입 스텁 시그니처 미정의')" "no"
-chk "§10 arm32 라는 이유로 정지하지 않는다"   "$(cn_has "$CM" 'arm32 라는 이유로 정지하지 않는다')" "yes"
-chk "§10 BLOCKED_NO_INPUT_PATH 는 관측 기반"  "$(cn_has "$CM" '회차가 입력을 기다리며 멈췄는데')" "yes"
-chk "§10 환경 매니페스트 불일치"              "$(cn_has "$CM" '환경 매니페스트 불일치')" "yes"
+chk "§10 BLOCKED_ARCH 의 새 의미"             "$(cn_has "$CM" 'Entry signature (GFH entry · vector table at payload start · crt0) not found')" "yes"
+chk "§10 옛 BLOCKED_ARCH 서술이 없다"         "$(cn_has "$CM" 'entry-stub signature undefined for the architecture')" "no"
+chk "§10 arm32 라는 이유로 정지하지 않는다"   "$(cn_has "$CM" 'merely because the image is arm32')" "yes"
+chk "§10 BLOCKED_NO_INPUT_PATH 는 관측 기반"  "$(cn_has "$CM" 'A round stopped waiting for input and no surface has an input path')" "yes"
+chk "§10 환경 매니페스트 불일치"              "$(cn_has "$CM" 'environment manifest mismatch')" "yes"
 chk "§10 check_env 의 skipped 예외를 밝힌다"  "$(cn_has "$CM" '`skipped`')" "yes"
 chk "§10 MAX_EXCEPTIONS 는 기본 꺼짐"        "$(cn_has "$CM" '`MAX_EXCEPTIONS`')" "yes"
 # 11절: 검증
-chk "§11 게스트 콘솔 = UART + 메모리 덤프"    "$(cn_has "$CM" '**검증이 읽는 게스트 콘솔 = UART 콘솔')" "yes"
-chk "§11 게이트 1 은 빌드된 소스만"           "$(cn_has "$CM" '**실제로 빌드된** 머신 소스')" "yes"
-chk "§11 게이트 3 은 pmemsave 외 모니터 명령" "$(cn_has "$CM" '`pmemsave` 외의 모니터 명령')" "yes"
-chk "§11 검증 우회 보고 절"                   "$(cn_has "$CM" '### 검증 우회 보고')" "yes"
+chk "§11 게스트 콘솔 = UART + 메모리 덤프"    "$(cn_has "$CM" '**The guest console that verification reads = UART console')" "yes"
+chk "§11 게이트 1 은 빌드된 소스만"           "$(cn_has "$CM" '**actually built** machine source')" "yes"
+chk "§11 게이트 3 은 pmemsave 외 모니터 명령" "$(cn_has "$CM" 'monitor commands other than `pmemsave`')" "yes"
+chk "§11 검증 우회 보고 절"                   "$(cn_has "$CM" '### Verification-bypass report')" "yes"
 chk "§11 판정 문구"                           "$(cn_has "$CM" 'VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed')" "yes"
-chk "§11 하드웨어 해시 예외 절"               "$(cn_has "$CM" '### 유일한 예외')" "yes"
-chk "§11 예외는 소프트웨어 해시에 적용 안 함" "$(cn_has "$CM" '소프트웨어 해시 펌웨어는 그대로 무패치로')" "yes"
-chk "§11 엔진 모델링 먼저 (a)"                "$(cn_has "$CM" '**엔진을 모델링(M)**')" "yes"
-chk "§11 우리가 만든 바이트는 참조에서 제외"  "$(cn_has "$CM" '우리가 만든 바이트는 근거가 되지 않는다')" "yes"
+chk "§11 하드웨어 해시 예외 절"               "$(cn_has "$CM" '### The only exception')" "yes"
+chk "§11 예외는 소프트웨어 해시에 적용 안 함" "$(cn_has "$CM" 'A software-hash firmware must still pass unpatched')" "yes"
+chk "§11 엔진 모델링 먼저 (a)"                "$(cn_has "$CM" '**Model the engine (M)**')" "yes"
+chk "§11 우리가 만든 바이트는 참조에서 제외"  "$(cn_has "$CM" '**Bytes we made are not evidence.**')" "yes"
 # 14, 15절
 chk "§14 init 인자"                           "$(cn_has "$CM" '/sboot-rehost:init [--clean] [--wipe-workspaces] [--replace-unmarked]')" "yes"
-chk "§14 판정은 env_revision"                 "$(cn_has "$CM" '`env_manifest.json` 의 `env_revision`')" "yes"
-chk "§14 --wipe-workspaces 는 이동"           "$(cn_has "$CM" '삭제가 아니라 `_archive/<id>_<시각>` 으로 이동')" "yes"
-chk "§14 표지 없는 것은 지우지 않는다"        "$(cn_has "$CM" '지우는 것은 이 플러그인이 만들었다는 표지가 있는 것뿐이다')" "yes"
+chk "§14 판정은 env_revision"                 "$(cn_has "$CM" '`env_revision` in `env_manifest.json`')" "yes"
+chk "§14 --wipe-workspaces 는 이동"           "$(cn_has "$CM" 'moved to `_archive/<id>_<timestamp>`, not deleted')" "yes"
+chk "§14 표지 없는 것은 지우지 않는다"        "$(cn_has "$CM" 'Delete only what carries a mark that this plugin made it')" "yes"
 chk "§14 .sboot_version"                      "$(cn_has "$CM" '.sboot_version')" "yes"
-chk "§15 도해의 6항목 표기가 없다"            "$(cn_has "$CM" '6항목 측정')" "no"
-chk "§15 verdict_script.json 설명"            "$(cn_has "$CM" '게이트 3항 + 참고 지표 + 검증 우회 보고 측정')" "yes"
+chk "§15 도해의 6항목 표기가 없다"            "$(cn_has "$CM" '6-item measurement')" "no"
+chk "§15 verdict_script.json 설명"            "$(cn_has "$CM" '3 gates + reference metrics + verification-bypass report measurement')" "yes"
 chk "§15 lu_provenance.json"                  "$(cn_has "$CM" 'lu_provenance.json')" "yes"
 chk "CLAUDE.md 에 6/6 이 없다"                "$(cn_has "$CM" '6/6')" "no"
 # 정직성 규칙 7개 표는 그대로 (규칙을 약화시키지 않았다)
 chk "§7 규칙 7개가 남아 있다" "$(awk '/^## 7\./{f=1;next} /^## 8\./{f=0} f' "$CM" | grep -cE '^\| [1-7] \| \*\*')" "7"
-chk "§7 적응형 토글 금지가 '완화해도 지키는 것' 에 남아 있다" "$(cn_has "$CM" '| **추측 스텁 금지** | 특히 적응형 토글.')" "yes"
+chk "§7 적응형 토글 금지가 '완화해도 지키는 것' 에 남아 있다" "$(cn_has "$CM" '| **No speculative stubs** | Adaptive toggles above all.')" "yes"
 
 # §11 의 예외는 규칙의 완화이고 사용자가 아직 결정하지 않았다 (리뷰 지적: 완화를 완화가 아니라고 적었고,
 # 조건은 프롬프트뿐이었다). 정본이 그 사실과 조건, 조건의 집행 수단을 정직하게 적는지 본다.
-chk "§11 예외 표 행이 사용자 미승인을 밝힌다"   "$(cn_has "$CM" '사용자가 아직 승인하지 않은 잠정 예외다')" "yes"
-chk "§11 예외 절의 제목이 잠정이라고 적는다"    "$(grep -c '^### 유일한 예외 .*(잠정)$' "$CM")" "1"
-chk "§11 완화이고 사용자 결정을 받지 않았다"    "$(cn_has "$CM" '이 예외는 규칙을 완화한 것이고, 사용자의 결정을 받지 않았다')" "yes"
-chk "§11 되돌리는 법: 절을 지우면 원래 규칙"     "$(cn_has "$CM" '규칙은 예외 없이 원래대로 돌아간다')" "yes"
-chk "§11 (b) 는 선행 조건이 갖춰졌을 때만"      "$(cn_has "$CM" '아래 선행 조건이 갖춰졌을 때만')" "yes"
-chk "§11 선행 조건: STATIC.md 의 hash_engine 행"  "$(cn_has "$CM" '첫 칸이 `hash_engine`, 둘째 칸이 `hardware` 인 행')" "yes"
-chk "§11 선행 조건: fixer 는 그 행을 쓰지 못한다" "$(cn_has "$CM" '**fixer 는 이 행을 쓰지 못한다**')" "yes"
-chk "§11 (a) 불가는 기계가 판정하지 못한다고 적는다" "$(cn_has "$CM" '기계는 (a) 의 실현 불가를 판정하지 못한다')" "yes"
-chk "§11 선행 조건은 필요 조건이지 충분 조건이 아니다" "$(cn_has "$CM" '필요 조건이지 충분 조건이 아니다')" "yes"
+chk "§11 예외 표 행이 사용자 미승인을 밝힌다"   "$(cn_has "$CM" 'provisional exception the user has not yet approved')" "yes"
+chk "§11 예외 절의 제목이 잠정이라고 적는다"    "$(grep -c '^### The only exception.*(provisional)$' "$CM")" "1"
+chk "§11 완화이고 사용자 결정을 받지 않았다"    "$(cn_has "$CM" 'This exception relaxes a rule, and the user has not decided on it')" "yes"
+chk "§11 되돌리는 법: 절을 지우면 원래 규칙"     "$(cn_has "$CM" 'the rule returns to its original, exception-free form')" "yes"
+chk "§11 (b) 는 선행 조건이 갖춰졌을 때만"      "$(cn_has "$CM" 'and only when the preconditions below are met')" "yes"
+chk "§11 선행 조건: STATIC.md 의 hash_engine 행"  "$(cn_has "$CM" 'first cell is `hash_engine` and second cell is `hardware`')" "yes"
+chk "§11 선행 조건: fixer 는 그 행을 쓰지 못한다" "$(cn_has "$CM" '**A fixer cannot write this row**')" "yes"
+chk "§11 (a) 불가는 기계가 판정하지 못한다고 적는다" "$(cn_has "$CM" 'A machine cannot judge that (a) is infeasible')" "yes"
+chk "§11 선행 조건은 필요 조건이지 충분 조건이 아니다" "$(cn_has "$CM" 'necessary, not sufficient')" "yes"
 # 정본이 '기계가 확인한다'고 말하는 것은 코드가 실제로 확인할 때만이다. 코드의 표식은 verify_gates.py 장부 검사의
 # 문제 종류 "hash_engine_row_missing" 이다 (verify 담당이 지목했고 verify_gates.sh 도 같은 문자열을 본다).
 # 표식이 있으면 정본은 구현됐다고 적고 무엇을 확인하고 무엇을 확인하지 않는지 밝혀야 하며, 없으면 미구현이라고 적어야 한다.
@@ -159,22 +218,22 @@ CODE_HAS=no
 grep -qs '"kind": "hash_engine_row_missing"' "$S/verify_gates.py" && CODE_HAS=yes
 [ "$CODE_HAS" = "yes" ] && EXPECT_UNIMPL=no || EXPECT_UNIMPL=yes
 chk "§11 선행 조건의 기계 검사: 코드에 표식이 있으면 '미구현' 이 아니고, 없으면 '미구현' 이다" \
-    "$(cn_has "$CM" '**미구현.** 설계는 `check_change.sh` 가')" "$EXPECT_UNIMPL"
+    "$(cn_has "$CM" '**Unimplemented.** The design')" "$EXPECT_UNIMPL"
 if [ "$CODE_HAS" = "yes" ]; then
     chk "check_change.sh 가 그 장부 검사를 실제로 부른다 (표식이 코드에 있어도 호출되지 않으면 검사가 아니다)" \
         "$(cn_has "$S/check_change.sh" 'verify_gates.py" ledger')" "yes"
     chk "§11 선행 조건: 문제 종류 이름을 적는다 (hash_engine_row_missing)" "$(cn_has "$CM" 'hash_engine_row_missing')" "yes"
-    chk "§11 선행 조건: 기계가 확인하는 것(행의 유무와 모양)을 적는다" "$(cn_has "$CM" '행의 유무와 모양만 확인한다')" "yes"
-    chk "§11 선행 조건: 근거 칸의 0x 주소를 요구한다고 적는다" "$(cn_has "$CM" '근거 칸에 `0x` 주소')" "yes"
-    chk "§11 선행 조건: 확인하지 않는 것 (누가 썼는지)" "$(cn_has "$CM" '누가 그 행을 썼는지')" "yes"
-    chk "§11 선행 조건: 확인하지 않는 것 ((a) 의 실현 불가)" "$(cn_has "$CM" '(a) 가 정말 불가능했는지')" "yes"
-    chk "§11 선행 조건: 옛 '기계 검사가 구현되기 전에는' 문단이 없다" "$(cn_has "$CM" '기계 검사가 구현되기 전에는 첫 조건도')" "no"
+    chk "§11 선행 조건: 기계가 확인하는 것(행의 유무와 모양)을 적는다" "$(cn_has "$CM" 'Only row presence and shape are checked')" "yes"
+    chk "§11 선행 조건: 근거 칸의 0x 주소를 요구한다고 적는다" "$(cn_has "$CM" 'a `0x` address in the evidence cell')" "yes"
+    chk "§11 선행 조건: 확인하지 않는 것 (누가 썼는지)" "$(cn_has "$CM" 'who wrote the row')" "yes"
+    chk "§11 선행 조건: 확인하지 않는 것 ((a) 의 실현 불가)" "$(cn_has "$CM" 'whether (a) was really impossible')" "yes"
+    chk "§11 선행 조건: 옛 '기계 검사가 구현되기 전에는' 문단이 없다" "$(cn_has "$CM" 'Before the machine check was implemented')" "no"
     chk "§4 check_change.sh 행이 hash_engine 행 검사를 말한다" "$(grep '^| `check_change.sh` |' "$CM" | grep -c 'hash_engine')" "1"
 fi
 # 주소 창 표(참고 지표)도 같은 방식: 코드에 보고 함수가 있으면 정본이 그것을 보고라고만 적는다 (게이트가 아니다)
 if grep -qs 'def address_windows_report' "$S/verify_gates.py"; then
     chk "§11 주소 창 표: 코드에 보고가 있고 정본이 말한다 (address_windows)" "$(cn_has "$CM" '`address_windows`')" "yes"
-    chk "§11 주소 창 표: 보고만 하고 판정은 바뀌지 않는다고 적는다" "$(cn_has "$CM" '판정과 게이트 수는 바뀌지 않는다')" "yes"
+    chk "§11 주소 창 표: 보고만 하고 판정은 바뀌지 않는다고 적는다" "$(cn_has "$CM" 'The verdict and the gate count do not change')" "yes"
 fi
 
 # =============================================================================
@@ -184,31 +243,31 @@ hdr "canon 2b. 정본이 코드의 동작을 말하는 곳: 코드의 표식과 
 # 규칙이 코드와 어긋난 것이다. 한쪽만 바뀌면 이 시험이 알려 준다.
 cn_code_doc() {   # cn_code_doc <설명> <코드 파일> <코드 고정 문자열> <문서 파일> <문서 고정 문자열>
     chk "$1: 코드에 있다" "$(cn_has "$2" "$3")" "yes"
-    chk "$1: 문서가 말한다" "$(cn_has "$4" "$5")" "yes"
+    chk "$1: 문서가 말한다" "$(cn_flat_has "$4" "$5")" "yes"
 }
 PJ="$REPO/workflows/pipeline.js"
 cn_code_doc "K2 계획의 영역을 QEMU 환경으로 내보낸다 (REHOST_MEMDUMP_REGION)" "$S/run_full.sh" 'export REHOST_MEMDUMP_REGION=' "$CM" '`REHOST_MEMDUMP_REGION=<base>:<size>`'
-cn_code_doc "K2 계획이 없으면 변수를 설정하지 않고 옛 값을 지운다" "$S/run_full.sh" 'unset REHOST_MEMDUMP_REGION' "$CM" '호출자의 환경에 남은 값도 지운다'
-cn_code_doc "K3 관측 문서에 kernel_log (경로 또는 null)" "$S/run_round.sh" '"kernel_log": path_or_none' "$CM" '`kernel_log` 와 `host_log`'
-cn_code_doc "K3 관측 문서에 host_log (경로 또는 null)" "$S/run_round.sh" '"host_log": path_or_none' "$CM" '`07_logs/host_N.txt` 의 경로'
-cn_code_doc "K4 호스트 줄은 채널과 무관하게 매 회차 나눈다" "$S/run_full.sh" 'CHAN_ARGS=(--host-log "$HOSTF")' "$CM" '회차가 호스트 줄을 냈으면 계획과 무관하게 항상 쓴다'
-cn_code_doc "K5 작업 폴더의 kernel_task_regex.txt 를 읽는다" "$S/run_full.sh" 'TASK_RX_FILE="$WORKDIR/kernel_task_regex.txt"' "$CM" '`kernel_task_regex.txt` 를 쓰고'
-cn_code_doc "K1 stage_map.py --detect-arch" "$S/stage_map.py" '--detect-arch' "$CM" '`--detect-arch <경로>`'
-cn_code_doc "K8 파이프라인이 커널 자산을 적재한다" "$PJ" 'function stageAssetsCmd()' "$CM" '파이프라인이 Analyze 앞에서 부른다'
-cn_code_doc "K8 파이프라인이 extract_boot_assets.sh 를 부른다" "$PJ" 'scripts/extract_boot_assets.sh' "$CM" '`extract_boot_assets.sh` 로 `fw/` 에 적재하고'
-cn_code_doc "init 의 sudo 사전 점검은 종료코드 7" "$S/setup_env.sh" 'exit 7' "$CM" '종료코드 **7**'
+cn_code_doc "K2 계획이 없으면 변수를 설정하지 않고 옛 값을 지운다" "$S/run_full.sh" 'unset REHOST_MEMDUMP_REGION' "$CM" "a value left in the caller's environment is also cleared"
+cn_code_doc "K3 관측 문서에 kernel_log (경로 또는 null)" "$S/run_round.sh" '"kernel_log": path_or_none' "$CM" '`kernel_log` and `host_log`'
+cn_code_doc "K3 관측 문서에 host_log (경로 또는 null)" "$S/run_round.sh" '"host_log": path_or_none' "$CM" 'paths of `07_logs/kernel_N.log` and `07_logs/host_N.txt`'
+cn_code_doc "K4 호스트 줄은 채널과 무관하게 매 회차 나눈다" "$S/run_full.sh" 'CHAN_ARGS=(--host-log "$HOSTF")' "$CM" 'Always used when the round emitted host lines, regardless of plan'
+cn_code_doc "K5 작업 폴더의 kernel_task_regex.txt 를 읽는다" "$S/run_full.sh" 'TASK_RX_FILE="$WORKDIR/kernel_task_regex.txt"' "$CM" 'writes `kernel_task_regex.txt`'
+cn_code_doc "K1 stage_map.py --detect-arch" "$S/stage_map.py" '--detect-arch' "$CM" '`--detect-arch <path>`'
+cn_code_doc "K8 파이프라인이 커널 자산을 적재한다" "$PJ" 'function stageAssetsCmd()' "$CM" 'pipeline calls it before Analyze'
+cn_code_doc "K8 파이프라인이 extract_boot_assets.sh 를 부른다" "$PJ" 'scripts/extract_boot_assets.sh' "$CM" 'into `fw/` with `extract_boot_assets.sh`'
+cn_code_doc "init 의 sudo 사전 점검은 종료코드 7" "$S/setup_env.sh" 'exit 7' "$CM" 'exit code **7**'
 cn_code_doc "BLOCKED_KO 를 세우는 코드 (분석가의 storage_driver)" "$PJ" "blockers.push(['BLOCKED_KO'," "$CM" '`storage_driver.form=absent`'
-cn_code_doc "재개 때 회차 번호를 이어 매긴다" "$PJ" 'function roundBaseCmd()' "$CM" '**이번 실행이 도는 회차만** 센다'
+cn_code_doc "재개 때 회차 번호를 이어 매긴다" "$PJ" 'function roundBaseCmd()' "$CM" '**only rounds run in this execution**'
 cn_code_doc "매체 종류의 근거가 없으면 warning_medium" "$S/build_lu.py" 'warning_medium' "$CM" '`warning_medium`'
 cn_code_doc "커맨드라인은 계획이 이름 붙인 파티션에 (cmdline_partition)" "$S/build_lu.py" 'manifest.cmdline_partition' "$CM" '`cmdline_partition`'
-cn_code_doc "파이프라인은 arch 입력을 따르고 unknown 이면 도출한다" "$PJ" "archInput !== 'unknown'" "$CM" '`unknown` 이면 파이프라인이 다시 묻는다'
+cn_code_doc "파이프라인은 arch 입력을 따르고 unknown 이면 도출한다" "$PJ" "archInput !== 'unknown'" "$CM" 'the pipeline asks again if `unknown`'
 # 정본의 §10 이 BLOCKED_ASSET 을 "적재한 뒤에도" 로 쓰려면 코드가 그 문구로 선다
 chk "BLOCKED_ASSET 의 정지 문구가 적재 결과를 싣는다 (정본: 적재한 뒤에도 없을 때만)" "$(cn_has "$PJ" '적재한 뒤에도 없습니다')" "yes"
-chk "정본 §10: BLOCKED_ASSET 은 적재한 뒤에도 없을 때" "$(cn_has "$CM" '적재한 **뒤에도** 커널 자산 없음')" "yes"
-chk "정본 §10: super 만 못 푼 경우(종료코드 4)는 정지가 아니다" "$(cn_has "$CM" '스크립트 종료코드 4')" "yes"
-chk "정본: INPUT.md 슬롯표를 start 가 쓴다 (§15)" "$(cn_has "$CM" 'start 가 씀: model · build · target · bootloader_path · has_super')" "yes"
-chk "정본: .active 를 start 가 쓴다 (§15)" "$(cn_has "$CM" 'start 가 지금 진행하는 워크스페이스로 씀')" "yes"
-chk "정본 §3: 커맨드라인은 PARAM 파티션이라고 못박지 않는다" "$(cn_has "$CM" '`build_lu.py` 가 PARAM')" "no"
+chk "정본 §10: BLOCKED_ASSET 은 적재한 뒤에도 없을 때" "$(cn_has "$CM" 'still missing **after** the pipeline loaded them')" "yes"
+chk "정본 §10: super 만 못 푼 경우(종료코드 4)는 정지가 아니다" "$(cn_has "$CM" 'script exit code 4')" "yes"
+chk "정본: INPUT.md 슬롯표를 start 가 쓴다 (§15)" "$(cn_has "$CM" 'written by start: model · build · target · bootloader_path · has_super')" "yes"
+chk "정본: .active 를 start 가 쓴다 (§15)" "$(cn_has "$CM" 'start writes the workspace it is currently working on')" "yes"
+chk "정본 §3: 커맨드라인은 PARAM 파티션이라고 못박지 않는다" "$(cn_has "$CM" 'PARAM partition')" "no"
 
 # =============================================================================
 hdr "canon 3. 스킬: 6/6 REAL 제거, 새 완료 조건"
@@ -220,27 +279,27 @@ for sk in start export status init; do
     chk "skills/$sk: frontmatter name" "$(sed -n '2p' "$f")" "name: $sk"
 done
 EX="$REPO/skills/export/SKILL.md"
-chk "export: 게이트 3/3 + 마일스톤 + 검증 우회 표기" "$(cn_has "$EX" '**게이트 3/3 통과.**')" "yes"
-chk "export: 목표 마일스톤 도달"             "$(cn_has "$EX" '**목표 마일스톤 도달.**')" "yes"
-chk "export: 검증 우회 건수 명시"            "$(cn_has "$EX" '**검증 우회 건수를 명시.**')" "yes"
+chk "export: 게이트 3/3 + 마일스톤 + 검증 우회 표기" "$(cn_has "$EX" '**Gates 3/3 passed.**')" "yes"
+chk "export: 목표 마일스톤 도달"             "$(cn_has "$EX" '**Target milestone reached.**')" "yes"
+chk "export: 검증 우회 건수 명시"            "$(cn_has "$EX" '**State the verification-bypass count.**')" "yes"
 chk "export: F2 의 최종 칸은 kernel_alive"   "$(cn_has "$EX" '**F2**=`kernel_alive`')" "yes"
-chk "export: 검증 우회가 있어도 막지 않고 병기" "$(cn_has "$EX" '0 보다 커도 export 는 막지 않는다')" "yes"
+chk "export: 검증 우회가 있어도 막지 않고 병기" "$(cn_has "$EX" 'A count above 0 does not block export')" "yes"
 chk "export: BUNDLE_FIRMWARE"                "$(cn_has "$EX" 'BUNDLE_FIRMWARE=0')" "yes"
-chk "export: run.sh 가 합성 매체를 넘긴다"   "$(cn_has "$EX" '`run.sh` 는 합성 매체를 넘긴다')" "yes"
-chk "export: run.sh 는 회차가 돈 조건으로 돈다" "$(cn_has "$EX" '**`run.sh` 는 회차가 돈 조건으로 돈다.**')" "yes"
+chk "export: run.sh 가 합성 매체를 넘긴다"   "$(cn_has "$EX" '**`run.sh` passes the synthesized medium**')" "yes"
+chk "export: run.sh 는 회차가 돈 조건으로 돈다" "$(cn_has "$EX" "**\`run.sh\` runs under the rounds' conditions.**")" "yes"
 chk "export: -accel tcg,thread=single (handoff_tick)" "$(cn_has "$EX" '`-accel tcg,thread=single`')" "yes"
 chk "export: RUN_TIMEOUT_S 를 안내한다"      "$(cn_has "$EX" 'RUN_TIMEOUT_S')" "yes"
-chk "export: -cpu 를 기본으로 주지 않는다"   "$(cn_has "$EX" '`-cpu` 는 주지 않는다.')" "yes"
+chk "export: -cpu 를 기본으로 주지 않는다"   "$(cn_has "$EX" 'Do not pass `-cpu`')" "yes"
 chk "export: 호출 예가 CPU 를 고정으로 넘기지 않는다" "$(grep -c '^MACHINE=.* CPU=' "$EX")" "0"
 ST="$REPO/skills/status/SKILL.md"
 chk "status: 검증 열이 VERIFIED/UNVERIFIED"  "$(cn_has "$ST" '`VERIFIED`(게이트 3/3)')" "yes"
 chk "status: 검증 우회 건수 병기"            "$(cn_has "$ST" '검증 우회 건수')" "yes"
 SS="$REPO/skills/start/SKILL.md"
-chk "start: .sboot_version 을 새 워크스페이스에만" "$(cn_has "$SS" '**새로 만든 워크스페이스에만** 루트에 `.sboot_version`')" "yes"
-chk "start: 재개 때는 덮어쓰지 않는다"       "$(cn_has "$SS" '쓰지도 덮어쓰지도 않는다')" "yes"
+chk "start: .sboot_version 을 새 워크스페이스에만" "$(cn_has "$SS" 'Write `.sboot_version` at the root **only in a newly created workspace**')" "yes"
+chk "start: 재개 때는 덮어쓰지 않는다"       "$(cn_has "$SS" '**Never write or overwrite it on resume**')" "yes"
 chk "start: 계열 판별 근거를 INPUT.md·STATIC.md 에" "$(cn_has "$SS" 'soc_family_evidence')" "yes"
 chk "start: family_kit.py"                   "$(cn_has "$SS" 'family_kit.py')" "yes"
-chk "start: 옛 BLOCKED_ARCH 서술이 없다"     "$(cn_has "$SS" '현재 arm32')" "no"
+chk "start: 옛 BLOCKED_ARCH 서술이 없다"     "$(cn_flat_has "$SS" '(currently arm32)')" "no"
 chk "start: 검증 우회 병기 문구"             "$(cn_has "$SS" 'verify_ok: reached_bypassed')" "yes"
 # arch 는 기본값이 아니라 도출값이다 (리뷰 지적: 규칙 없이 파이프라인에 넘기면 기본값 arm64 가 AArch32 이미지를
 # 오류 없이 AArch64 exec 스테이지로 읽는다). 2차 작업 뒤의 계약: start 가 첫 컨테이너로 --detect-arch 를 돌려
@@ -250,31 +309,31 @@ chk "start: pipeline 인자 블록을 찾았다"                "$(printf '%s\n'
 chk "start: pipeline 인자에 arch 가 있다 (INPUT.md 슬롯 그대로)" "$(printf '%s\n' "$PA" | grep -cE '^ +arch,')" "1"
 chk "start: pipeline 인자에 has_super 가 있다 (INPUT.md 슬롯 그대로)" "$(printf '%s\n' "$PA" | grep -cE '^ +has_super,')" "1"
 chk "start: pipeline 인자에 bl_surface 를 항상 넘기지 않는다" "$(printf '%s\n' "$PA" | grep -cw 'bl_surface')" "0"
-chk "start: arch 는 기본값이 아니라 INPUT.md 에 기록한 도출값"  "$(cn_has "$SS" '**`arch` 는 INPUT.md 에 기록한 도출값을 그대로 넘긴다.**')" "yes"
-chk "start: 아키텍처는 입력이 아니라 도출값"             "$(cn_has "$SS" '입력이 아니라 **도출값**이다')" "yes"
+chk "start: arch 는 기본값이 아니라 INPUT.md 에 기록한 도출값"  "$(cn_has "$SS" '**Pass `arch` as the derived value recorded in INPUT.md, never a default.**')" "yes"
+chk "start: 아키텍처는 입력이 아니라 도출값"             "$(cn_has "$SS" '**Derived**, not input')" "yes"
 chk "start: 첫 컨테이너로 --detect-arch 를 돌린다"        "$(cn_has "$SS" 'stage_map.py --detect-arch <bootloader_path>')" "yes"
-chk "start: unknown 은 정직한 답이고 기본값으로 대신하지 않는다" "$(cn_has "$SS" '**`unknown` 은 정직한 답이고 기본값으로 대신하지 않는다**')" "yes"
-chk "start: 기본값(arm64)으로 대신하지 않는다"            "$(cn_has "$SS" '기본값(arm64)으로 대신하지 않는다')" "yes"
-chk "start: 옛 'arch 는 넘기지 않는다' 서술이 없다"        "$(cn_has "$SS" '**`arch` 는 넘기지 않는다.**')" "no"
-chk "start: 옛 '두 해석으로 읽고' 서술이 없다 (컨테이너는 --detect-arch)" "$(cn_has "$SS" '두 해석으로 읽고')" "no"
-chk "start: 재개에서 사람이 arch 를 고치는 길 (INPUT.md 의 arch)" "$(cn_has "$SS" 'INPUT.md 의 `arch` 를 고치고')" "yes"
-chk "start: 하드웨어 해시 예외는 잠정"               "$(cn_has "$SS" '사용자가 아직 승인하지 않은 잠정 예외다')" "yes"
+chk "start: unknown 은 정직한 답이고 기본값으로 대신하지 않는다" "$(cn_has "$SS" '**`unknown` is an honest answer;')" "yes"
+chk "start: 기본값(arm64)으로 대신하지 않는다"            "$(cn_has "$SS" 'never replace it with the default arm64')" "yes"
+chk "start: 옛 'arch 는 넘기지 않는다' 서술이 없다"        "$(cn_flat_has "$SS" '**`arch` is not passed.**')" "no"
+chk "start: 옛 '두 해석으로 읽고' 서술이 없다 (컨테이너는 --detect-arch)" "$(cn_flat_has "$SS" 'two readings')" "no"
+chk "start: 재개에서 사람이 arch 를 고치는 길 (INPUT.md 의 arch)" "$(cn_has "$SS" 'edit `arch` in INPUT.md')" "yes"
+chk "start: 하드웨어 해시 예외는 잠정"               "$(cn_has "$SS" 'a provisional one the user has not yet approved')" "yes"
 # 코드가 그렇게 읽는다: 파이프라인은 arch 입력 'unknown' 을 도출로 보내고 has_super 는 args 에서만 읽는다
 chk "pipeline.js: arch 입력 unknown 은 도출 (start 의 서술과 맞는다)" "$(cn_has "$PJ" "archInput !== 'unknown'")" "yes"
 chk "pipeline.js: has_super 는 args.has_super === true 로만 읽는다" "$(cn_has "$PJ" 'const hasSuper = args?.has_super === true')" "yes"
 chk "pipeline.js: 분석가의 답 스키마에 has_super 가 없다 (start 가 되읽지 않는다고 적은 근거)" "$(awk '/^const ANALYST_SCHEMA/{f=1} f{print} f && /^}/{exit}' "$PJ" | grep -c 'has_super')" "0"
-chk "start: has_super 는 파이프라인이 되읽지 않는다고 적는다" "$(cn_has "$SS" '**`has_super` 는 파이프라인이 되읽지 않는다.**')" "yes"
+chk "start: has_super 는 파이프라인이 되읽지 않는다고 적는다" "$(cn_has "$SS" '**The pipeline does not read `has_super` back.**')" "yes"
 # INPUT.md 슬롯표: start 가 쓰는 슬롯과 출처, status · export 가 읽는 슬롯이 같다
 for sl in model build target bootloader_path has_super arch arch_basis bl_surface soc_family soc_family_evidence; do
     chk "start: INPUT.md 슬롯표에 $sl" "$(cn_has "$SS" "| \`$sl\` |")" "yes"
 done
-chk "start: 슬롯의 값마다 출처가 있고 없으면 unknown"      "$(cn_has "$SS" '값마다 출처가 있고, 출처가 없으면 `unknown`')" "yes"
-chk "start: 재개에서는 INPUT.md 값을 덮어쓰지 않는다"     "$(cn_has "$SS" '재개(이미 있는 워크스페이스)에서는')" "yes"
-chk "start: .active 를 쓴다"                              "$(cn_has "$SS" '`<WORKROOT>/.active` 에 지금 진행하는 워크스페이스 id')" "yes"
-chk "start: 커널 자산은 사용자에게 꺼내라고 하지 않는다 (파이프라인이 적재)" "$(cn_has "$SS" '사용자에게 그 스크립트를 부르라고 하지 않는다')" "yes"
-chk "start: 커맨드라인은 계획이 이름 붙인 파티션에"       "$(cn_has "$SS" '계획이 이름 붙인 파티션에 UART 조합을 기록')" "yes"
-chk "start: 옛 'PARAM 파티션에 UART 조합을 기록한다' 가 없다" "$(cn_has "$SS" '**PARAM 파티션에 UART 조합을 기록**한다')" "no"
-chk "start: 재개의 회차 번호 서술 (이어서 매긴다)"          "$(cn_has "$SS" '재개하면 회차 번호는 마지막 번호 다음부터 이어진다')" "yes"
+chk "start: 슬롯의 값마다 출처가 있고 없으면 unknown"      "$(cn_has "$SS" '**Every value has a source; no source → `unknown`.**')" "yes"
+chk "start: 재개에서는 INPUT.md 값을 덮어쓰지 않는다"     "$(cn_has "$SS" '**On resume never overwrite values**')" "yes"
+chk "start: .active 를 쓴다"                              "$(cn_has "$SS" 'Write the current workspace id (new or resumed) on one line to `<WORKROOT>/.active`')" "yes"
+chk "start: 커널 자산은 사용자에게 꺼내라고 하지 않는다 (파이프라인이 적재)" "$(cn_has "$SS" 'Never tell the user to run it')" "yes"
+chk "start: 커맨드라인은 계획이 이름 붙인 파티션에"       "$(cn_flat_has "$SS" 'writes the UART combination into the partition the plan names')" "yes"
+chk "start: 옛 'PARAM 파티션에 UART 조합을 기록한다' 가 없다" "$(cn_flat_has "$SS" 'writes the UART combination into the PARAM partition')" "no"
+chk "start: 재개의 회차 번호 서술 (이어서 매긴다)"          "$(cn_has "$SS" 'After resume, round numbers continue after the last number')" "yes"
 SU="$REPO/skills/status/SKILL.md"
 chk "status: 슬롯이 없으면 PROGRESS.md 머리말로 대신하고 표시한다" "$(cn_has "$SU" 'PROGRESS.md` 머리말의 `목표 등급` 으로 대신하고')" "yes"
 chk "status: .active 는 start 가 쓴다"                    "$(cn_has "$SU" '`start` 가 쓴다. 없으면 active 표시를 하지 않는다')" "yes"
@@ -285,8 +344,8 @@ chk "export: 키트가 REHOST_MEMDUMP_REGION 과 kernel_task_regex.txt 를 가�
 chk "make_export.sh 가 REHOST_MEMDUMP_REGION 을 내보낸다 (export 서술의 코드 쪽)" "$(cn_has "$S/make_export.sh" 'export REHOST_MEMDUMP_REGION=')" "yes"
 chk "make_export.sh 가 kernel_task_regex.txt 를 키트에 넣는다" "$(cn_has "$S/make_export.sh" 'kernel_task_regex.txt')" "yes"
 chk "export: 호출 예에 MACHINE=<INPUT machine name> 이 없다 (INPUT.md 에는 그 슬롯이 없다)" "$(cn_has "$EX" 'MACHINE=<INPUT machine name>')" "no"
-# smoke.sh 가 걸어 둔 조건 (start 에 '리셋 PC', pipeline.js 를 언급하는 스킬은 하나)
-chk "start: 실행 범위('리셋 PC')가 남아 있다" "$(cn_has "$SS" '리셋 PC')" "yes"
+# smoke.sh 가 걸어 둔 조건 (start 에 'reset PC', pipeline.js 를 언급하는 스킬은 하나)
+chk "start: 실행 범위('reset PC')가 남아 있다" "$(cn_has "$SS" 'reset PC')" "yes"
 chk "pipeline.js 를 부르는 스킬은 하나"       "$(grep -l 'pipeline.js' "$REPO"/skills/*/SKILL.md | wc -l | tr -d ' ')" "1"
 
 # =============================================================================
@@ -341,8 +400,9 @@ done
 chk "components: 새 fixer 서술 정정"          "$(cn_has "$CP" '**새 fixer 는 파일 하나와 등록 몇 줄이 아니다.**')" "yes"
 # onboarding: 정지 코드 표, 05 의 버전 하드코딩 제거
 O2="$REPO/docs/onboarding/02-unified-chain.md"
-chk "onboarding 02: BLOCKED_KO"               "$(cn_has "$O2" '`BLOCKED_KO`')" "yes"
-chk "onboarding 02: BLOCKED_BUILD"            "$(cn_has "$O2" '`BLOCKED_BUILD`')" "yes"
+chk "README 정지 표: BLOCKED_KO"              "$(cn_has "$RM" '| `BLOCKED_KO` |')" "yes"
+chk "README 정지 표: BLOCKED_BUILD"           "$(cn_has "$RM" '| `BLOCKED_BUILD` |')" "yes"
+chk "onboarding 02: 정지 코드 표를 README 와 중복해 두지 않는다" "$(grep -c '^| `BLOCKED_' "$O2")" "0"
 chk "onboarding 02: 옛 BLOCKED_ARCH 서술이 없다" "$(cn_has "$O2" '진입 스텁 시그니처 미정의')" "no"
 O5="$REPO/docs/onboarding/05-plugin-check.md"
 chk "onboarding 05: 버전이 하드코딩되어 있지 않다" "$(grep -cE '`[0-9]+\.[0-9]+\.[0-9]+`|V=[0-9]+\.[0-9]+\.[0-9]+' "$O5")" "0"
@@ -386,7 +446,7 @@ chk "CHANGELOG 0.28.0: 2차 작업 절" "$(printf '%s\n' "$C28" | grep -c '^### 
 chk "CHANGELOG 0.28.0: 'start 의 도출이 이 개정에 없다' 는 옛 서술이 없다" "$(printf '%s\n' "$C28" | grep -c '이 개정에 들어 있지 않다')" "0"
 chk "CHANGELOG 0.28.0: 전체 smoke 를 최종 점검에서 끝까지 돌렸다고 적고 옛 서술은 없다" "$(printf '%s\n' "$C28" | grep -c '전체 `tests/smoke.sh` 는 최종 점검에서 끝까지 돌렸다')/$(printf '%s\n' "$C28" | grep -c '2차 작업 뒤에 돌리지 않았다')" "1/0"
 chk "README: 전체 smoke 와 영역별 시험이 통과한다고 적고 옛 개수가 없다" "$(cn_has "$RM" '전체 `tests/smoke.sh` 와 영역별 시험')/$(cn_has "$RM" '2,557')" "yes/no"
-chk "CHANGELOG 항목 순서: 0.29.1 · 0.29.0 · 0.28.0 · 0.27.0 (0.29.1·0.29.0·0.28.0 미배포, 0.27.0 이 배포본)" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 1,4p | awk '{print $2}' | tr '\n' ' ')" "0.29.1 0.29.0 0.28.0 0.27.0 "
+chk "CHANGELOG 항목 순서: 0.29.2 · 0.29.1 · 0.29.0 · 0.28.0 · 0.27.0 (0.29.2·0.29.1·0.29.0·0.28.0 미배포, 0.27.0 이 배포본)" "$(grep -E '^## [0-9]+\.[0-9]+\.[0-9]+ ' "$REPO/CHANGELOG.md" | sed -n 1,5p | awk '{print $2}' | tr '\n' ' ')" "0.29.2 0.29.1 0.29.0 0.28.0 0.27.0 "
 
 chk "make_resume.py 에 진행 가이드 단계 필드가 없다" "$(grep -ciE 'runbook|진행 가이드' "$S/make_resume.py")" "0"
 chk "onboarding 03: 커맨드라인은 PARAM 파티션에 라는 옛 제목이 없다" "$(cn_has "$REPO/docs/onboarding/03-boot-medium.md" '### 커맨드라인은 PARAM 파티션에')" "no"
@@ -863,16 +923,16 @@ chk "어느 문서도 지운 bootchain-feasibility.md 로 링크하지 않는다
 chk "components.md: 지운 verify_byte_match.py 행이 없다" "$(cn_has "$CP" 'verify_byte_match')" "no"
 chk "verify_byte_match.py 는 저장소에 없다" "$([ -e "$S/verify_byte_match.py" ] && echo present || echo absent)" "absent"
 # 정본: 한 기기의 값을 일반 정의로 적지 않는다
-chk "정본 §3: kernel_entry 는 부트로더가 자기 점프 줄을 낸 것 (한 부트로더의 문자열이 아니다)" "$(cn_has "$CM" '**자기 커널 점프 줄**')/$(cn_has "$CM" 'Starting kernel')" "yes/no"
+chk "정본 §3: kernel_entry 는 부트로더가 자기 점프 줄을 낸 것 (한 부트로더의 문자열이 아니다)" "$(cn_has "$CM" '**its own kernel-jump line**')/$(cn_has "$CM" 'Starting kernel')" "yes/no"
 chk "정본: 한 벤더의 성분 이름(ldfw · tzsw · ACPM)이 없다" "$(grep -c -E 'ldfw|tzsw|ACPM' "$CM")" "0"
 chk "README · 온보딩 · start 스킬: kernel_entry 를 한 부트로더의 문자열로 적지 않는다" \
     "$(cat "$RM" "$REPO/docs/onboarding/01-rehosting-overview.md" "$REPO/docs/onboarding/02-unified-chain.md" "$REPO/skills/start/SKILL.md" | grep -c 'Starting kernel')" "0"
-chk "정본 §3: param 폴백은 --family exynos 일 때만이고 옛 서술이 없다" "$(cn_has "$CM" '**`build_lu.py` 에 `--family exynos`')/$(cn_has "$CM" '거기에 쓰되 그 이름은 추측이라')" "yes/no"
+chk "정본 §3: param 폴백은 --family exynos 일 때만이고 옛 서술이 없다" "$(cn_flat_has "$CM" '**only with `build_lu.py --family exynos`**')/$(cn_flat_has "$CM" 'writes there but that name is a guess')" "yes/no"
 chk "정본 §3: 표면 칸의 내장 배너가 없고 surface_not_credited 가 이유를 말한다" "$(cn_has "$CM" '`surface_not_credited`')" "yes"
-chk "정본 §3: 도출된 입력 계획이 없으면 인터럽트 패턴도 없다 (기본 연타 수 없음)" "$(cn_has "$CM" '기본 연타 수는 없다')" "yes"
-chk "정본 §10: BLOCKED_CARVE 는 false 일 때만, null 은 기록하고 계속" "$(cn_has "$CM" '는 carve 판정이 `false` 일 때만 선다')/$(cn_has "$CM" 'carve undetermined')" "yes/yes"
-chk "정본 §4: 공유 규칙은 FIXER_RULES 한 곳" "$(cn_has "$CM" '상수 `FIXER_RULES` 하나에 있고')" "yes"
-chk "정본 §4: 일반 fixer 의 변경도 check_change.sh 를 통과해야 센다" "$(cn_has "$CM" '그 변경도 `check_change.sh` 를 통과해야 센다')" "yes"
+chk "정본 §3: 도출된 입력 계획이 없으면 인터럽트 패턴도 없다 (기본 연타 수 없음)" "$(cn_has "$CM" 'no default repeat count')" "yes"
+chk "정본 §10: BLOCKED_CARVE 는 false 일 때만, null 은 기록하고 계속" "$(cn_has "$CM" 'only when the carve verdict is `false`')/$(cn_has "$CM" 'carve undetermined')" "yes/yes"
+chk "정본 §4: 공유 규칙은 FIXER_RULES 한 곳" "$(cn_has "$CM" 'in one constant `FIXER_RULES`')" "yes"
+chk "정본 §4: 일반 fixer 의 변경도 check_change.sh 를 통과해야 센다" "$(cn_has "$CM" 'must also pass `check_change.sh` to count')" "yes"
 chk "정본 §4 스크립트 표: build_lu.py 와 carve_disasm.py 가 --family 를 말한다" \
     "$(grep '^| `build_lu.py` |' "$CM" | grep -c -- '--family')/$(grep '^| `carve_disasm.py` |' "$CM" | grep -c -- '--family')" "1/1"
 chk "components.md: build_lu.py · carve_disasm.py · uart_harness.py 행이 새 동작을 말한다" \
@@ -884,19 +944,19 @@ chk "onboarding 02: 옛 '도출 실패 시 기본값을 쓰고' 가 없다" "$(c
 # MAX_HUNKS 검사만 건너뛴다. 나머지 검사는 전문가와 같다. 문서가 이 범위를 같은 말로 하고, 옛 "전문가와 같은 검문" 서술이 남지 않으며, 코드가 그대로다.
 O4="$REPO/docs/onboarding/04-loop-and-honesty.md"
 GS='소스 파일 하나 검사와 `MAX_HUNKS` 검사만 건너뛴다'
-chk "정본 §4: fixer-general 행이 한 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차라고 적는다" "$(cn_has "$CM" '하나의 일관된 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차에 처리한다')" "yes"
-chk "정본 §4: 범위는 CHANGE_SCOPE=general 이고 건너뛰는 것은 파일 · hunk 검사 둘뿐이다" "$(cn_flat_has "$CM" "\`CHANGE_SCOPE=general\` 을 주고, 그 범위에서 \`check_change.sh\` 는 **소스 파일 하나 검사와 \`MAX_HUNKS\` 검사만 건너뛴다.**")" "yes"
-chk "정본 §4: 나머지 검사(변경 없음 · 4항목 · 쓸 수 있는 기록 · 표 행 대응 · hash_engine 행)는 전문가와 똑같이 묶는다" "$(cn_flat_has "$CM" '나머지(변경 없음 · 우회 기록 4항목 · 쓸 수 있는 기록 · 패치 표 행 대응 · 표지 `F` 해시 우회의 `hash_engine` 행)는 전문가와 똑같이 묶는다')" "yes"
-chk "정본 §4: 한 메커니즘인지는 기계가 세지 못한다고 적는다 (프롬프트로만 집행)" "$(cn_flat_has "$CM" '그 변경이 정말 한 메커니즘인지는 기계가 세지 못하고')" "yes"
+chk "정본 §4: fixer-general 행이 한 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차라고 적는다" "$(cn_has "$CM" 'one coherent mechanism may span several places and files and is handled in one round')" "yes"
+chk "정본 §4: 범위는 CHANGE_SCOPE=general 이고 건너뛰는 것은 파일 · hunk 검사 둘뿐이다" "$(cn_flat_has "$CM" "gives \`CHANGE_SCOPE=general\` to \`fixer-general\` only; in that scope \`check_change.sh\` **skips only the single-source-file check and the \`MAX_HUNKS\` check.**")" "yes"
+chk "정본 §4: 나머지 검사(변경 없음 · 4항목 · 쓸 수 있는 기록 · 표 행 대응 · hash_engine 행)는 전문가와 똑같이 묶는다" "$(cn_flat_has "$CM" 'All other checks (no change · bypass record 4 fields · usable record · patch-table row correspondence · the `hash_engine` row for a mark `F` hash bypass) bind as for specialists')" "yes"
+chk "정본 §4: 한 메커니즘인지는 기계가 세지 못한다고 적는다 (프롬프트로만 집행)" "$(cn_flat_has "$CM" 'A machine cannot count whether the change is really one mechanism')" "yes"
 chk "정본 §4 스크립트 표: check_change.sh 행이 전문가의 한계와 CHANGE_SCOPE=general 을 말한다" "$(grep '^| `check_change.sh` |' "$CM" | grep -c 'CHANGE_SCOPE=general')/$(grep '^| `check_change.sh` |' "$CM" | grep -c 'MAX_HUNKS')" "1/1"
-chk "정본 §16: 일반 fixer 는 한 메커니즘이면 여러 곳 · 여러 파일에 걸쳐도 변경 1건이고 파일 · hunk 수는 전문가의 한계다" "$(cn_flat_has "$CM" '마지막 수단 `fixer-general` 은 **하나의 일관된 메커니즘**이 여러 곳 · 여러 파일에 걸쳐도 변경 1건이다')/$(cn_flat_has "$CM" '파일 수와 hunk 수는 전문가의 한계이고 이 fixer 에는 적용하지 않는다')" "yes/yes"
-chk "정본 §16: 전문가의 변경 1건은 소스 파일 하나 · MAX_HUNKS 이내다" "$(cn_flat_has "$CM" '전문가 fixer 의 변경 1건은 소스 파일 하나 · `MAX_HUNKS`(기본 3) hunk 이내이고')" "yes"
+chk "정본 §16: 일반 fixer 는 한 메커니즘이면 여러 곳 · 여러 파일에 걸쳐도 변경 1건이고 파일 · hunk 수는 전문가의 한계다" "$(cn_flat_has "$CM" 'The last resort `fixer-general` counts as one change when **one coherent mechanism** spans several places and files')/$(cn_flat_has "$CM" 'File and hunk counts are specialist limits and do not apply to this fixer')" "yes/yes"
+chk "정본 §16: 전문가의 변경 1건은 소스 파일 하나 · MAX_HUNKS 이내다" "$(cn_flat_has "$CM" "Specialist fixer's one change: one source file · within \`MAX_HUNKS\` (default 3) hunks")" "yes"
 chk "components.md: fixer-general 행 · 문단 · check_change.sh 행이 같은 범위를 말한다" "$(grep '^| `fixer-general` |' "$CP" | grep -c '하나의 일관된 메커니즘')/$(cn_flat_has "$CP" "$GS")/$(grep '^| `check_change.sh` |' "$CP" | grep -c 'CHANGE_SCOPE=general')" "1/yes/1"
 chk "onboarding 04: 일반 fixer 의 범위와 검문이 같은 것을 말한다" "$(cn_flat_has "$O4" '그에게만 `CHANGE_SCOPE=general` 을 주고, 그 범위에서 검문은 소스 파일 하나 검사와 `MAX_HUNKS`(기본 3) 검사만 건너뛴다')" "yes"
 chk "README: 회차당 변경 1건과 일반 fixer 의 범위" "$(cn_flat_has "$RM" '`CHANGE_SCOPE=general`: 파일 · hunk 검사만 건너뛰고 우회 기록 검사는 전문가와 같다')" "yes"
 chk "CHANGELOG 0.29.0: fixer-general 행이 사용자의 결정과 범위를 적는다" "$(printf '%s\n' "$C29" | tr '\n' ' ' | grep -cF -- "$GS")/$(printf '%s\n' "$C29" | grep -c '사용자의 결정, 2026-10-06')" "1/1"
 chk "옛 서술(일반 fixer 도 전문가와 같은 검문)이 어느 문서에도 남지 않았다" \
-    "$(cat "$CM" "$RM" "$CP" "$O4" | tr '\n' ' ' | tr -s ' ' | grep -o -e '그 변경도 전문가의 것과 같이 `check_change.sh`' -e '그 변경도 전문가와 같이 `check_change.sh`' -e '같은 검문(`check_change.sh`)을 통과해야 센다' | wc -l | tr -d ' ')" "0"
+    "$(cat "$CM" "$RM" "$CP" "$O4" | tr '\n' ' ' | tr -s ' ' | grep -o -e '그 변경도 전문가의 것과 같이 `check_change.sh`' -e '그 변경도 전문가와 같이 `check_change.sh`' -e '같은 검문(`check_change.sh`)을 통과해야 센다' -e 'same check (`check_change.sh`) to count' | wc -l | tr -d ' ')" "0"
 # 코드: 범위가 건너뛰는 것은 두 검사뿐이고 기록 검사는 범위를 보지 않는다. 파이프라인은 일반 fixer 에게만 범위를 준다
 chk "코드: check_change.sh 는 CHANGE_SCOPE=general 에서 파일 수 · hunk 수 검사만 건너뛴다" \
     "$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$changed_files" -gt 1 ]')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$total_hunks" -gt "$MAX_HUNKS" ]')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$bypass_ok"')/$(cn_has "$S/check_change.sh" '[ "$SCOPE" != general ] && [ "$LEDGER_ISSUES"')" "yes/yes/no/no"
@@ -921,6 +981,106 @@ chk "코드: fixer 맥락(fixerContext)은 Console · Summary · Full trace 를 
 chk "코드 표식: warning_family · is_full_note · surface_not_credited · FIXER_RULES · settleGeneral" \
     "$(cn_has "$S/build_lu.py" 'warning_family')/$(cn_has "$S/carve_disasm.py" 'is_full_note')/$(cn_has "$S/run_full.sh" 'surface_not_credited')/$(cn_has "$REPO/workflows/pipeline.js" 'const FIXER_RULES')/$(cn_has "$REPO/workflows/pipeline.js" 'async function settleGeneral')" \
     "yes/yes/yes/yes/yes"
+
+# =============================================================================
+hdr "canon 9. 한국어 계약 문자열: 정본 표 · 파서 · 에이전트 지시에 번역 없이 남아 있다"
+
+# 영어로 옮긴 파일(정본 · 스킬 · pipeline.js 의 프롬프트)이 늘어도 스크립트가 바이트 그대로 맞추는 한국어는 그대로여야 한다.
+# 문자열마다 세 층을 본다: ① 정본 언어 표(CLAUDE.md 의 `Matched by` 표) ② 그것을 읽는 파서 파일 ③ 에이전트에게 쓰라고 하는 지시
+# (장부 필드 · 메타 줄 · 빈 기록 표지만: FIXER_RULES 4 항과 agents/fixer-secureboot.md 의 문장 조각).
+# 번역하면 어느 한 층이 비고, 실패 메시지가 어느 층(과 어느 파일)이 비었는지 말한다.
+CL_OUT=$(cn_lit_scan)
+CL_N=$(printf '%s\n' "$CL_OUT" | grep -c .)
+CL_ROWS_N=$(printf '%s\n' "$CN_LIT_ROWS" | grep -c .)
+chk "계약 문자열: 표의 모든 줄이 검사됐다" "$CL_N" "$CL_ROWS_N"
+while IFS=$'\t' read -r lit res; do
+    [ -n "$lit" ] || continue
+    chk "계약 문자열 [$lit]: 정본 표 / 파서 / 에이전트 지시" "$res" "ok/ok/ok"
+done <<< "$CL_OUT"
+
+# 같은 문자열이 주석이 아니라 코드에 있고, 그 문자열을 인용하는 문서가 그대로 인용한다 (파일 | 고정 문자열).
+while IFS='|' read -r af_file af_str; do
+    [ -n "$af_file" ] || continue
+    chk "계약 문자열 코드·인용: $af_file 의 '$af_str'" "$(cn_has "$REPO/$af_file" "$af_str")" "yes"
+done <<'ANCHORS'
+scripts/check_change.sh|count_field '대상'
+scripts/check_change.sh|count_field '이유'
+scripts/check_change.sh|count_field '방법'
+scripts/check_change.sh|count_field '(알려진[[:space:]]*)?부작용'
+scripts/verify_gates.py|("대상", re.compile(
+scripts/verify_gates.py|("이유", re.compile(
+scripts/verify_gates.py|("방법", re.compile(
+scripts/verify_gates.py|(?:알려진\s*)?부작용
+scripts/verify_gates.py|_META_RE = re.compile(r"^[\s>\-*+]*\**\s*메타
+scripts/verify_gates.py|"종류": ("M"
+scripts/verify_gates.py|"표지": ("F"
+scripts/verify_gates.py|"출처": ("A"
+scripts/verify_gates.py|"도출": ("auto"
+scripts/verify_gates.py|(?:기록\s*없음)?
+scripts/verify_gates.py|"VERIFIED (출처 검증 통과) · 검증 우회 %d건 · verify_ok: reached_bypassed"
+scripts/verify_gates.py|"UNVERIFIED (출처 검증 실패) · 검증 우회 %d건"
+scripts/derived_facts.py|SECTION = "도출된 정지점"
+scripts/derived_facts.py|("시그니처", "signature", "name")
+scripts/static_rotate.py|HEADER_NAMES = ("시그니처", "signature", "name")
+skills/start/SKILL.md|VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed
+skills/start/SKILL.md|F2 (verify_ok 우회 N건)
+skills/start/SKILL.md|배너 미관측
+skills/start/SKILL.md|(기록 없음)
+skills/export/SKILL.md|F2 (verify_ok 우회 N건)
+skills/export/SKILL.md|`VERIFIED`(출처 검증 통과)
+skills/export/SKILL.md|[대상/이유/방법/부작용]
+CLAUDE.md|F2 (verify_ok 우회 N건)
+CLAUDE.md|- 메타: 종류=P; 표지=F,L; 출처=A; 도출=semi
+ANCHORS
+
+# 0.29.2 항목: 영어로 옮긴 범위 · 한국어로 둔 것 · 토큰 절감이 추정이라는 것 · 미배포 · 못 한 확인을 적는다 (숫자는 적지 않는다: 문장을 고치면 크기가 달라진다)
+C292=$(awk '/^## 0\.29\.2 /{f=1;next} /^## /{f=0} f' "$REPO/CHANGELOG.md")
+chk "CHANGELOG 0.29.2: 0.29.0 과 0.29.1 은 배포된 적이 없다고 적는다" "$(printf '%s\n' "$C292" | grep -c '0\.29\.0 과 0\.29\.1 은 배포된 적이 없고')" "1"
+chk "CHANGELOG 0.29.2: 한국어로 둔 것(status · 출력 · 계약 문자열)과 이유를 적는다" "$(printf '%s\n' "$C292" | grep -c '^- \*\*한국어로 둔 것\*\*')/$(printf '%s\n' "$C292" | grep -c '\*\*계약 문자열\*\*')/$(printf '%s\n' "$C292" | grep -c 'skills/status/SKILL.md')" "1/1/1"
+chk "CHANGELOG 0.29.2: 토큰 절감은 추정이고 측정하지 않았다고 적는다" "$(printf '%s\n' "$C292" | grep -c '^### 토큰 절감은 추정이다 (측정하지 않았다)')/$(printf '%s\n' "$C292" | grep -c '토큰 수는 재지 않았다')" "1/1"
+chk "CHANGELOG 0.29.2: 스크립트의 동작이 바뀌지 않았다고 적고 에이전트 선택의 효과는 측정하지 않았다고 적는다" "$(printf '%s\n' "$C292" | grep -c '스크립트는 바꾸지 않았고')/$(printf '%s\n' "$C292" | grep -c '그 효과는 측정하지 않았다')" "1/1"
+chk "CHANGELOG 0.29.2: 확인하지 못한 것 절 (의미 보존의 독립 대조 · 전체 smoke)" "$(printf '%s\n' "$C292" | grep -c '^### 확인하지 못한 것')/$(printf '%s\n' "$C292" | grep -c '독립 대조')/$(printf '%s\n' "$C292" | grep -c '전체 `tests/smoke.sh` 는 영어 번역 직후에는 돌리지 않았고')" "1/1/1"
+
+# 시험의 시험: 파서의 '부작용' · pipeline.js 의 '배너 미관측' · 정본 표의 '주소 창' 을 번역한 사본을 이 검사가 잡는가.
+# 잡는 것은 그 셋뿐이고 다른 줄은 영향받지 않는다 (잡지 못하면 위 검사는 아무것도 지키지 못한다).
+mkdir -p "$CN/lit_mut/scripts" "$CN/lit_mut/workflows"
+cn_lit_swap() {   # <원본> <사본> <찾을 것> <바꿀 것> [<찾을 것> <바꿀 것> ...]
+    python3 -c 'import sys
+t=open(sys.argv[1],encoding="utf-8").read()
+for i in range(3,len(sys.argv)-1,2):
+    assert sys.argv[i] in t, sys.argv[i]
+    t=t.replace(sys.argv[i],sys.argv[i+1])
+sys.stdout.write(t)' "$@" > "$2.new" && mv "$2.new" "$2"
+}
+cn_lit_swap "$S/verify_gates.py" "$CN/lit_mut/scripts/verify_gates.py" '부작용' 'side_effect'
+cn_lit_swap "$REPO/workflows/pipeline.js" "$CN/lit_mut/workflows/pipeline.js" '배너 미관측' 'banner not observed'
+cn_lit_swap "$REPO/CLAUDE.md" "$CN/lit_mut/CLAUDE.md" '`주소 창`' '`address window`'
+# 이미 깨진 줄은 세지 않는다: 변조 사본에서 새로 걸린 줄만 본다 (진짜 깨짐은 위 검사가 이름을 대고 알린다)
+CL_BASE=$(printf '%s\n' "$CL_OUT" | awk -F'\t' '$2 != "ok/ok/ok" {printf "%s;", $1}')
+cn_lit_newflags() {   # CN_OVERLAY 가 가리키는 변조 사본에서 새로 걸린 줄의 표 문자열을 ";" 로 이어 낸다
+    cn_lit_scan | awk -F'\t' -v base="$CL_BASE" 'BEGIN{n=split(base,b,";"); for(i=1;i<=n;i++) bad[b[i]]=1} $2 != "ok/ok/ok" && !($1 in bad) {printf "%s;", $1}'
+}
+CL_FLAG=$(CN_OVERLAY="$CN/lit_mut" cn_lit_newflags)
+chk "계약 문자열 검사가 변조(부작용 · 배너 미관측 · 주소 창)를 정확히 그 셋으로 잡는다" "$CL_FLAG" "부작용;주소 창;배너 미관측;"
+
+# 에이전트 층의 시험: FIXER_RULES 4 항의 장부 필드 문장 · 빈 기록 표지 문장(pipeline.js)과 메타 줄 예(agents/fixer-secureboot.md)를
+# 영어로 바꾼 사본. 이 낱말들은 pipeline.js 에 흔해 낱말 하나만 찾으면 통과하므로, 문장 조각에 고정했는지를 본다.
+# 파일마다 한 군데씩만 바꾸므로 pipeline.js 의 조각 둘과 fixer-secureboot.md 의 조각 하나가 각각 따로 요구되는지도 드러난다.
+mkdir -p "$CN/lit_mut_ag/workflows" "$CN/lit_mut_ag/agents"
+cn_lit_swap "$REPO/workflows/pipeline.js" "$CN/lit_mut_ag/workflows/pipeline.js" '`대상 / 이유 / 방법 / 부작용`' '`target / reason / method / side effect`' 'never `(기록 없음)`' 'never `(no record)`'
+cn_lit_swap "$REPO/agents/fixer-secureboot.md" "$CN/lit_mut_ag/agents/fixer-secureboot.md" '- 메타: 종류=P; 표지=F; 출처=A; 도출=semi' '- meta: kind=P; mark=F; source=A; derivation=semi'
+CL_FLAG=$(CN_OVERLAY="$CN/lit_mut_ag" cn_lit_newflags)
+chk "계약 문자열 검사가 에이전트 층의 번역(장부 필드 · 메타 줄 · 빈 기록 표지)을 흔한 낱말까지 정확히 잡는다" "$CL_FLAG" "대상;이유;방법;부작용;메타;종류;표지;출처;도출;(기록 없음);"
+
+# 사람이 읽는 스킬은 한국어로 둔다: status 는 일부러 영어로 옮기지 않았다 (한글이 비공백 글자의 20% 를 넘고 0 이 아니다)
+ST_H=$(python3 -c 'import re,sys;t=re.sub(r"\s","",open(sys.argv[1],encoding="utf-8").read());h=len(re.findall(r"[가-힣]",t));print("%d/%d" % (h, int(1000*h/max(len(t),1))))' "$REPO/skills/status/SKILL.md")
+chk "status 스킬은 한국어로 남아 있다 (한글 글자 수 > 0, 비공백 글자의 20% 초과)" "$(awk -F/ '$1>0 && $2>200 {print "yes"; exit} {print "no"}' <<< "$ST_H")" "yes"
+# 영어로 쓴 지시가 에이전트의 출력까지 영어로 바꾸지 않게 하는 한 문장이 사용자에게 말하는 파일마다 있다
+LANG_N=0
+for f in CLAUDE.md skills/start/SKILL.md skills/init/SKILL.md skills/export/SKILL.md workflows/pipeline.js; do
+    [ "$(cn_has "$REPO/$f" 'All text addressed to the user (progress, reports, questions, summaries, documents)')" = yes ] && LANG_N=$((LANG_N+1))
+done
+chk "한국어 출력 문장이 정본 · 스킬 셋 · pipeline.js 에 모두 있다" "$LANG_N" "5"
 
     rm -rf "$CN"
 }

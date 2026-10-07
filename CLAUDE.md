@@ -1,808 +1,793 @@
-# sboot-rehost — 항상 로드되는 컨텍스트
+# sboot-rehost - always-loaded context
 
-QEMU 위에서 모바일 기기 펌웨어를 **원본 바이너리 그대로** 실행시키는 플러그인이다.
-이 파일의 규칙이 모든 회차·도출·검증에 적용된다.
+Plugin that runs mobile-device firmware on QEMU **as the original binaries**.
+These rules apply to every round, derivation and verification.
 
----
+## Language
 
-## 1. 무엇을 하는가
+LLM-read files are concise English: this file, skills except `status`, `agents/`, `knowledge/`, prompts in `workflows/pipeline.js`.
+Human-read text is Korean: reports, progress, documents agents write, README, CHANGELOG, the `status` skill.
+All text addressed to the user (progress, reports, questions, summaries, documents) is natural, formal Korean. Do not coin terms: use 정지점, 회차, 우회, 마일스톤, 도출; keep standard English terms such as fastboot, UART, MemoryRegion untranslated.
+Report templates and sample output shown to the user stay Korean verbatim.
+Scripts, verifier and tests match the Korean literals below byte for byte. Never translate or reword them.
 
-부트로더 컨테이너를 **한 번 적재**하고, 첫 스테이지부터 커널이 rootfs 를 마운트할 때까지
-**하나의 연속 실행**으로 간다. 다음 단계 적재는 펌웨어 자신의 코드가 수행한다.
-
-```
-컨테이너 적재 → stage0 → stage1 → … → 부트로더 → 커널 → rootfs
-                  ↑                        │
-            리셋 PC (도출값)          부트로더가 매체에서 커널을 읽어 적재
-```
-
-**QEMU 에 `-kernel Image` · `-dtb` · `-initrd` 를 주지 않는다.** 커널을 직접 넘기면 부트
-과정을 건너뛴 것이 되어, 커널 이미지만 실행하는 기존 연구와 구별되지 않는다.
-
-실행 불가한 스테이지(암호화 또는 패키지에 없음)는 **다음 실행 가능 스테이지로 진입을
-재지정**해 건너뛰고, 건너뛴 사실을 우회 기록에 남긴다.
-
----
-
-## 2. 용어
-
-| 용어 | 뜻 |
+| Korean literals that scripts and tests match | Matched by |
 |---|---|
-| **스테이지** | 부트 체인의 한 단계 (BL1 · BL2 · 부트로더 …). 개수와 이름은 `stage_map.json` 도출값 |
-| **회차** | 실행 1회 + 분석 + 변경 1건. `run N` |
-| **정지점** | 실행이 더 나아가지 못하는 지점과 그 원인 |
-| **실행 지문** | 정지점의 식별자. 최초 예외의 ESR/FAR/ELR, 마일스톤, 콘솔 고유 줄 수, 예외 수 자릿수 |
-| **목표 단계** | 도달 목표의 순서 목록 (예: `bl1_entry → bl2_entry → shell → …`) |
-| **우회** | 실기와 다르게 만든 부분. 전부 기록 대상 |
-| **계층** | 회차로 고칠 수 있는 것(loop)과 머신 생성 전제(build)의 구분 |
-| **계열** | SoC 제품군 (exynos · mediatek …). `start` 가 펌웨어에서 판별하고, 계열별 자료 묶음(프로필 · 진행 가이드 · 지식표)을 고른다. 자료에 값은 없다 |
-| **칸 상태** | 목표 칸의 도달 서술. `reached` · `reached_bypassed` · `not_reached` |
-| **검증 우회** | 펌웨어의 검증 결과를 바꾸는 우회 (표지 F). 그 칸을 `reached_bypassed` 로 만든다 |
+| `대상` · `이유` · `방법` · `부작용` · `알려진 부작용` (bypass-ledger fields), `메타` (meta line) | `check_change.sh`, `verify_gates.py`, `verify.py`, `revert_change.sh` |
+| `종류` · `표지` · `출처` · `도출` · `근거` (meta-line keys) | `verify_gates.py` (called by `check_change.sh`) |
+| `(기록 없음)` (empty-record marker) | `check_change.sh`, `verify_gates.py`, `verify.py`, `pipeline.js` |
+| `## 도출된 정지점` (heading), `시그니처` (header cell) | `derived_facts.py`, `static_rotate.py`, `pipeline.js` |
+| `미확정` (underived-cell marker) | `verify_gates.py`, `stage_map.py`, `pipeline.js` |
+| `주소 창` (address-window table) | `verify_gates.py`, `static_rotate.py`, `verify.py`, `pipeline.js` |
+| `VERIFIED (출처 검증 통과)` · `검증 우회 N건` · `verify_ok: reached_bypassed` (verdict phrase; failing form `UNVERIFIED (출처 검증 실패)`) | `verify_gates.py`, `verify.py`, `pipeline.js` |
+| `F2 (verify_ok 우회 N건)` (grade label) | `pipeline.js` |
+| `배너 미관측` (fallback-token note) | `pipeline.js` |
 
 ---
 
-## 3. 목표 단계와 등급
+## 1. What it does
 
-목표 단계는 **고정하지 않는다.** `stage_map.json` 이 실행 가능한 스테이지를 세고, 그만큼
-칸이 만들어진 뒤 공통 후단이 붙는다. 스테이지 수가 펌웨어마다 다르기 때문이다.
+Load the bootloader container **once**; run from the first stage until the kernel mounts rootfs as **one continuous
+run**. Firmware code itself loads each later stage.
 
 ```
-stage_entry × N  →  [<표면>]  →  medium_up  →  partitions  →  verify_ok
+load container → stage0 → stage1 → … → bootloader → kernel → rootfs
+                   ↑                        │
+             reset PC (derived)      bootloader reads the kernel from the medium and loads it
+```
+
+**Never pass `-kernel Image`, `-dtb` or `-initrd` to QEMU**: that skips the boot, indistinguishable from prior work
+that runs only a kernel image.
+
+A stage that cannot run (encrypted or absent from the package) is skipped by **re-pointing entry to the next runnable
+stage**; record the skip in the bypass record.
+
+---
+
+## 2. Terms
+
+| Term | Meaning |
+|---|---|
+| **Stage** | One boot-chain step (BL1 · BL2 · bootloader …); count and names derived into `stage_map.json` |
+| **Round** | 1 run + analysis + 1 change (`run N`) |
+| **Stop point** | Where the run cannot advance, and why |
+| **Run fingerprint** | Stop-point identifier: first exception's ESR/FAR/ELR, milestone, distinct console line count, exception-count magnitude |
+| **Goal ladder** | Ordered goals (e.g. `bl1_entry → bl2_entry → shell → …`) |
+| **Bypass** | Anything made different from real hardware; all recorded |
+| **Layer** | What a round can fix (loop) vs. a machine-generation premise (build) |
+| **Family** | SoC product line (exynos · mediatek …). `start` detects it and picks the family kit (profile · runbook · knowledge table); the kit holds no values |
+| **Rung status** | `reached` · `reached_bypassed` · `not_reached` |
+| **Verification bypass** | Bypass (mark F) that changes the firmware's verification result; makes that rung `reached_bypassed` |
+
+---
+
+## 3. Goal ladder and grades
+
+The goal ladder is **not fixed**: `stage_map.json` counts runnable stages, one rung each, then the common tail (stage
+count varies per firmware).
+
+```
+stage_entry × N  →  [<surface>]  →  medium_up  →  partitions  →  verify_ok
                  →  kernel_entry  →  kernel_alive  →  userspace  →  rootfs
 ```
 
-`[<표면>]` 은 **선택 칸**이다 (아래 「표면」).
+`[<surface>]` is an **optional rung** (see "Surface").
 
-| 등급 | 범위 | 뜻 |
+| Grade | Scope | Meaning |
 |---|---|---|
-| **F1** | 스테이지 진입 전부 + 표면 (있으면) | 부트로더 체인이 실제로 동작 |
-| **F2** | F1 + `medium_up` · `partitions` · `verify_ok` · `kernel_entry` · **`kernel_alive`** | 커널이 실제로 실행 |
-| **F3** | F2 + `userspace` · `partitions_up` (+ `super_mounted`) | rootfs 마운트까지 완주 |
+| **F1** | all stage entries + surface (if any) | bootloader chain runs |
+| **F2** | F1 + `medium_up` · `partitions` · `verify_ok` · `kernel_entry` · **`kernel_alive`** | kernel runs |
+| **F3** | F2 + `userspace` · `partitions_up` (+ `super_mounted`) | completes through rootfs mount |
 
-- 각 칸의 관측 문자열은 static-analyzer 가 도출해 `milestone_tokens.txt` 에 기록한다.
-  벤더 문자열을 코드에 직접 넣지 않는다. 형식은 `<칸><TAB><토큰>[<TAB><채널>]` 이고 채널은
-  `uart`(기본) 또는 `memdump` 다. 두 열짜리 옛 파일은 그대로 읽는다.
-- `super.img` 가 없는 펌웨어는 `super_mounted` 를 목표에 넣지 않는다 (`has_super`).
-- **`kernel_entry` 와 `kernel_alive` 는 다르다.** 앞은 부트로더가 **자기 커널 점프 줄**(부트로더마다
-  다른 도출값이고 `milestone_tokens.txt` 의 `kernel_entry` 토큰이다)을 찍은 것이고, 뒤는
-  **커널만 낼 수 있는 줄이 어느 관측 채널에서든 확인된 것**이다.
-  점프 선언만으로 도달로 세면, 커널이 실행되지 않은 실행을 완주로 보고하게 된다.
-  - 우선순위: ① 커널 배너(`Linux version`) ② 대체 토큰(예: 커널 메모리 해제 메시지).
-    대체 토큰으로 판정하면 기록에 **"배너 미관측"** 을 남긴다.
-  - `uart` 채널은 토큰 문자열 일치로 판정한다. **`memdump` 채널은 문자열 하나로 판정하지
-    않는다** — 커널 시각과 태스크 접두가 붙은 줄이 둘 이상 있어야 한다 (규칙 6).
-- **커널이 조용하면 커맨드라인부터 본다.** 부트로더가 `console=ram` 을 고르면 커널이
-  완벽히 떠도 시리얼에 한 줄도 안 나온다. 침묵은 실패의 증거가 아니다.
-  static-analyzer 가 `cmdline_plan.json` 에 후보를 도출하고 `build_lu.py` 가 **계획이
-  이름 붙인 파티션**(`partition`, 또는 `source` 가 파티션 이름 하나일 때 그 이름, 또는 매니페스트의
-  `cmdline_partition`)에 UART 조합을 기록한다 — 부트로더 자신의 경로이므로 우회가 아니다.
-  커맨드라인이 파티션에서 오지 않으면 쓰지 않고 `warning_cmdline` 으로 알린다. 계획이 파티션을
-  말하지 않을 때 `param` 이라는 파티션이 있으면 거기에 쓰는 폴백은 **`build_lu.py` 에 `--family exynos`
-  가 주어졌을 때만** 있다. 그 이름은 추측이라 `warning_cmdline_target` 으로 알린다. 다른 계열에는 그 폴백도
-  벤더 기본 파티션 이름도 없다. 파이프라인은 항상 `--family` 를 넘기고, 생략한 호출은 예전 동작(Exynos 기본값)이며
-  결과의 `warning_family` 가 그렇게 알린다.
-  커맨드라인이 UART 를 요청하는데도 침묵하는 경우가 관측됐다 (MediaTek 한 기기, 원인
-  **미확인**). 그때는 UART 가 아니라 `memdump` 채널로 판정한다.
-- **F1 은 매체 모델 없이 도달 가능하다.** 첫 스테이지는 이전 단계가 남긴 함수 포인터로
-  블록을 읽으므로, 스토리지 모델이 없어도 진행된다. F1 을 확정한 뒤 F2 로 간다.
+- static-analyzer derives each rung's observed string into `milestone_tokens.txt` (no vendor strings in code):
+  `<rung><TAB><token>[<TAB><channel>]`, channel `uart` (default) or `memdump`; old two-column files still read.
+- No `super.img`: omit `super_mounted` (`has_super`).
+- **`kernel_entry` is not `kernel_alive`.** `kernel_entry`: bootloader printed **its own kernel-jump line** (derived per
+  bootloader: the `kernel_entry` token). `kernel_alive`: a **line only the kernel can emit is confirmed on any
+  observation channel**. Counting the jump alone reports a run complete though the kernel never ran.
+  - Priority: ① kernel banner (`Linux version`) ② fallback token (e.g. kernel memory-free message); a fallback token
+    records **"배너 미관측"**.
+  - `uart`: token string match. **`memdump` is never judged by one string**: needs 2+ lines with kernel timestamp and
+    task prefix (rule 6).
+- **Quiet kernel: check the command line first.** Bootloader picks `console=ram` → a booted kernel prints nothing on
+  serial; silence is not failure. static-analyzer derives candidates into `cmdline_plan.json`; `build_lu.py` writes the
+  UART combination into the **partition the plan names** (`partition`; the name if `source` is one partition name; or
+  manifest `cmdline_partition`): the bootloader's own path, not a bypass. Command line not from a partition: nothing
+  written, `warning_cmdline`. No named partition: the fallback of writing to an existing partition `param` exists **only
+  with `build_lu.py --family exynos`** (name is a guess: `warning_cmdline_target`); other families have no such fallback or
+  vendor default name. Pipeline always passes `--family`; omitting it = old behavior (Exynos default) +
+  `warning_family`.
+  Observed once: UART requested yet silent (one MediaTek device, cause **unconfirmed**) → judge by `memdump`.
+- **F1 needs no medium model**: first stage reads blocks via a function pointer an earlier stage left. Confirm F1, then
+  F2.
 
-### 표면
+### Surface
 
-부트로더의 인터랙티브 표면은 UART 셸 또는 fastboot/USB 이며, **도출값**이다.
-명령 테이블이 바이너리에 있어도 디스패처가 참조하지 않으면 도달 불가다.
+Bootloader interactive surface (UART shell or fastboot/USB) is a **derived value**. A command table in the binary is
+unreachable if the dispatcher never references it.
 
-**표면 칸은 선택이다.** 도출값이 `none` 이면 사다리에서 빼고 `autoboot` 로 기록한다 —
-입력 없이 커널까지 가는 부트로더가 있다. `BLOCKED_NO_INPUT_PATH` 는 정적 도출에서 서지
-않고, **회차가 입력을 기다리며 멈춘 것이 관측됐는데 입력 경로가 없을 때만** 선다 (§10).
+**The surface rung is optional.** Derived `none` → drop it from the ladder, record `autoboot` (some bootloaders reach
+the kernel without input). `BLOCKED_NO_INPUT_PATH` is not raised statically: **only when a round was observed stopped
+waiting for input and no input path exists** (§10).
 
-**표면 칸의 관측 문자열과 인터럽트 패턴도 도출값이다.** shell 표면인데 `milestone_tokens.txt` 가 없거나 비어 있으면
-어떤 배너도 그 칸을 정하지 않는다. 도달로 세지 않고 `fingerprint.json` 의 `surface_not_credited` 가 이유를 말한다
-(`run_full.sh` 에 내장 배너가 없다). 도출된 `input_plan.json`(`bytes` 와 `count` 가 둘 다 있는 것)이 없으면
-`uart_harness.py` 는 인터럽트 패턴을 보내지 않고 `source: "absent"` 로 기록한다 — 기본 연타 수는 없다.
+**The surface rung's observed string and interrupt pattern are also derived.** Shell surface with missing or empty
+`milestone_tokens.txt`: no banner decides the rung, not counted as reached, `surface_not_credited` in `fingerprint.json`
+gives the reason (`run_full.sh` has no built-in banner). No derived `input_plan.json` (both `bytes` and `count`):
+`uart_harness.py` sends no interrupt pattern, records `source: "absent"`; there is no default repeat count.
 
-### 칸 상태와 도달 서술
+### Rung status and reached statements
 
-| 칸 상태 | 뜻 |
+| Rung status | Meaning |
 |---|---|
-| `reached` | 실행 증거로 관측했다 |
-| `reached_bypassed` | 관측했으나 그 칸의 판정이 **검증 우회**(§7, §11)에 걸려 있다 |
-| `not_reached` | 관측하지 못했다. 관측하지 않은 칸을 도달로 채우지 않는다 |
+| `reached` | observed as execution evidence |
+| `reached_bypassed` | observed, but the rung's verdict depends on a **verification bypass** (§7, §11) |
+| `not_reached` | not observed; never fill an unobserved rung as reached |
 
-- 등급 보고는 칸 상태를 그대로 쓴다. `verify_ok` 가 `reached_bypassed` 이면 "F2 도달"이
-  아니라 **"F2 (verify_ok 우회 N건)"** 으로 쓴다. 등급을 낮추는 것이 아니라 도달 서술을
-  정직하게 바꾸는 것이다.
-- `reached_goals` 는 **관측한 칸만** 담는다. 높은 칸에 도달했다는 이유로 낮은 칸을 도달로
-  채우지 않는다 (규칙 5).
-- F3 이후(서비스 기동, `sys.boot_completed`)는 정의하지 않는다.
+- Grade reports use rung status as is: `verify_ok` `reached_bypassed` → **"F2 (verify_ok 우회 N건)"**, not "F2 도달".
+  The grade does not drop; the reach is stated honestly.
+- `reached_goals` holds **observed rungs only**; never fill a lower rung because a higher one was reached (rule 5).
+- Beyond F3 (service start, `sys.boot_completed`) is undefined.
 
-### 관측 채널
+### Observation channels
 
-| 채널 | 내용 | 게스트 증거 |
+| Channel | Content | Guest evidence |
 |---|---|---|
-| `uart` | 게스트 UART TX (`07_logs/console_N.txt`) | **예** |
-| `memdump` | 게스트 RAM 의 커널 로그 링(pstore 등)을 호스트가 읽어 복원한 `07_logs/kernel_N.log` | **예** — 호스트가 읽은 것이고 머신이 쓰지 않아야 한다 |
-| `host` | 머신의 `info_report` 등 QEMU 호스트 진단 (`07_logs/host_N.txt`). 회차가 호스트 줄을 냈으면 계획과 무관하게 항상 쓴다 | **아니오** — 우리가 낸 것이다 |
-| `trace` | `-d` 트레이스 필터 결과 (스테이지 진입 PC 확인용) | 진입 PC 확인에만 |
+| `uart` | guest UART TX (`07_logs/console_N.txt`) | **yes** |
+| `memdump` | guest-RAM kernel log ring (pstore etc.) read by the host, rebuilt as `07_logs/kernel_N.log` | **yes**: host read it; machine must not write it |
+| `host` | machine's `info_report` and other QEMU host diagnostics (`07_logs/host_N.txt`). Always used when the round emitted host lines, regardless of plan | **no**: we emitted it |
+| `trace` | `-d` trace filter result (stage entry PCs) | entry PC confirmation only |
 
-- **게스트 콘솔 = `uart` + `memdump`.** 호스트 줄이 섞이면 우회 설명 문자열이 머신 소스와
-  일치해 소스 negative 가 거짓 적발을 낸다.
-- `memdump` 채널은 `memdump_plan.json`(영역 위치·크기)이 있을 때만 켜진다. 위치는 부트로더
-  로그의 예약 메모리 표나 커널 커맨드라인에서 **도출**하고 근거를 `STATIC.md` 에 적는다.
-  없으면 채널은 꺼져 있고 동작은 이전과 같다. 계획은 선택 키 `reset_patterns` ·
-  `reset_window_s`(게스트 리셋 신호용)도 가질 수 있다. 필수 키는 영역의 위치와 크기이고, 링 용량
-  (`console_size`)을 어느 출처도 주지 않으면 0 으로 두며 그때 스캔은 영역 전체를 링으로 가정한다.
-- 계획이 쓸 수 있으면 `run_full.sh` 는 같은 영역을 QEMU 프로세스의 `REHOST_MEMDUMP_REGION=<base>:<size>`
-  (16진, `0x` 접두)로 내보낸다. 머신이 호스트가 읽는 영역에 쓰지 않게 하는 쓰기 보호다. 계획이 없거나 쓸 수
-  없으면 이 변수는 **설정하지 않고** 호출자의 환경에 남은 값도 지운다.
-- 커널 줄의 태스크 접두(`[pid:comm]`)는 한 커널로만 확인했다. 다른 형식이면 static-analyzer 가 작업 폴더에
-  `kernel_task_regex.txt` 를 쓰고(첫 비어 있지 않은 줄이 정규식 하나), `run_full.sh` 가 읽어 스캔에 넘긴다.
-  환경변수 `KERNEL_TASK_REGEX` 를 명시하면 그것이 이긴다. 올바른 정규식이 아니면 알리고 기본 형식으로
-  판정한다.
-- 회차의 `observation.json` 은 `kernel_log` 와 `host_log`(각각 `07_logs/kernel_N.log`,
-  `07_logs/host_N.txt` 의 경로)를 싣고, 파일이 없으면 `null` 이다. 호스트 줄은 채널이 꺼져 있고 줄도 없었던
-  회차에만 파일이 없다 (채널이 켜져 있으면 줄이 없어도 빈 파일이 남는다). 없는 경로를 추측해 채우지 않는다.
-- 침묵한 정지와 **점프 직후 게스트 리셋**은 다르다. 호스트 줄의 리셋·워치독 접근이 점프
-  직후에 관측되면 `guest_reset_signal` 이 선다 (정지점 이름 후보 `guest_reset_after_jump`,
-  원인은 미확인 가설).
+- **Guest console = `uart` + `memdump`.** Mixed-in host lines make bypass-description strings match machine source and
+  trigger a false source-negative accusation.
+- `memdump` is on only with `memdump_plan.json` (region location and size). Derive the location from the bootloader
+  log's reserved-memory table or the kernel command line; basis in `STATIC.md`. No plan: channel off. Optional keys
+  `reset_patterns`, `reset_window_s` (guest reset signal). No source for ring capacity (`console_size`) → 0, scan treats
+  the whole region as the ring.
+- Usable plan: `run_full.sh` exports the region to QEMU as `REHOST_MEMDUMP_REGION=<base>:<size>` (hex, `0x` prefix), a
+  write protection so the machine does not write into the host-read region. No plan, or an unusable one: variable
+  **not set**, and a value left in the caller's environment is also cleared.
+- Task prefix (`[pid:comm]`) confirmed on one kernel only. Another format: static-analyzer writes
+  `kernel_task_regex.txt` in the workdir (first non-empty line = one regex); `run_full.sh` passes it to the scan. Env
+  var `KERNEL_TASK_REGEX` wins. Invalid regex: reported, default used.
+- `observation.json` carries `kernel_log` and `host_log` (paths of `07_logs/kernel_N.log` and `07_logs/host_N.txt`),
+  `null` if absent. Host file absent only when the channel was off and no lines appeared (channel on: empty file
+  remains). Never guess a path.
+- A silent stop differs from a **guest reset right after the jump**: host-line reset or watchdog access seen right
+  after the jump raises `guest_reset_signal` (candidate stop point `guest_reset_after_jump`; cause an unconfirmed
+  hypothesis).
 
-### 계열과 자료 묶음
+### Families and kits
 
-계열은 **`start` 가 펌웨어를 받은 시점에** 컨테이너 매직·이미지 이름·패키지 구성품으로
-판별한다. `init` 은 펌웨어를 모르므로 판별하지 않는다. 판별은 탐색 힌트와 자료를 고르는
-것이고, **스테이지별 아키텍처(`arch`)는 판별이 아니라 도출**이다.
+`start` detects the family **when it receives the firmware** (container magic, image names, package parts). `init`
+does not know the firmware, so it does not detect. Detection picks search hints and the kit; **per-stage `arch` is
+derived, not detected.**
 
-| 자료 | 위치 |
+| Kit | Location |
 |---|---|
-| 프로필 (어디를 볼지) | `profiles/<계열>.yaml` |
-| 진행 가이드 (지금 어느 단계이고 다음은 무엇인가) | `knowledge/runbook_<계열>.md` |
-| 계열 지식표 (정지점 → 원인 → 처방) | `knowledge/faults_<계열>.md` |
-| 참조 예제 (**값 차용 금지**) | `examples/<기기>/` |
+| Profile (where to look) | `profiles/<family>.yaml` |
+| Runbook (current step, next step) | `knowledge/runbook_<family>.md` |
+| Family knowledge table (stop point → cause → remedy) | `knowledge/faults_<family>.md` |
+| Reference example (**never borrow values**) | `examples/<device>/` |
 
-- 프로필의 평면 키 `knowledge:` · `runbook:` 이 계열 자료를 가리킨다. `scripts/family_kit.py`
-  가 정규식으로 읽고, 파이프라인은 그것으로만 읽어 분류기 · fixer · static-analyzer ·
-  supervisor 위임 프롬프트에 `Family knowledge:` · `Runbook:` 줄을 넣는다.
-- 판별 결과와 **근거**는 `INPUT.md` · `STATIC.md` 에 적고 `journal.sh decision` 으로 남긴다.
-  근거가 없으면 `generic` 이다.
-- **계열 자료에는 값(주소 · 오프셋 · 레지스터 값 · 우회 번호)이 없다.** 값은 항상 대상
-  펌웨어에서 도출해 워크스페이스에만 둔다 (규칙 3). 예로 든 값은 차용하지 않는다.
-- MediaTek 자료는 **SM-A136U 한 대**에서 도출한 일반 후보다. 다른 SoC 에서의 일반성은
-  확인하지 않았다. 현재 상태와 열린 항목은 가장 최근 `CHANGELOG.md` 항목과 `README.md` 의
-  "현재 상태" 가 정본이다.
+- Profile flat keys `knowledge:` · `runbook:` point at the kit. `scripts/family_kit.py` reads them by regex; the
+  pipeline reads kits only through it, adding `Family knowledge:` and `Runbook:` lines to classifier, fixer,
+  static-analyzer and supervisor delegation prompts.
+- Record the detection and its **basis** in `INPUT.md`, `STATIC.md` and `journal.sh decision`. No basis: `generic`.
+- **Kits contain no values** (addresses · offsets · register values · bypass numbers). Values are derived from the
+  target firmware and live only in the workspace (rule 3). Example values are not borrowed.
+- MediaTek kit = general candidate derived from **one SM-A136U**; generality on other SoCs unconfirmed. Current status
+  and open items: the latest `CHANGELOG.md` entry and README "현재 상태" are canonical.
 
 ---
 
-## 4. 구성 요소
+## 4. Components
 
-> 측정은 스크립트가, 해석과 제어는 에이전트가, 정지 판정의 입력값은 관측 사실이 맡는다.
+> Scripts measure; agents interpret and control; a stop decision's input is an observed fact.
 
-### 에이전트 (`agents/`)
+### Agents (`agents/`)
 
-| 이름 | 역할 | 소스 수정 |
+| Name | Role | Source edit |
 |---|---|---|
-| `static-analyzer` | 바이너리·자산에서 사실을 도출. 근거가 없으면 "미확정" | 불가 (분석 문서만) |
-| `supervisor` | 라우팅·정지·계층 판정·우회 철회 | 불가 |
-| `fault-classifier` | 로그에서 정지점 이름과 담당 지정. 모르면 `unknown` | 불가 |
-| `fixer-memory` `fixer-el3` `fixer-bootflow` `fixer-secureboot` `fixer-storage` `fixer-kernel` | 담당 정지점을 직접 수정 (회차당 1건) | **가능** |
-| `fixer-general` | 담당이 없을 때만. 범위 무제한 — 하나의 일관된 메커니즘이 여러 곳 · 여러 파일에 걸쳐도 한 회차에 처리한다 | **가능** |
-| `verifier` | 스크립트 측정을 2차 재검증 | 불가 (판정 문서만) |
+| `static-analyzer` | derives facts from binaries and assets; no basis: "미확정" | no (analysis docs only) |
+| `supervisor` | routing, stop, layer judgement, bypass withdrawal | no |
+| `fault-classifier` | names the stop point from logs, assigns an owner; `unknown` if unsure | no |
+| `fixer-memory` `fixer-el3` `fixer-bootflow` `fixer-secureboot` `fixer-storage` `fixer-kernel` | fix the owned stop point directly (1 per round) | **yes** |
+| `fixer-general` | only when no owner exists. Unlimited scope: one coherent mechanism may span several places and files and is handled in one round | **yes** |
+| `verifier` | second re-verification of script measurements | no (verdict docs only) |
 
-**수정 권한은 fixer 에게만 있다.** 분류하는 쪽과 고치는 쪽이 같으면, 고칠 대상을 만들기
-위해 없는 원인을 지목하게 된다.
+**Only fixers may edit.** If the classifier also fixed, it would name a nonexistent cause to create something to fix.
 
-`fixer-general` 은 전문가가 전부 반려했을 때만 도달한다. 범위가 무제한이라 "시도할 것이
-없다"는 답이 잘 나오지 않으므로, `stop_conditions.py` 가 **지문을 움직이지 못한 변경은
-시도로 세지 않는다**. 그 변경도 `check_change.sh` 를 통과해야 센다 (위반이면 되돌리고 `reverted` 로
-기록한다). 다만 **범위가 다르다.** `fixer-general` 이 있는 이유는 모든 정지점에 담당 fixer 가 있지 않기
-때문이고, 담당이 없는 정지점은 전문가들이 나눠 놓은 곳에 걸쳐 있는 일이 많다. 그래서 **하나의 일관된
-메커니즘**이면 여러 곳 · 여러 파일을 한 회차에 고쳐도 한 건으로 센다. 파이프라인이 `fixer-general` 에게만
-`CHANGE_SCOPE=general` 을 주고, 그 범위에서 `check_change.sh` 는 **소스 파일 하나 검사와 `MAX_HUNKS`
-검사만 건너뛴다.** 나머지(변경 없음 · 우회 기록 4항목 · 쓸 수 있는 기록 · 패치 표 행 대응 · 표지 `F` 해시
-우회의 `hash_engine` 행)는 전문가와 똑같이 묶는다. 고칠 수 있는 범위를 넓혀도 기록하지 않아도 되는 범위는
-넓어지지 않는다. 그 변경이 정말 한 메커니즘인지는 기계가 세지 못하고 `agents/fixer-general.md` 규칙 1 이
-한 문장 설명을 요구할 뿐이다.
+`fixer-general` is reached only after every specialist declined. Unlimited scope means "nothing to try" rarely comes
+back, so `stop_conditions.py` **does not count a change that failed to move the fingerprint as an attempt**; that change
+must also pass `check_change.sh` to count (violation: reverted, recorded `reverted`). The **scope differs**: ownerless
+stop points often span what specialists split between them, so **one coherent mechanism** may be fixed across several
+places and files in one round and counts as one change. The pipeline gives `CHANGE_SCOPE=general` to `fixer-general`
+only; in that scope `check_change.sh` **skips only the single-source-file check and the `MAX_HUNKS` check.** All other
+checks (no change · bypass record 4 fields · usable record · patch-table row correspondence · the `hash_engine` row for
+a mark `F` hash bypass) bind as for specialists: a wider fixing scope does not widen what may go unrecorded. A machine
+cannot count whether the change is really one mechanism; `agents/fixer-general.md` rule 1 only requires a one-sentence
+explanation.
 
-모든 fixer 가 공유하는 규칙(회차당 변경 1건 — 무엇이 1건인지는 fixer 마다 다르다 · 추측 스텁 금지 · 우회 기록 · 열린 질문은
-`no_new_change=true` 와 `rationale` 로 답하기)은 `workflows/pipeline.js` 의 상수 `FIXER_RULES` 하나에 있고,
-파이프라인이 모든 fixer 프롬프트(전문가와 `fixer-general`)에 붙인다. `agents/fixer-*.md` 는 그 fixer 만의
-것을 담는다. 반려한 fixer 의 `rationale` 은 다음 static-analyzer 에스컬레이션의 초점으로 간다.
+Rules shared by all fixers (one change per round, what counts as one differs per fixer · no speculative stubs · bypass
+record · open question → `no_new_change=true` + `rationale`) live in one constant `FIXER_RULES` in
+`workflows/pipeline.js`, appended to every fixer prompt (specialists and `fixer-general`). `agents/fixer-*.md` hold only
+that fixer's own content. A declining fixer's `rationale` is the focus of the next static-analyzer escalation.
 
-### 스크립트 (`scripts/`, `workflows/`)
+### Scripts (`scripts/`, `workflows/`)
 
-| 이름 | 역할 |
+| Name | Role |
 |---|---|
-| `workflows/pipeline.js` | 전체 흐름 제어. 관측 사실에 근거한 정지를 에이전트가 뒤집지 못하게 강제 |
-| `purge_cache.sh` | **옛 버전 캐시 강제 삭제 (`init` 의 첫 단계)** |
-| `clean_env.sh` | `init` 의 층별 정리 (L1~L4, 지운 것의 경로·크기 보고). `--status` 는 환경 매니페스트 비교만 |
-| `qemu_tree.sh` | QEMU 트리를 pristine 으로 되돌림 (`reset` · `status` · `record`). Build 시작 때 쓴다 |
-| `check_version.sh` | **플러그인 버전 확인 (첫 게이트)** |
-| `check_env.sh` | 실행 환경 사전 점검 + 환경 매니페스트 비교 |
-| `family_kit.py` | 프로필의 `knowledge:` · `runbook:` 을 읽어 계열 자료 목록을 JSON 으로 (PyYAML 없이) |
-| `stage_map.py` | 스테이지 지도 도출 (엔트로피 · 진입 스텁 · 문자열 · 적재 주소). 스키마 v2: 스테이지별 `arch` · `origin` · `entry_pc` · `confidence`. arm32 는 컨테이너 헤더 · GFH · 두 앵커로 도출. 이미지마다 한 번씩 돌리고 `--merge` 로 사슬 순서에 맞춰 합친다. `--detect-arch <경로>` 는 이미지 하나의 아키텍처를 한 줄 JSON(`arch` · `entry_signature` · `basis` · `confidence`)으로 낸다 — 시그니처가 없으면 `unknown` 이 정직한 답이다 |
-| `detect_medium.py` | 부팅 매체 종류(eMMC · UFS)를 부트로더 로그 → DTB 순으로 판정. 못 정하면 `unknown` |
-| `extract_boot_assets.sh` | 커널 부팅 자산(`Image` · DTB · initrd · super)을 `02_unpacked/boot.img` 에서 `fw/` 로 꺼냄. 표준 언팩이라 도출이 아니고, **파이프라인이 Analyze 앞에서 부른다**(F2 이상, 비대화형 · 멱등, 종료코드 0~4 는 스크립트 머리말) |
-| `carve_disasm.py` | capstone 래퍼. `carve_check` 의 문자열 · 크기 기준은 `--family` 가 고른다 (기준이 없는 계열이고 컨테이너 헤더 근거도 없으면 `is_full: null`, 거짓이 아니다. 생략하면 예전의 ISA 별 기준) |
-| `build_lu.py` | 부팅 매체 합성 (GPT + 파티션). 항목별 `kind` · `lba` · `vendor`, 결과 `lu_provenance.json`. `--family` 가 `exynos` 일 때만 벤더 기본 레이아웃 이름과 `param` 폴백이 있고 생략하면 예전 동작과 `warning_family`. 커맨드라인은 계획이 이름 붙인 파티션에만 쓰고, 매체 종류를 정한 근거가 없으면 `warning_medium` 으로 알린다 (UFS 기본값은 이전 호환이며 조용하지 않다) |
-| `run_round.sh` | 회차 1회 수행 → 관측 문서 1개 (`observation.json`) |
-| `run_full.sh` | QEMU 실행 → 지문 추출 · 출력 출처 검증 · 실행 실패 판정. 메모리 덤프 계획이 있으면 `REHOST_MEMDUMP_REGION` 을 내보내고 `kernel_task_regex.txt` 를 스캔에 넘긴다. 호스트 줄은 매 회차 `host_N.txt` 로 나눈다. shell 표면에 토큰 파일이 없으면 내장 배너로 판정하지 않고 `surface_not_credited` 를 쓴다 |
-| `uart_harness.py` | QEMU 외부에서 콘솔 입력 주입. 도출된 `input_plan.json` 이 없으면 인터럽트 패턴을 보내지 않고 `source: "absent"`. `--surface none` 이면 입력을 주지 않고, 콘솔이 조용한데 수신 폴링이 계속 늘면 `waiting_for_input` 을 낸다 |
-| `memdump_observe.py` | 게스트 RAM 의 커널 로그를 호스트가 읽어 병합 (`memdump` 채널). 영역 도출 · 유실 검출 · 리셋 신호. `region`(계획 → `<base>:<size>`) · `task-regex`(형식 검사) 보조 명령 |
-| `trace_filter.py` | 트레이스를 스트리밍으로 걸러 필요한 부분만 남김 (10 GB → 수 MB). 진입 PC 는 "본 것"과 "명령 줄로 실행된 것"을 따로 센다 |
-| `fingerprint_lib.sh` | 최초 예외 추출 · 콘솔 고유 줄 수 · 실행 실패 판정 |
-| `sync_machine.sh` | 워크스페이스 소스를 QEMU 트리에 반영. 워크스페이스에서 사라진 소스는 `qemu_targets.txt` 에서 뺀다 |
-| `patch_qemu_core.py` | QEMU 코어 패치 (멱등). 계열별 세트(`--family`)이고 건드린 파일을 트리 장부에 적는다 |
-| `check_change.sh` | 변경 1건 검문 (diff + 우회 기록 4항목·부작용·표 행 대응 + 표지 `F` 해시 우회의 `hash_engine` 행, §11). 전문가의 변경은 소스 파일 하나 · `MAX_HUNKS`(기본 3) hunk 이내여야 한다. `CHANGE_SCOPE=general`(파이프라인이 `fixer-general` 에게만 준다)은 그 둘만 건너뛰고 나머지 검사는 그대로 묶는다 |
-| `check_release.sh` | 버전을 올리지 않은 배포 차단 (`pre-push` 훅이 호출) |
-| `install_git_hooks.sh` | `pre-push` 릴리스 검문 활성화 |
-| `revert_change.sh` | 반증된 우회를 해당 회차 변경만 역패치 |
-| `stop_conditions.py` | 정지 조건 계산 |
-| `verify.py` | 게이트 3항 + 참고 지표 + 검증 우회 보고 측정 (`hash_engine` 행의 유무, 주소 창 표 포함). 게이트 논리는 `verify_gates.py` |
-| `verify_prep.py` | 검증 증거 준비 (압축 해제 · 큰 파일 조각화 · 콘솔 정규화) |
-| `make_negative_image.py` | 음성 시험용 매체 사본 (vbmeta 1비트 훼손). 원본은 건드리지 않는다 |
-| `record.py` · `journal.sh` | 측정치·경위 기록 |
-| `make_resume.py` | 정지 시 인계 문서 생성 |
-| `analyze_run.py` | 소요·비용·정체 구간·해결 경위 분석 |
-| `wsl_bridge.sh` | 셸이 Windows 면 WSL 로 전환 |
+| `workflows/pipeline.js` | Flow control; enforces that agents cannot overturn an observed-fact stop |
+| `purge_cache.sh` | **Force-deletes old version caches (`init` step 1)** |
+| `clean_env.sh` | `init` layered cleanup (L1~L4; reports path and size deleted). `--status` only compares the environment manifest |
+| `qemu_tree.sh` | Resets QEMU tree to pristine (`reset` · `status` · `record`); used at Build start |
+| `check_version.sh` | **Plugin version check (first gate)** |
+| `check_env.sh` | Runtime preflight + environment manifest comparison |
+| `family_kit.py` | Reads profile `knowledge:` · `runbook:`, lists the family kit as JSON (no PyYAML) |
+| `stage_map.py` | Derives stage map (entropy · entry stub · strings · load address). Schema v2: per stage `arch` · `origin` · `entry_pc` · `confidence`. arm32: container header · GFH · two anchors. Once per image; `--merge` combines in chain order. `--detect-arch <path>` prints one image's architecture as a JSON line (`arch` · `entry_signature` · `basis` · `confidence`); no signature → `unknown` is the honest answer |
+| `detect_medium.py` | Boot medium (eMMC · UFS) from bootloader log, then DTB; `unknown` if undecided |
+| `extract_boot_assets.sh` | Extracts kernel boot assets (`Image` · DTB · initrd · super) from `02_unpacked/boot.img` into `fw/`. Standard unpack, not derivation; **pipeline calls it before Analyze** (F2+, non-interactive, idempotent; exit codes 0~4 in script header) |
+| `carve_disasm.py` | capstone wrapper; `carve_check` string/size criteria from `--family` (no criteria and no container-header basis → `is_full: null`, not false; omitted → old per-ISA criteria) |
+| `build_lu.py` | Synthesizes boot medium (GPT + partitions). Per entry `kind` · `lba` · `vendor`; output `lu_provenance.json`. `--family` gates vendor defaults and the `param` fallback (§3). `warning_medium` if no basis for medium type (UFS default = backward compatibility, not silent) |
+| `run_round.sh` | One round → one `observation.json` |
+| `run_full.sh` | QEMU run → fingerprint · output-source check · run-failure decision. With a memdump plan: exports `REHOST_MEMDUMP_REGION`, passes `kernel_task_regex.txt`; writes `host_N.txt` every round (§3). Shell surface without token file: `surface_not_credited`, no built-in banner |
+| `uart_harness.py` | Injects console input from outside QEMU. No derived `input_plan.json` → no interrupt pattern, `source: "absent"`. `--surface none` → no input; emits `waiting_for_input` when console quiet while receive polling keeps growing |
+| `memdump_observe.py` | Host reads guest-RAM kernel log, merges it (`memdump` channel): region derivation · loss detection · reset signal. Helpers `region` (plan → `<base>:<size>`) · `task-regex` (format check) |
+| `trace_filter.py` | Streams trace, keeps what's needed (10 GB → few MB). Entry PCs count "seen" and "executed as instruction line" separately |
+| `fingerprint_lib.sh` | First-exception extraction · distinct console lines · run-failure decision |
+| `sync_machine.sh` | Syncs workspace sources into QEMU tree; sources gone from workspace leave `qemu_targets.txt` |
+| `patch_qemu_core.py` | QEMU core patch (idempotent), per-family set (`--family`); logs touched files in the tree ledger |
+| `check_change.sh` | Checks one change: diff + bypass-record 4 fields · side effect · table row correspondence + `hash_engine` row for a mark `F` hash bypass (§11). Specialist: one source file within `MAX_HUNKS` (default 3) hunks. `CHANGE_SCOPE=general` (`fixer-general` only) skips just those two (§4) |
+| `check_release.sh` | Blocks a release without version bump (`pre-push` hook calls it) |
+| `install_git_hooks.sh` | Enables the `pre-push` release check |
+| `revert_change.sh` | Reverse-patches only that round's change for a refuted bypass |
+| `stop_conditions.py` | Computes stop conditions |
+| `verify.py` | Measures 3 gates + reference metrics + verification-bypass report (`hash_engine` row presence, address-window table). Gate logic in `verify_gates.py` |
+| `verify_prep.py` | Prepares verification evidence (decompress · split big files · normalize console) |
+| `make_negative_image.py` | Medium copy for the negative test (1 vbmeta bit corrupted); original untouched |
+| `record.py` · `journal.sh` | Record measurements and history |
+| `make_resume.py` | Handoff document on a stop |
+| `analyze_run.py` | Time · cost · stall intervals · resolution history analysis |
+| `wsl_bridge.sh` | Switches to WSL when the shell is Windows |
 
-### 데이터
+### Data
 
-`fixers/registry.yaml` (정지점 → 담당) · `knowledge/faults_unified.md` (정지점 분류표) ·
-`knowledge/faults_<계열>.md` · `knowledge/runbook_<계열>.md` (계열 지식표 · 진행 가이드) ·
-`profiles/*.yaml` (SoC 탐색 힌트 — **값이 아니라 어디를 볼지**. 계열 자료를 가리키는 키
-`knowledge:` · `runbook:` 포함) · `env_manifest.json` (요구 환경 — `env_revision` · QEMU 버전 ·
-pip 최소 버전).
+`fixers/registry.yaml` (stop point → owner) · `knowledge/faults_unified.md` (stop-point taxonomy) ·
+`knowledge/faults_<family>.md` · `knowledge/runbook_<family>.md` (family knowledge table · runbook) · `profiles/*.yaml`
+(SoC search hints: **where to look, not values**; keys `knowledge:` · `runbook:` point at the family kit) ·
+`env_manifest.json` (required environment: `env_revision` · QEMU version · minimum pip versions).
 
-**새 정지점은 분류표 한 줄이다.** 계열 전용 표와 진행 가이드는 프로필의 `knowledge:` ·
-`runbook:` 한 줄로 연결되므로 프롬프트는 고치지 않는다. 담당이 이미 있는 fixer 의 `handles`
-를 늘리는 것이면 `registry.yaml` 만 고친다.
+**A new stop point is one taxonomy row.** A family table and runbook link through the profile's `knowledge:` ·
+`runbook:` line, so prompts do not change. Widening an existing owner fixer's `handles`: edit `registry.yaml` only.
 
-**새 fixer 는 파일 하나와 등록 몇 줄이 아니다.** `registry.yaml` 외에 `workflows/pipeline.js`
-의 `KNOWN_FIXERS` 와 `tests/smoke.sh` 의 해당 단언이 하드코딩되어 있어 함께 고쳐야 한다.
-새 fixer 가 필요해 보이면 먼저 기존 fixer 의 `handles` 로 처리할 수 있는지 본다. 공유 규칙은 `FIXER_RULES`
-에 이미 있으므로 새 fixer 파일에는 그 fixer 만의 것만 쓰고 복사하지 않는다.
+**A new fixer is not one file plus a few registration lines.** `KNOWN_FIXERS` in `workflows/pipeline.js` and the matching
+assertion in `tests/smoke.sh` are hardcoded besides `registry.yaml` and must change together. First check whether an
+existing fixer's `handles` can cover it. Shared rules are already in `FIXER_RULES`: a new fixer file holds only that
+fixer's own content, copies nothing.
 
 ---
 
-## 5. 흐름
+## 5. Flow
 
 ```
-start → [버전 확인] → [환경 확인] → [언팩·sparse 해제] → [계열 판별·자료 선택]
-        → [INPUT.md 슬롯표 · 첫 컨테이너의 --detect-arch · .active]
+start → [version check] → [env check] → [unpack · sparse] → [detect family · pick kit]
+        → [INPUT.md slot table · --detect-arch of the first container · .active]
    ↓
-[Analyze] 아키텍처 확정 (arch 입력 또는 도출) → 커널 자산 적재 (F2 이상, 파이프라인이)
-        → static-analyzer 도출
+[Analyze] settle arch (input or derive) → load kernel assets (F2 and above, by the pipeline)
+        → static-analyzer derivation
    ↓
-[Build] QEMU 트리 복원 → 계열 코어 패치 + 머신 소스 생성 + 매체 합성 + ninja
-        → (빌드 실패면 정지)
+[Build] restore QEMU tree → family core patch + generate machine source + synthesize medium + ninja
+        → (stop if the build fails)
    ↓
-┌── 회차 루프 (목표 단계마다) ─────────────────────────────────┐
-│ run_round.sh: 실행 → 지문 → 출처 검증 → 정지 조건            │
-│                → observation.json                            │
-│ supervisor: 라우팅 및 계층 판정                               │
-│   ├ 목표 도달 → 다음 단계                                     │
-│   ├ 구조상 도달 불가 → 정지                                   │
-│   ├ build 계층 문제 → 머신 재생성                             │
-│   ├ 우회가 반증됨 → 그 회차 변경만 철회                       │
-│   └ fault-classifier → 담당 fixer 1건 변경                    │
+┌── Round loop (per goal rung) ─────────────────────────────────┐
+│ run_round.sh: run → fingerprint → source check → stop         │
+│                conditions → observation.json                  │
+│ supervisor: routing and layer judgement                       │
+│   ├ goal reached → next rung                                  │
+│   ├ structurally unreachable → stop                           │
+│   ├ build-layer problem → regenerate the machine              │
+│   ├ bypass refuted → revert only that round's change          │
+│   └ fault-classifier → owner fixer makes 1 change             │
 │        → check_change → sync_machine → ninja                  │
-└──────────────────────────────────────────────────────────────┘
+└───────────────────────────────────────────────────────────────┘
    ↓
-verify.py 게이트 3항 + 검증 우회 보고 → verifier 재검증 → VERIFIED 또는 UNVERIFIED → 재현 키트
+verify.py 3 gates + verification-bypass report → verifier re-verification → VERIFIED or UNVERIFIED → reproduction kit
 ```
 
 ---
 
-## 6. 도출은 기록에 남아야 쓰인다
+## 6. A derivation counts only if it is in the record
 
-펌웨어당 기록은 `STATIC.md` 하나이며, static-analyzer 는 **덮어쓰지 않고 추가**한다.
+Per-firmware record: `STATIC.md`; static-analyzer **appends, never overwrites**.
 
 ```
-사전 도출 → STATIC.md → Build 가 읽어 머신 생성
-재도출   → STATIC.md 의 "도출된 정지점" 표 한 줄
-         → fault-classifier 가 매칭 → fixer 가 그 줄의 처방 적용
+pre-derivation → STATIC.md → Build reads it and generates the machine
+re-derivation  → one row in the "## 도출된 정지점" table of STATIC.md
+               → fault-classifier matches → fixer applies that row's remedy
 ```
 
-**응답에만 있는 사실은 아무에게도 전달되지 않는다.** 분류기도 fixer 도 표를 읽지 에이전트의
-답변을 읽지 않는다. 메커니즘이 미확정이면 줄을 쓰지 않는다 — 근거 없는 줄은 fixer 를 잘못된
-방향으로 보낸다.
+**A fact that lives only in a response reaches no one**: classifier and fixers read the table, not an agent's answer.
+Mechanism unconfirmed: write no row; a row without a basis sends a fixer the wrong way.
 
 ---
 
-## 7. 정직성 규칙
+## 7. Honesty rules
 
-| # | 규칙 | 집행 |
+| # | Rule | Enforced by |
 |---|---|---|
-| 1 | **추측 스텁 금지.** 특히 적응형 토글(예: "12회 읽은 뒤 값 변경"). 펌웨어를 잘못된 분기로 보내 우연한 통과로 끝난다 | `fault-classifier` 가 `unknown` 이면 재도출 |
-| 2 | **우회는 우회로 표기.** 펌웨어 패치를 정상 모델처럼 서술하지 않는다 | `check_change.sh` |
-| 3 | **모든 주소·구조·바이트열은 분석으로 도출.** 디스어셈블(capstone) 또는 실행 관찰(`qemu -d exec,int,unimp,guest_errors`) | `static-analyzer` |
-| 4 | **하드코딩을 분석처럼 표기하지 않는다.** 미확정은 "미확정 — N단계에서 확정" | 문서 검토 |
-| 5 | **도달하지 못한 지점은 그렇게 기록한다** | `verify.py` |
-| 6 | **성공 판정은 실행 증거로만.** 트레이스·콘솔·메모리 캡처. 문자열 정규식 단독은 인정하지 않는다 | `verify.py` + verifier |
-| 7 | **머신 내부에서 입력을 만들지 않는다.** 우리가 출력한 문자열을 도달로 세지 않는다. 머신의 호스트 진단(`info_report` 등, stderr)도 게스트 증거가 아니다 | `run_full.sh` 출력 출처 검증 (매 회차) |
+| 1 | **No speculative stubs.** Adaptive toggles above all (e.g. "change the value after 12 reads"): they send the firmware down the wrong branch and end in an accidental pass | `fault-classifier` says `unknown` → re-derive |
+| 2 | **A bypass is labelled a bypass.** Never describe a firmware patch as a normal model | `check_change.sh` |
+| 3 | **Every address, structure and byte sequence is derived by analysis**: disassembly (capstone) or execution observation (`qemu -d exec,int,unimp,guest_errors`) | `static-analyzer` |
+| 4 | **Never label a hardcode as analysis.** Mark the unconfirmed "미확정 — N단계에서 확정" | document review |
+| 5 | **A point not reached is recorded as not reached** | `verify.py` |
+| 6 | **Success is judged by execution evidence only**: trace · console · memory capture. A string regex alone is not accepted | `verify.py` + verifier |
+| 7 | **The machine never creates input itself.** Strings we printed do not count as reached. The machine's host diagnostics (`info_report` etc., stderr) are not guest evidence either | `run_full.sh` output-source verification (every round) |
 
-### 우회 기록
+### Bypass record
 
-모든 우회는 `06_machine/bypasses.md` 에 **네 항목**으로 기록한다.
+Every bypass goes in `06_machine/bypasses.md` with **four fields**.
 
-| 항목 | 내용 |
+| Field | Content |
 |---|---|
-| 대상 | 무엇을 바꿨는가 |
-| 이유 | 이 환경에서 왜 원본대로 동작하지 않는가 |
-| 방법 | 어떻게 바꿨는가 (주소·인코딩 포함) |
-| 부작용 | 이제 무엇이 검증되지 않는가 |
+| `대상` | what was changed |
+| `이유` | why it cannot behave as original in this environment |
+| `방법` | how it was changed (address and encoding included) |
+| `부작용` | what is no longer verified |
 
-**부작용 항목은 이후 실행이 정체될 때 가장 먼저 참조된다.** 형식적으로 채우면 정작 필요한
-시점에 쓸모가 없다. **부작용이 비어 있거나 `(기록 없음)` 이면 무효이고 반려한다.**
+**`부작용` is the first thing consulted when later runs stall**; filled as a formality, it is useless when needed.
+**A `부작용` that is empty or `(기록 없음)` is invalid and is rejected.**
 
-- **우회 1건 = 기록 1건.** 번호를 묶지 않는다. 제목에 `#<id>` 를 단다.
-- 머신 소스의 패치 표 행에는 `/* bypass:<id> */` 를 달아, 표 행과 기록이 **일대일**로
-  대응하게 한다. 행을 넣고 기록을 안 쓰거나 그 반대면 반려한다.
-- 선택 항목 한 줄을 더할 수 있다: `- 메타: 종류=P; 표지=F,L; 출처=A; 도출=semi`
-  (필요하면 `근거=` 자유 서술).
+- **1 bypass = 1 record.** Never group numbers. Put `#<id>` in the heading.
+- Mark each patch-table row in machine source `/* bypass:<id> */`: rows and records correspond **one to one**; a row
+  without a record, or a record without a row, is rejected.
+- One optional line: `- 메타: 종류=P; 표지=F,L; 출처=A; 도출=semi` (add `근거=` free text if needed).
 
-| 메타 | 값 |
+| Meta key | Values |
 |---|---|
-| 종류 | `M` 모델 · `V` 값 · `S` 보안 스텁 · `P` 코드·데이터 패치 · `I` 이미지 수정 · `H` 호스트 사정 |
-| 표지 | `F` 검증 위조·무력화 · `K` 커널 텍스트 패치 · `L` LK 텍스트 패치 · `R` 프리로더 코드 패치 · `X` 근거 부족 또는 원인 미검증 |
-| 출처 | `A` 계열 일반 · `B` SoC 특정 · `C` 이 펌웨어 한정 · `D` 벤더 특정 |
-| 도출 | `auto` · `semi` · `manual` · `none` · `n/a` |
+| `종류` (kind) | `M` model · `V` value · `S` security stub · `P` code/data patch · `I` image modification · `H` host circumstance |
+| `표지` (mark) | `F` verification forged or neutralised · `K` kernel text patch · `L` LK text patch · `R` preloader code patch · `X` insufficient basis or unverified cause |
+| `출처` (source) | `A` family-general · `B` SoC-specific · `C` this firmware only · `D` vendor-specific |
+| `도출` (derivation) | `auto` · `semi` · `manual` · `none` · `n/a` |
 
-`check_change.sh` 는 **그 회차에 새로 쓰거나 고친 기록**에 대해 이를 검사한다 (옛 기록까지
-되돌려 막으면 모든 회차가 반려된다). 표지 `F` 가 붙은 우회가 **검증 우회**이며 §11 의
-보고 대상이다.
+`check_change.sh` checks the records **newly written or edited that round** (rejecting old records would reject every
+round). A bypass with mark `F` is a **verification bypass**, reported under §11.
 
-### 허위 통과 — 기술적 실패보다 위험하다
+### False passes: more dangerous than a technical failure
 
-| 수법 | 왜 통과처럼 보이나 | 왜 허위인가 |
+| Trick | Why it looks like a pass | Why it is false |
 |---|---|---|
-| 적응형 토글 | 드라이버가 눈에 띄게 전진 | 잘못된 분기로 보내며 다른 펌웨어에서 재현되지 않는다 (규칙 1) |
-| 머신이 프롬프트 문자열을 출력 | 로그에 프롬프트가 보인다 | 우리가 출력한 것이다 (규칙 7) |
-| 머신이 자기 수신 버퍼를 채움 | 셸이 응답한다 | 자기 자신과 대화한 것이다 |
-| 트램폴린으로 핸들러 강제 호출 | 명령 출력이 나온다 | 입력 → 디스패처 경로가 성립하지 않았다 |
+| Adaptive toggle | the driver visibly advances | wrong branch; does not reproduce on other firmware (rule 1) |
+| Machine prints a prompt string | the prompt is in the log | we printed it (rule 7) |
+| Machine fills its own receive buffer | the shell responds | it talked to itself |
+| Trampoline force-calls a handler | command output appears | the input → dispatcher path never held |
 
 ---
 
-## 8. 실행 지문
+## 8. Run fingerprint
 
 ```
-실행 지문 = (최초 예외의 ESR/FAR/ELR, 마일스톤, 콘솔 바이트, 콘솔 고유 줄 수, 예외 수 자릿수)
-          (+ 커널 채널이 켜져 있으면 마지막 커널 시각, 커널 고유 줄 수)
+fingerprint = (first exception's ESR/FAR/ELR, milestone, console bytes, distinct console lines, exception-count magnitude)
+              (+ kernel channel on: last kernel timestamp, distinct kernel lines)
 ```
 
-예외 핸들러가 자기 컨텍스트 저장에서 다시 폴트하면 abort 가 중첩되어 FAR 이 반복마다
-0x20 씩 증가하다가 **타임아웃이 끊은 지점**에서 멈춘다. 따라서 트레이스의 **마지막 FAR 은
-재귀의 위치이지 원인이 아니며**, 같은 정지점인데도 회차마다 값이 달라진다.
+A handler faulting again while saving its own context nests aborts: FAR rises 0x20 per iteration until the timeout cuts
+it. So the trace's **last FAR is the recursion's position, not the cause**, and differs per round for the same stop
+point. As fingerprint it makes the classifier name a nonexistent stop point and keeps the stall count at 0, so
+exhaustion, re-derivation and layer review never fire.
 
-그 값을 지문에 쓰면 분류기가 실재하지 않는 정지점을 지목하고, 정체 카운트가 영원히 0 이 되어
-소진·재도출·계층 재검토가 한 번도 발화하지 않는다.
+- Cause: `origin` in `fingerprint.json` (full block in `07_logs/origin_N.txt`)
+- Last FAR/ELR kept separately as `far`/`elr`: a record, not a diagnostic input
+- Exception count compared by **order of magnitude** (2.86M and 2.88M are the same observation)
 
-- 원인은 `fingerprint.json` 의 `origin` (블록 전문은 `07_logs/origin_N.txt`)
-- 마지막 FAR/ELR 은 `far`/`elr` 로 따로 보존한다 — 기록이지 진단 입력이 아니다
-- 예외 수는 **자릿수**로 비교한다 (2.86M 과 2.88M 은 같은 관측)
+### Boot depth
 
-### 부팅 깊이
+With a one-rung goal, execution can advance while the milestone stays empty. `best_progress.uniq` (**distinct console
+line count**) measures that depth; a retry loop prints hundreds of KB from one line, so bytes do not indicate progress.
 
-목표 단계가 한 칸일 때는 마일스톤이 계속 비어 있어도 실행이 전진할 수 있다.
-`best_progress.uniq`(**콘솔 고유 줄 수**)가 그 깊이를 센다. 재시도 루프가 같은 한 줄로 수백
-KB 를 출력하므로 바이트 수는 전진의 지표가 되지 못한다.
+`timeout_bound=true` = **running longer produced more console**. The limit is run time, not the firmware: assign no
+fixer. Kernel-channel distinct line count follows the same rule.
 
-`timeout_bound=true` 는 **더 오래 실행하니 콘솔이 더 나왔다**는 뜻이다. 그 한계는 펌웨어가
-아니라 실행 시간이므로 fixer 를 배정하지 않는다. 커널 채널의 고유 줄 수도 같은 기준으로 본다.
+**Stall is computed per channel.** UART fixed but kernel log advancing (last kernel timestamp or distinct line count up
+about 10% or more over the previous best) is not a stall. Jitter near the best is not progress (`stop_conditions.py`,
+`fp_klast` · `fp_kuniq`).
 
-**정체는 채널별로 계산한다.** UART 가 고정이어도 커널 로그가 전진하면(마지막 커널 시각 또는
-고유 줄 수가 이전 최고치보다 약 10% 이상 늘면) 정체가 아니다. 최고치 근처의 흔들림은 전진으로
-세지 않는다 (`stop_conditions.py`, `fp_klast` · `fp_kuniq`).
+### A round that did not run is not a round
 
-### 실행되지 않은 회차는 회차가 아니다
-
-QEMU 가 시작조차 못 하면 지문이 전부 0 으로 안정되고, 이는 정체로 읽혀 `EXHAUSTED`(구조상
-도달 불가)가 된다 — 실행된 적 없는 펌웨어에 대해서. `run_full.sh` 가 종료코드와 트레이스·콘솔
-0바이트를 검사해 `run_failed` 를 세우고, 파이프라인은 그 회차에 `BLOCKED_ENV` 로 정지한다.
+If QEMU cannot start, the fingerprint settles at all zeros, reads as a stall and becomes `EXHAUSTED` (structurally
+unreachable) for a firmware that never ran. `run_full.sh` checks exit code and 0-byte trace/console to set `run_failed`;
+the pipeline stops that round with `BLOCKED_ENV`.
 
 ---
 
-## 9. 계층 — 회차로 고칠 수 없는 것
+## 9. Layers: what a round cannot fix
 
-fixer 는 **이미 있는 머신 소스의 한 곳**을 고친다 (`fixer-general` 은 한 메커니즘이 걸친 여러 곳, §4). 머신이
-**무엇을 전제로 생성됐는지**는 고치지 못한다.
+A fixer fixes **one place in existing machine source** (`fixer-general`: several places spanned by one mechanism, §4).
+It cannot fix **what the machine was generated assuming**.
 
-| 계층 | 예 | 고치는 주체 |
+| Layer | Examples | Fixed by |
 |---|---|---|
-| **loop** | 미매핑 MemoryRegion, 미처리 SMC id, 종료되지 않는 폴링, 잘못된 분기 | fixer (회차당 1건) |
-| **build** | `has_el3`, 진입 EL, 진입 PC, 스테이지 적재 주소, 메모리 골격, CPU 타입, CPU 생성 순서(GIC 의 CPU 번호가 생성 순서로 정해진다), 스킵 재지정 | **머신 재생성** |
+| **loop** | unmapped MemoryRegion, unhandled SMC id, polling that never ends, wrong branch | fixer (1 per round) |
+| **build** | `has_el3`, entry EL, entry PC, stage load address, memory skeleton, CPU type, CPU creation order (GIC CPU numbers follow creation order), skip re-pointing | **machine regeneration** |
 
-전제가 틀리면 fixer 는 증상만 처치한다. 벡터 베이스를 손상시키는 명령을 NOP 으로 바꾸는 것은,
-이미지를 잘못된 EL 로 진입시킨 것이 원인일 때 다음 증상을 남겨둘 뿐이다.
+With a wrong premise a fixer only treats symptoms: NOPping an instruction that corrupts the vector base just leaves the
+next symptom if the cause is entering the image at the wrong EL.
 
-효과 없는 변경(변경했으나 지문 불변. 검문이 되돌린 `fixer-general` 의 변경도 센다)이 임계를 넘으면
-`needs_layer_review` 가 서고, supervisor 는 라우팅 전에 머신 소스와 `stage_map.json` 을 읽어 계층을 판정한다.
+Ineffective changes (changed, fingerprint unchanged; a `fixer-general` change the check reverted counts too) past the
+threshold raise `needs_layer_review`: before routing, the supervisor reads machine source and `stage_map.json` to judge
+the layer.
 
-**진입 EL 은 스테이지 자신이 정한다.** 진입 스텁이 쓰는 `vbar_el*` 가 그 스테이지가 기대하는
-EL 이다. 어느 쪽으로든 기본값을 두면 조용히 잘못된 EL 로 진입한다.
+**A stage decides its own entry EL.** The `vbar_el*` its entry stub writes is the EL it expects. Any default silently
+enters at the wrong EL.
 
 ---
 
-## 10. 정지 조건
+## 10. Stop conditions
 
-**회차 수와 소요 시간은 정지 사유가 아니다.** 시도할 수단이 남아 있는 한 계속한다.
+**Round count and elapsed time are not stop reasons.** Continue while means to try remain.
 
-| 코드 | 조건 | 감지 |
+| Code | Condition | Detected by |
 |---|---|---|
-| `BLOCKED_VERSION` | 세션이 로드한 플러그인이 최신이 아님 | `check_version.sh` (첫 게이트) |
-| `BLOCKED_ENV` | 실행 환경 미비 (WSL·QEMU·ninja·capstone) 또는 환경 매니페스트 불일치. `init` 에서는 apt 설치가 필요한데 sudo 가 비밀번호를 요구함 | `check_env.sh` · `setup_env.sh` 종료코드 7 |
-| `BLOCKED_ARCH` | 진입 시그니처(GFH 진입 · 페이로드 선두 벡터 테이블 · crt0)를 찾지 못함 | `stage_map.py` 종료코드 3 |
-| `BLOCKED_CARVE` | 컨테이너가 부분 추출 | static-analyzer 도출 |
-| `BLOCKED_NO_INPUT_PATH` | 회차가 입력을 기다리며 멈췄는데 어느 표면에도 입력 경로 없음 | 회차 관측 + static-analyzer 도출 |
-| `BLOCKED_ASSET` | F2 이상인데 파이프라인이 적재한 **뒤에도** 커널 자산 없음 (F1 로 낮추면 진행 가능) | 적재 뒤 `fw/` 의 내용 (static-analyzer 의 `assets_ok`) |
-| `BLOCKED_KO` | `.ko` 부재이고 커널 빌트인도 아님 | F2 이상에서 static-analyzer 가 `storage_driver.form=absent` 로 보고하면 파이프라인이 세움 |
-| `BLOCKED_BUILD` | ninja 실패 | 빌드 결과 |
-| `BLOCKED_TEE` | 시큐어월드 (TEE) | 수동 기록 — 설계상 범위 밖 |
-| `EXHAUSTED` | 시도 소진 | `stop_conditions.py` |
+| `BLOCKED_VERSION` | loaded plugin is not the latest | `check_version.sh` (first gate) |
+| `BLOCKED_ENV` | runtime environment lacking (WSL·QEMU·ninja·capstone) or environment manifest mismatch. In `init`: apt install needed but sudo asks for a password | `check_env.sh` · `setup_env.sh` exit code 7 |
+| `BLOCKED_ARCH` | Entry signature (GFH entry · vector table at payload start · crt0) not found | `stage_map.py` exit code 3 |
+| `BLOCKED_CARVE` | container only partially extracted | static-analyzer derivation |
+| `BLOCKED_NO_INPUT_PATH` | A round stopped waiting for input and no surface has an input path | round observation + static-analyzer derivation |
+| `BLOCKED_ASSET` | F2 and above, kernel assets still missing **after** the pipeline loaded them (F1 would proceed) | `fw/` contents after loading (static-analyzer's `assets_ok`) |
+| `BLOCKED_KO` | `.ko` absent and not built into the kernel | pipeline raises it at F2 and above when static-analyzer reports `storage_driver.form=absent` |
+| `BLOCKED_BUILD` | ninja failed | build result |
+| `BLOCKED_TEE` | secure world (TEE) | manual record; out of scope by design |
+| `EXHAUSTED` | attempts exhausted | `stop_conditions.py` |
 
-- **`BLOCKED_CARVE`** 는 carve 판정이 `false` 일 때만 선다. 판정은 `true` · `false` · `null` 이고, `null`
-  (`carve_disasm.py --family` 가 가리키는 계열에 문자열 · 크기 기준이 없고 이미지에 컨테이너 헤더 근거도 없을 때)은
-  정지가 아니라 "carve undetermined" 로 이유와 함께 `journal.sh decision` 에 남기고 계속한다. 측정하지 못한 것을
-  부분 추출로 읽으면 못 한 측정 때문에 실행이 막힌다.
-- **`BLOCKED_ARCH`** 는 **아키텍처 자체가 아니라 도출기가 시그니처를 못 찾았을 때만** 선다.
-  arm32 라는 이유로 정지하지 않는다. "스테이지가 없다"가 아니라 "도구가 못 찾았다"이고,
-  이 구분을 흐리면 도구 결손이 펌웨어 판정으로 둔갑한다. 시그니처는 찾았지만 로드 베이스가
-  독립된 앵커 둘로 수렴하지 않은 스테이지(`state: unconfirmed`)는 `BLOCKED_ARCH` 가 아니라
-  **실행 불가로 표시하고 재도출**한다 (종료코드 0). 아키텍처 자체(`arch`)는 `stage_map.py --detect-arch` 로
-  도출한다 (`start` 가 첫 컨테이너를 `INPUT.md` 에 기록해 넘기고, `unknown` 이면 파이프라인이 다시 묻는다).
-  **`unknown` 을 기본값으로 대신하지 않는다:** 임시로 arm64 로 지도를 도출해 보고, 시그니처가 없으면 그 근거와
-  함께 `BLOCKED_ARCH` 로 선다 — 이때도 펌웨어의 한계가 아니라 도구의 결손이다.
-- **`BLOCKED_ASSET`** 의 커널 자산(`Image` · DTB · initrd · super)은 사람이 꺼내지 않는다. 표준 boot image
-  언팩이라 파이프라인이 Analyze 앞에서 `extract_boot_assets.sh` 로 `fw/` 에 적재하고, 적재한 뒤에도 필요한 자산이
-  없을 때만 선다. super 만 풀지 못한 경우(스크립트 종료코드 4)는 부분 적재이고 정지가 아니다.
-- **`BLOCKED_NO_INPUT_PATH`** 는 정적 도출만으로 서지 않는다. 표면이 `none` 인 부트로더가
-  입력 없이 커널까지 가는 것을 막게 되기 때문이다. 입력 대기(콘솔이 프롬프트에서 멈춤 등)가
-  관측되고 입력 경로가 없을 때 선다. 입력 대기는 **측정으로만** 센다: 표면이 `none` 인데
-  `input_wait_rounds`(기본 2) 회차 연속으로 새 칸 없이 `waiting_for_input`(콘솔이 조용한데 머신의
-  수신 폴링 카운터가 계속 늘어남. `uart_harness.py` 가 재서 `observation.json` 에 싣는다)이 참일 때다.
-  머신이 폴링을 보고하지 않으면 `null` 이고 그것만으로는 서지 않는다.
-- **`BLOCKED_ENV`** 의 환경 비교는 `~/.sboot/env.json`(현재)을 플러그인의 `env_manifest.json`
-  (요구)과 대조한다. 환경변수로 QEMU 바이너리를 직접 지정하면 이 비교는 건너뛰고 **건너뛰었다는
-  사실을 보고에 `skipped` 로 남긴다** (시험·직접 설치용). 그때는 `init` 의 최신 환경 보장이
-  성립하지 않는다. `init` 은 apt 패키지가 실제로 필요한데 root 가 아니고 `sudo -n true` 가 실패하면
-  (비밀번호 필요) 설치도 삭제도 하기 전에 종료코드 7 로 `BLOCKED_ENV` 를 낸다 (§14).
-- 예외 수가 임계를 넘으면 실행을 일찍 끝내는 조기 종료(`MAX_EXCEPTIONS`)는 **기본으로 꺼져
-  있다.** 켜면 그 회차의 관측은 거기서 끝난다.
-- 검증 우회가 필요한 지점에서 정지하는 **엄격 모드**는 설계에만 있다. 선택 경로와 정지
-  코드 이름이 아직 없다 (§11).
+- **`BLOCKED_CARVE`** only when the carve verdict is `false`. Verdict `true` · `false` · `null`; `null` (the family
+  `carve_disasm.py --family` names has no string/size criteria and the image has no container-header basis) is not a
+  stop: log "carve undetermined" and the reason via `journal.sh decision`, continue. Reading an unmeasured thing as
+  partial extraction blocks a run over a measurement not made.
+- **`BLOCKED_ARCH`** only when **the deriver found no signature, never because of the architecture itself**: never
+  raised merely because the image is arm32. It means "the tool did not find it", not "no stage"; blurring that turns a
+  tool gap into a firmware verdict. A stage with a signature whose load base did not converge on two independent
+  anchors (`state: unconfirmed`) is not `BLOCKED_ARCH`: **mark it non-runnable and re-derive** (exit code 0). `arch` is
+  derived with `stage_map.py --detect-arch` (`start` records the first container in `INPUT.md` and passes it; the
+  pipeline asks again if `unknown`). **Never substitute a default for `unknown`**: tentatively derive the map as arm64;
+  no signature → stop with `BLOCKED_ARCH` and that basis. That too is a tool gap, not a firmware limit.
+- **`BLOCKED_ASSET`**: kernel assets (`Image` · DTB · initrd · super) are never extracted by hand. Standard boot-image
+  unpack: the pipeline loads them into `fw/` with `extract_boot_assets.sh` before Analyze; raised only when needed
+  assets are still missing after loading. Only super failing to unpack (script exit code 4) is a partial load, not a
+  stop.
+- **`BLOCKED_NO_INPUT_PATH`** is not raised by static derivation alone (it would block surface-`none` bootloaders that
+  reach the kernel without input): only when an input wait is observed and no input path exists. Input waits count
+  **by measurement only**: surface `none` and `waiting_for_input` (console quiet while the machine's receive polling
+  counter keeps growing; `uart_harness.py` measures it into `observation.json`) true for `input_wait_rounds` (default 2)
+  consecutive rounds with no new rung. No polling report → `null`, which alone does not stop.
+- **`BLOCKED_ENV`** compares `~/.sboot/env.json` (current) with the plugin's `env_manifest.json` (required). QEMU binary
+  set directly by env var skips the comparison and **records the skip as `skipped` in the report** (tests, direct
+  installs); `init`'s latest-environment guarantee then fails. `init` needing apt packages, not root, `sudo -n true`
+  failing (password required) → exit code 7 `BLOCKED_ENV` before installing or deleting anything (§14).
+- Early exit on an exception-count threshold (`MAX_EXCEPTIONS`) is **off by default**; when on, that round's observation
+  ends there.
+- A **strict mode** that stops where a verification bypass is needed exists in design only; its selection path and stop
+  code name do not exist yet (§11).
 
-### 시도 소진
+### Attempt exhaustion
 
-회차 수가 아니라 **가능한 시도의 소진**이며, 셋이 동시에 성립할 때만 인정한다.
+Not the round count but **exhaustion of possible attempts**, recognized only when all three hold:
 
 ```
-(지문 정체 또는 A↔B 진동)
-AND static-analyzer 재도출에서 새 사실 0
-AND 담당 fixer 전원이 "시도할 변경 없음"
+(fingerprint stall or A↔B oscillation)
+AND no new facts from static-analyzer re-derivation
+AND every owner fixer answers "no change to try"
 ```
 
-- 정체 여부는 마지막 한 회차가 아니라 **최근 창(기본 3회차)** 으로 판정한다.
-- "새 사실 0" 은 분석가의 자기 신고가 아니라 `derived_facts.py` 가 **도출표에 늘어난 줄을
-  센 값**이다.
-- "fixer 소진" 도 **실제로 질의한 fixer 의 답변**이어야 한다.
+- Stall is judged over the **recent window (default 3 rounds)**, not the last round.
+- "No new facts" is not the analyst's self-report: `derived_facts.py` **counts the lines added to the derivation table**.
+- "Fixers exhausted" must be the answer of fixers **actually queried**.
 
-**정지 판정은 에이전트가 뒤집을 수 없다.** `stop=true` 인데 supervisor 가 계속을 지시하면
-파이프라인이 강제 정지하고 모순을 기록한다.
+**An agent cannot overturn a stop verdict.** `stop=true` with the supervisor ordering continue → the pipeline
+force-stops and records the contradiction.
 
-정지 시 `RESUME.md` 가 자동 생성된다: 도달 지점, 마지막 지문과 마지막 회차의 로그 경로(`kernel_log` ·
-`host_log` 가 있으면 함께), 시도한 변경과 각각의 효과, 아직 시도하지 않은 수단, 재개 명령. 진행 가이드의 몇
-단계인지는 적지 않는다 (재개하면 칸 목록에서 다시 판단한다). **정지는 중단이 아니라 인계이며 재개 가능하다.**
+A stop auto-generates `RESUME.md`: reached point, last fingerprint and last round's log paths (`kernel_log` ·
+`host_log` if present), attempted changes with effects, untried means, resume command. It omits the runbook step (resume
+re-judges it from the rung list). **A stop is a handoff, not an abort; it is resumable.**
 
-`runtime_round_cap`(기본 120)은 목표 판정이 아니라 런타임 한계이고, **이번 실행이 도는 회차만** 센다. 재개하면
-회차 번호는 그 워크스페이스가 이미 가진 가장 높은 번호(`rounds.jsonl` 과 `07_logs` 중 큰 쪽, 음성 시험의 9000 번대
-제외) 다음부터 이어서 매겨, 이전 회차의 콘솔 · 커널 로그 · 트레이스를 덮지 않고 `rounds.jsonl` 에 같은 번호가
-두 번 생기지 않는다. 번호를 읽지 못하면 1 부터 시작하고 덮일 수 있다고 알린다.
+`runtime_round_cap` (default 120) is a runtime limit, not a goal verdict, and counts **only rounds run in this
+execution**. On resume, round numbers continue after the workspace's highest (the larger of `rounds.jsonl` and
+`07_logs`, excluding the negative test's 9000s): earlier console · kernel logs · traces are not overwritten and
+`rounds.jsonl` never gets a number twice. Number unreadable → starts at 1, warns that overwriting may occur.
 
 ---
 
-## 11. 검증 — 게이트 3항
+## 11. Verification: 3 gates
 
 ```
-1단계  verify.py       → verdict_script.json    (측정)
-2단계  verifier 에이전트 → 원시 로그·바이트 재검증  (최종 판정)
+Step 1  verify.py        → verdict_script.json     (measurement)
+Step 2  verifier agent   → re-verifies raw logs and bytes  (final verdict)
 ```
 
-판정을 막는 것은 셋뿐이다. 목적은 하나 — **머신이나 에이전트가 만들어 낸 콘솔이 진짜
-부팅으로 읽히지 않게 하는 것.**
+Only three things block the verdict. One purpose: **keep a console made up by the machine or an agent from reading as
+a real boot.**
 
-**검증이 읽는 게스트 콘솔 = UART 콘솔(`console_N.txt`) + 메모리 덤프 커널 로그(`kernel_N.log`).**
-QEMU 호스트 진단 줄(`qemu-system-…: `)은 게스트 증거가 아니므로 `verify.py` 가 한 번 더
-걸러 낸다. 입력은 **워크스페이스와 회차에 묶는다** — 홈 폴더의 다른 실행 트레이스를 집지 않는다.
+**The guest console that verification reads = UART console (`console_N.txt`) + memory-dump kernel log
+(`kernel_N.log`).** QEMU host diagnostic lines (`qemu-system-…: `) are not guest evidence; `verify.py` filters them once
+more. Input is **bound to the workspace and round**: never pick up other runs' traces in the home folder.
 
-| # | 게이트 | 통과 조건 |
+| # | Gate | Pass condition |
 |---|---|---|
-| 1 | **소스 negative** | **실제로 빌드된** 머신 소스가 출력하는 문자열이 게스트 콘솔에 나타나지 않는다. 렉서 기반이라 이스케이프 · 인접 리터럴 · 문자 목록 · 바이트 배열 · ASCII 로 읽히는 상수까지 본다. UART 송신 호출 지점이 둘 이상이거나 stdout 에 쓰는 코드가 있거나 메모리 덤프 영역(`memdump_plan.json`, pstore 등) 안을 가리키는 정수 상수가 있으면 실패 |
-| 2 | **출력 출처** | 게스트 콘솔의 **고정 문자열**이 펌웨어 이미지 안에 존재한다 |
-| 3 | **입력 출처** | 머신이 자기 수신 버퍼를 채우지 않는다. chardev 콜백 밖(타이머 콜백 포함)의 수신 버퍼 쓰기, 자기 수신 콜백의 직접 호출, `pmemsave` 외의 모니터 명령이 있으면 실패 |
+| 1 | **Source negative** | Strings the **actually built** machine source prints do not appear on the guest console. Lexer-based: sees escapes · adjacent literals · char lists · byte arrays · constants readable as ASCII. Fails on 2+ UART send call sites, code writing to stdout, or an integer constant pointing inside the memory-dump region (`memdump_plan.json`, pstore etc.) |
+| 2 | **Output source** | **Fixed strings** on the guest console exist inside the firmware images |
+| 3 | **Input source** | Machine does not fill its own receive buffer. Fails on receive-buffer writes outside the chardev callback (timer callbacks included), direct calls of its own receive callback, or monitor commands other than `pmemsave` |
 
-판정: **`VERIFIED`(출처 검증 통과)** / **`UNVERIFIED`(출처 검증 실패)**.
-검증 우회가 있으면 **판정 문구에 건수를 병기**한다 (아래 「검증 우회 보고」).
+Verdict: **`VERIFIED (출처 검증 통과)`** / **`UNVERIFIED (출처 검증 실패)`**.
+With verification bypasses, **append the count to the verdict phrase** (see "Verification-bypass report").
 
-**출처 검증 통과는 부팅 완주를 뜻하지 않는다.** 도달 여부는 마일스톤으로 따로 본다.
+**Source verification passing does not mean the boot completed**; reach is seen separately, by milestone.
 
-### 참고 지표 (게이트 아님 — 측정해서 보고만 한다)
+### Reference metrics (not gates: measured and reported only)
 
-체인 PC 트레이스 · 검증 양방향 · 스토리지 이중 구동 · 우회 기록.
-전부를 통과 조건으로 두면 실제 진전이 `FORCED` 하나로 묻히므로 판정에서 뺐다.
+Chain PC trace · verification both directions · storage dual drive · bypass record.
+As pass conditions they would bury real progress under a single `FORCED`, so they are out of the verdict.
 
-- 체인 PC 트레이스는 `stage_map.json` 의 **`entry_pc` 하나**로 감시하고 검증한다.
-- 검증 양방향은 훼손한 매체로 회차를 한 번 더 돌린 콘솔(`07_logs/avb_negative.txt`)을 입력으로
-  한다. 돌린 적이 없으면 **"입증하지 못함"으로 보고하고 우회로 세지 않는다.**
-- 우회 기록은 줄 수가 아니라 **4항목 · 부작용 · 패치 표 행 대응**을 본다 (§7).
-- 혼합 아키텍처 머신(머신 소스에 핸드오프 틱이 있는 것)의 `STATIC.md` **주소 창 표**(`address windows`, 열 열 개)는
-  표가 있는지, 열이 모자라지 않는지, 창 수, `security_effect` 가 빈 행 수를 `address_windows` 로 **보고만 한다.**
-  판정과 게이트 수는 바뀌지 않는다.
+- Chain PC trace is watched and verified by **the single `entry_pc`** in `stage_map.json`.
+- Verification both directions takes the console of one more round on a corrupted medium (`07_logs/avb_negative.txt`).
+  Never run: report **"입증하지 못함"** (not proven), do not count it as a bypass.
+- Bypass record is judged by **4 fields · side effect · patch-table row correspondence**, not line count (§7).
+- Mixed-architecture machine (machine source has a handoff tick): the `STATIC.md` **주소 창 표** (`address windows`, ten
+  columns) is only **reported** as `address_windows`: table present, columns missing, window count, rows with empty
+  `security_effect`. The verdict and the gate count do not change.
 
-### 항목 2 의 대조 범위
+### Scope of gate 2's comparison
 
-**런타임 조립분(`%d`·`%s` 치환값)은 대조하지 않는다.** 콘솔의 숫자는 펌웨어 안에 없는
-것이 정상이며, 그것을 미발견으로 세면 진짜 콘솔이 실패로 뜬다.
-콘솔은 같은 UART 를 쓰는 **모든 펌웨어 성분**(부트로더 · UART 를 같이 쓰는 다른 성분 · 커널)이 함께
-찍으므로, 대조 대상도 `02_unpacked/` 의 성분 전부다. 압축된 커널·램디스크는 풀어서 대조한다
-(`verify_prep.py`).
+**Runtime-assembled parts (`%d` · `%s` substitutions) are not compared**: console numbers are normally not in the
+firmware, and counting them as not found fails a genuine console.
+The console is printed by **every firmware component** sharing that UART (bootloader · other UART-sharing components ·
+kernel), so comparison targets are all components in `02_unpacked/`. Compressed kernel and ramdisk are decompressed
+first (`verify_prep.py`).
 
-- **우리가 만든 바이트는 근거가 되지 않는다.** `lu_provenance.json` 에서 `synthesized` ·
-  `forged` 인 파티션과 합성한 매체 이미지(계획이 이름 붙인 파티션에 우리가 쓴 커맨드라인을 담고 있다)는 참조
-  집합에서 뺀다.
-- 통과 기준은 단어 비율이고, 거기에 **줄 형태 비교의 미발견 목록**(런타임 조립 · 서식+함수명 ·
-  의심)을 보고한다. 의심 형태는 표시할 뿐 게이트를 내리지 않는다. 비교하지 못한 형태는
-  `unchecked` 로 센다. 영문 단어는 큰 이미지 어디에나 있으므로 **"줄 단위로 전부 확인했다"고
-  말하지 않는다.**
+- **Bytes we made are not evidence.** Partitions `synthesized` or `forged` in `lu_provenance.json` and the synthesized
+  medium image (it holds the command line we wrote into the plan-named partition) leave the reference set.
+- Pass criterion is the word ratio; the **line-shape comparison's not-found list** (runtime assembly · format +
+  function name · suspicious) is reported. Suspicious shapes are marked only, not gated. Shapes that could not be
+  compared count as `unchecked`. English words are everywhere in a large image: **never claim "every line was checked
+  line by line."**
 
-### 검증 우회 보고 (게이트 아님 — 판정 문구에 반드시 병기)
+### Verification-bypass report (not a gate: must be appended to the verdict phrase)
 
-게이트가 답하는 것은 "이 콘솔이 펌웨어에서 나왔는가"이고, 이 보고가 답하는 것은 **"펌웨어의
-검증이 실제로 계산됐는가"** 다. 게이트로 두면 해시를 하드웨어 엔진으로 하는 펌웨어는 영원히
-`UNVERIFIED` 가 되어 출처 검증의 의미가 흐려진다. 그래서 보고로 두되 **빼먹을 수 없게** 한다.
+The gate answers "did this console come from the firmware"; this report answers **"was the firmware's verification
+actually computed"**. As a gate, a hardware-engine-hash firmware would be `UNVERIFIED` forever and source verification
+would lose its meaning. So it is a report, but **one that cannot be skipped.**
 
-| 신호 | 근거 |
+| Signal | Basis |
 |---|---|
-| 우회 장부의 검증 우회 행 | 표지 `F`, 또는 `avb` · `digest` · `memcmp` · `unlock` · `verifiedboot` · `sbc` 가 든 행 |
-| 매체의 위조 | `lu_provenance.json` 의 `forged`, AVB 푸터 매직 |
-| 이미지 수정 | `lu_provenance.json` 의 `modified` |
-| 펌웨어 자신의 상태 줄 | 게스트 콘솔에 찍힌 보안 상태 문자열. **머신이 분기를 바꿔 고른 값**일 수 있으므로 보고에 싣는다. 어떤 문자열인지는 펌웨어마다 다른 사실이라 static-analyzer 가 `status_tokens.txt` 로 도출하고, 스크립트에는 벤더 문자열이 없다 (파일이 없으면 찾지 않았다고 보고에 쓴다) |
-| 음성 시험 | 훼손한 매체에서 검증이 실패하지 않으면 우회 (스텁된 검증은 항상 "같음"이다) |
+| verification-bypass rows in the bypass ledger | mark `F`, or rows containing `avb` · `digest` · `memcmp` · `unlock` · `verifiedboot` · `sbc` |
+| forged medium | `forged` in `lu_provenance.json`, AVB footer magic |
+| image modification | `modified` in `lu_provenance.json` |
+| firmware's own status line | Security-state string on the guest console. May be a **value the machine chose by changing a branch**, so it goes in the report. Which string is a per-firmware fact: static-analyzer derives it into `status_tokens.txt`; scripts hold no vendor strings (file absent: the report says it was not looked for) |
+| negative test | Verification not failing on a corrupted medium is a bypass (a stubbed verification always says "equal") |
 
-`verify_bypass {count, signals[], status}` 가 `verdict_script.json` 에 들어가고, `count` 가
-0 보다 크면 판정 문구는 다음과 같다.
+`verify_bypass {count, signals[], status}` goes into `verdict_script.json`; `count` above 0 makes the verdict phrase:
 
 ```
 VERIFIED (출처 검증 통과) · 검증 우회 N건 · verify_ok: reached_bypassed
 ```
 
-그 실행의 등급 보고는 **"F2 (verify_ok 우회 N건)"** 이고, `VERIFICATION.md` 의 첫 줄에 같은
-건수를 쓴다 (§3). 이것은 등급을 낮추는 규칙이 아니라 **도달을 정직하게 서술하는 규칙**이다.
+That run's grade report is **"F2 (verify_ok 우회 N건)"**, and the first line of `VERIFICATION.md` states the same count
+(§3). This does not lower the grade; it is a **rule that states the reach honestly.**
 
-**음성 시험은 공짜가 아니다.** 1 단계가 통과한 F2 이상의 실행에서 파이프라인이 매체 사본의 한
-비트를 훼손해 회차를 **한 번 더** 돌리고(최대 `run_timeout` 초 + 매체 복사), `verify.py` 를 두 번
-측정한다. 회차 번호는 실제 회차와 겹치지 않게 9000 번대이고 콘솔은 `07_logs/avb_negative.txt` 에만
-둔다. `negative_test: false` 로 끄면 보고가 "펌웨어의 검증은 증명되지 않음"이라고 말한다 —
-통과했다는 뜻이 아니다.
+**The negative test is not free.** In an F2-or-above run where step 1 passed, the pipeline corrupts one bit of a medium
+copy, runs a round **once more** (at most `run_timeout` seconds + the medium copy) and measures `verify.py` twice. Round
+number in the 9000s, never overlapping a real round; console only in `07_logs/avb_negative.txt`. `negative_test: false`
+turns it off; the report then says "펌웨어의 검증은 증명되지 않음" (the firmware's verification is not proven), which does not mean it passed.
 
-### 완화해도 지키는 것
+### Kept even when relaxed
 
-| 규칙 | 왜 |
+| Rule | Why |
 |---|---|
-| **추측 스텁 금지** | 특히 적응형 토글. 잘못된 분기로 보내고 다른 펌웨어에서 재현되지 않는다 |
-| **우회는 우회로 표기** | `bypasses.md` 4항목. 부작용 항목이 정체 시 가장 먼저 참조된다. 비우면 무효 |
-| **도달하지 못한 지점은 그렇게 기록** | |
-| **검증 결과 자체는 위조하지 않는다** | 상태 워드는 바꿔도 반환값·실패 출력은 둔다. **예외는 아래 하나뿐이고, 사용자가 아직 승인하지 않은 잠정 예외다** |
+| **No speculative stubs** | Adaptive toggles above all. Wrong branch; does not reproduce on other firmware |
+| **A bypass is labelled a bypass** | `bypasses.md` 4 fields. `부작용` is consulted first when stalled. Empty = invalid |
+| **A point not reached is recorded as not reached** | |
+| **Never forge the verification result itself** | Status words may change; return values and failure output stay. **The only exception is below, and it is a provisional exception the user has not yet approved** |
 
-### 유일한 예외 — 해시를 하드웨어 엔진이 계산하는 펌웨어 (잠정)
+### The only exception: firmware whose hash is computed by a hardware engine (provisional)
 
-> **이 예외는 규칙을 완화한 것이고, 사용자의 결정을 받지 않았다.** 0.28.0 이전의 규칙에는 예외가
-> 없었다. 0.29.1 이전에 있던 설계 문서(삭제됨. git 이력의 1d47260 이후로 복구할 수 있다)의 권고를
-> 따라 넣었을 뿐 사용자가 명시적으로 답한 기록이 없다. 그래서 **잠정**이다. 사용자가 반대하면 이 절을
-> 지우고 위 표의 예외 문구를 되돌린다 — 규칙은 예외 없이 원래대로 돌아간다. 아래 (c) 의 엄격
-> 모드도 그 결정이 날 때까지 고를 경로가 없다.
+> **This exception relaxes a rule, and the user has not decided on it.** Releases before 0.28.0 had no exception. It
+> went in only on the advice of a design document that existed before 0.29.1 (deleted; recoverable from git history
+> after 1d47260); no explicit user answer is recorded. So it is **provisional**. If the user objects, delete this
+> section and restore the exception wording in the table above: the rule returns to its original, exception-free form.
+> The strict mode in (c) below also has no path to select until that decision.
 
-"반환값은 두고 상태 워드만 바꾼다"는 전제는 **이미지도 검증 코드도 벤더 것이라 해시·서명이
-소프트웨어로 무패치 통과한다**는 데 서 있다. 해시가 하드웨어 엔진(SMC → 모니터 → 엔진)에서
-계산되는 펌웨어는 이 전제가 거짓이다. 엔진이 없으면 모든 digest 가 틀리게 계산된다.
-이때만 비교 결과를 바꾸는 패치(반환값 변경 포함)를 **다음 순서로** 허용한다.
+"Keep the return value, change only the status word" assumes **image and verification code are both the vendor's, so
+hash and signature pass unpatched in software**. For a firmware whose hash is computed in a hardware engine (SMC →
+monitor → engine) that is false: without the engine every digest is wrong. Only then is a patch that changes the
+comparison result (return value included) allowed, **in this order**:
 
-| 순서 | 내용 |
+| Order | Content |
 |---|---|
-| (a) | **엔진을 모델링(M)** 해 digest 가 실제로 계산되게 한다. 정직한 길이다. 실현 가능성은 **아직 시험하지 않았다** |
-| (b) | (a) 가 안 되고 **아래 선행 조건이 갖춰졌을 때만** 비교 패치를 허용하되 **표지 `F` · 검증 우회 장부 · 칸 `reached_bypassed` · 음성 시험**을 모두 갖춘다 |
-| (c) | (a) 도 (b) 도 정직하게 할 수 없거나 **엄격 모드**이면 정지한다. 엄격 모드를 고르는 경로는 **미구현**이다 |
+| (a) | **Model the engine (M)** so digests are actually computed. The honest way. Feasibility **not yet tested** |
+| (b) | Only if (a) fails **and only when the preconditions below are met**: comparison patch allowed, with **mark `F` · verification-bypass ledger · rung `reached_bypassed` · negative test** all in place |
+| (c) | If neither (a) nor (b) can be done honestly, or in **strict mode**: stop. The path to choose strict mode is **unimplemented** |
 
-**(b) 의 문을 여는 것은 도출된 사실이고 fixer 의 판단이 아니다.** 판단하는 쪽과 고치는 쪽이 같으면
-고칠 대상을 만들기 위해 없는 원인을 지목하게 된다 (§4).
+**What opens (b) is a derived fact, not a fixer's judgement.** If the judge is also the fixer, it names a nonexistent
+cause to create something to fix (§4).
 
-| 선행 조건 | 기록 | 기계가 확인하는가 |
+| Precondition | Record | Machine-checked? |
 |---|---|---|
-| 해시가 하드웨어 엔진에서 계산된다 | static-analyzer 가 `STATIC.md` 의 표에 첫 칸이 `hash_engine`, 둘째 칸이 `hardware` 인 행을 쓴다. 근거 칸에는 해시 경로가 SMC 나 엔진 MMIO 로 나가는 지점(함수 주소 · SMC id)을 적는다. **fixer 는 이 행을 쓰지 못한다** | **행의 유무와 모양만 확인한다 (구현됨).** 이번 회차에 새로 쓰거나 고친 우회 기록이 표지 `F` 이고 해시 · 다이제스트 · 서명 비교를 바꾸며 종류 `M` 이 아니면, `check_change.sh` 가(`verify_gates.py` 장부 검사, 문제 종류 `hash_engine_row_missing`) 사용할 수 있는 `hash_engine` 행이 없을 때 종료코드 2 로 반려하고 기록의 번호와 빠진 행의 모양을 알린다. 사용할 수 있는 행은 값이 `hardware` 이고, 근거 칸에 `0x` 주소(함수 주소 · SMC id)가 있고, 코드 펜스 밖에 있는 것이다. 형식은 표 행 말고 한 줄 `hash_engine: hardware (evidence: ...)` 도 읽는다. `STATIC.md` 는 추가 전용이라 **마지막으로 사용할 수 있는 행이 이긴다.** **확인하지 않는 것:** 누가 그 행을 썼는지(fixer 가 쓰지 못한다는 것), (a) 가 정말 불가능했는지, 해시 · 다이제스트 · 서명이라는 말이 없는 기록. |
-| (a) 가 안 된다 | fixer 가 우회 기록의 `이유` 에 시도한 모델링(회차 번호)과 막힌 지점을 적는다 | **아니오.** 기계는 (a) 의 실현 불가를 판정하지 못한다. verifier 가 `이유` 를 읽고 `VERIFICATION.md` 에 싣는다 |
+| The hash is computed in a hardware engine | static-analyzer writes a `STATIC.md` table row whose first cell is `hash_engine` and second cell is `hardware`; the evidence cell gives where the hash path leaves via SMC or engine MMIO (function address · SMC id). **A fixer cannot write this row** | **Only row presence and shape are checked (implemented).** A bypass record newly written or edited this round with mark `F` that changes a hash · digest · signature comparison and is not kind `M`: `check_change.sh` (via the `verify_gates.py` ledger check, problem kind `hash_engine_row_missing`) rejects with exit code 2 when no usable `hash_engine` row exists, naming the record's number and the missing row shape. Usable row: value `hardware`, a `0x` address in the evidence cell (function address · SMC id), outside a code fence. The one-line form `hash_engine: hardware (evidence: ...)` is read too. `STATIC.md` is append-only: **the last usable row wins.** **Not checked:** who wrote the row (that a fixer cannot), whether (a) was really impossible, records lacking the words hash · digest · signature |
+| (a) fails | a fixer writes in the bypass record's `이유` the modeling attempted (round number) and where it got stuck | **No.** A machine cannot judge that (a) is infeasible; the verifier reads `이유` and puts it in `VERIFICATION.md` |
 
-첫 조건은 **행이 있고 쓸 만한 모양인가**만 기계가 확인한다. **그 행을 누가 썼는가**(fixer 는 쓰지 못한다)와
-**(a) 가 정말 불가능했는가**는 기계가 확인하지 못해 `fixer-secureboot` 프롬프트와 verifier 가 집행한다. (b) 로 만든
-우회는 모두 `VERIFICATION.md` 첫 줄의 **검증 우회 N건**으로 드러나고, 보고(`verify_bypass.hash_engine`)가 그
-우회가 기대는 행의 유무와 행이 없는 기록(`unbacked`)을 싣는다. 이 표의 두 조건은
-**필요 조건이지 충분 조건이 아니다** — 갖춰졌다고 해서 그 우회가 정당하다는 증명이 되지 않는다.
+**Who wrote the row** (a fixer cannot) and **whether (a) was really impossible** are enforced by the `fixer-secureboot`
+prompt and the verifier. Every (b) bypass shows up in the **검증 우회 N건** on the first line of `VERIFICATION.md`; the
+report (`verify_bypass.hash_engine`) carries whether the row that bypass relies on exists and the rowless records
+(`unbacked`). Both conditions are **necessary, not sufficient**: meeting them does not prove the bypass justified.
 
-- 이 예외는 **하드웨어 해시 경로에만** 적용한다. 소프트웨어 해시 펌웨어는 그대로 무패치로
-  통과해야 하고, 통과하지 못하면 우리가 준 입력이 틀린 것이다.
-- 허용되는 것은 **비교 결과를 바꾸는 것**이다. 머신이 성공 문자열을 출력하거나 실패 출력을
-  지우는 것은 여전히 규칙 7 위반이다.
-- 펌웨어가 읽는 퓨즈 · 수명주기 · 잠금 값은 도출할 수 없다 (실기기의 값이다). 이 값이 검증
-  경로를 바꾸면 `STATIC.md` 에 `security_effect: true` 로 기록한다. 펌웨어 자신의 보안 상태
-  로그 줄은 위 보고에 실린다.
-
-## 12. 기록
-
-모든 실행은 기록한다. **기록 없이 완료 보고를 하지 않는다.**
-시각은 반드시 실제 `date` 출력을 사용한다.
-
-### 사람이 읽는 기록 — `JOURNAL.md` (`scripts/journal.sh`, 추가 전용)
-
-| 시점 | 명령 |
-|---|---|
-| 명령 시작·완료 | `session-start` / `session-end` |
-| 회차 시작·완료 | `try-start` / `try-end` |
-| 단계 경계 | `phase` |
-| 자동 결정 | `decision` |
-| **사용자 입력 원문** | `prompt` |
-| **시도 전 가설** | `hypothesis` |
-| **정지점 해결 경위** | `resolution` |
-
-사용자 입력은 **요약하지 않고 원문 그대로** 남긴다. 실행이 멈췄을 때 어떤 지시로 그 방향을
-택했는지가 가장 먼저 사라지는 정보이며, 요약된 지시는 지시가 아니다.
-틀린 가설도 지우지 않는다 — 무엇을 배제했는지가 기록이다.
-
-### 기계가 읽는 기록 (`scripts/record.py`, 추가 전용)
-
-| 파일 | 내용 |
-|---|---|
-| `metrics.jsonl` | 시간·토큰 측정 이벤트 |
-| `rounds.jsonl` | 회차 1건 = 1줄 (지문·분류·fixer·변경키·효과·**변경 사유**) |
-| `blockers.jsonl` | 관측으로 확인된 하드 블로커 |
-| `prompts.jsonl` | 사용자 입력 원문 |
-| `resolutions.jsonl` | 정지점 해결 경위 |
-
-**fixer 를 지정한 회차는 `rationale`(변경 사유)이 필수다.** 없으면 `rationale_missing` 으로
-표시된다. 사유가 없는 회차는 나중에 무엇을 왜 바꿨는지 되짚을 수 없다.
+- Applies **only to the hardware-hash path.** A software-hash firmware must still pass unpatched; if it does not, our
+  input is wrong.
+- Allowed: **changing the comparison result.** The machine printing a success string or erasing failure output is
+  still a rule 7 violation.
+- Fuse · lifecycle · lock values the firmware reads cannot be derived (real-device values). If one changes the
+  verification path, record `security_effect: true` in `STATIC.md`. The firmware's own security-state log lines go in
+  the report above.
 
 ---
 
-## 13. 자율 실행
+## 12. Records
 
-실행 명령은 시작하면 끝까지 자율이다. `AskUserQuestion` 을 호출하지 않는다.
-모든 분기는 자동 결정하고 `journal.sh decision` 으로 남긴다.
+Record every run. **No completion report without records.** Timestamps come from the real `date` output.
 
-**예외는 없다.** 등급은 `start` 의 인자로만 받고 기본값은 `F2` 다. 세팅 시점의 질문조차
-없앤 이유는, 물을 것이 있으면 실행이 사람을 기다리게 되고 그 대기가 자율 실행의 의미를
-없애기 때문이다.
+### Human-readable record: `JOURNAL.md` (`scripts/journal.sh`, append-only)
+
+| When | Command |
+|---|---|
+| command start / finish | `session-start` / `session-end` |
+| round start / finish | `try-start` / `try-end` |
+| phase boundary | `phase` |
+| automatic decision | `decision` |
+| **user input, verbatim** | `prompt` |
+| **hypothesis before an attempt** | `hypothesis` |
+| **stop-point resolution history** | `resolution` |
+
+Record user input **verbatim, never summarized**: when a run stalls, the instruction that chose the direction is the
+first thing lost, and a summarized instruction is not an instruction. Keep wrong hypotheses: what was ruled out is the
+record.
+
+### Machine-readable records (`scripts/record.py`, append-only)
+
+| File | Content |
+|---|---|
+| `metrics.jsonl` | time · token measurement events |
+| `rounds.jsonl` | 1 round = 1 line (fingerprint · classification · fixer · change key · effect · **change rationale**) |
+| `blockers.jsonl` | hard blockers confirmed by observation |
+| `prompts.jsonl` | user input, verbatim |
+| `resolutions.jsonl` | stop-point resolution history |
+
+**A round that assigns a fixer requires `rationale` (the change rationale).** Missing: flagged `rationale_missing`.
+Without it nobody can later trace what was changed and why.
 
 ---
 
-## 14. 명령
+## 13. Autonomous execution
 
-**명령은 넷이고, 실행 명령은 `start` 하나다.**
+A run command is autonomous from start to end. Never call `AskUserQuestion`. Decide every branch automatically, record
+it with `journal.sh decision`.
 
-| 명령 | 역할 |
+**No exceptions.** The grade comes only from `start`'s argument, default `F2`. Even the setup-time question is gone:
+anything to ask makes the run wait for a person, and that wait defeats autonomous execution.
+
+---
+
+## 14. Commands
+
+**Four commands; `start` is the only run command.**
+
+| Command | Role |
 |---|---|
-| `/sboot-rehost:init [--clean] [--wipe-workspaces] [--replace-unmarked]` | **설치 후 1회.** 옛 환경 정리 → QEMU 10.2.2 기준 빌드 + 의존성 + 작업 폴더 (약 18분) |
-| **`/sboot-rehost:start [F1\|F2\|F3]`** | **실행.** 펌웨어 인식 → 계열 판별 → 워크스페이스 → 도출 → 매체 → 머신 빌드 → 회차 루프 → 검증 → 재현 키트까지 자율 진행 |
-| `/sboot-rehost:status` | 진행·검증·정지 요약 (조회 전용) |
-| `/sboot-rehost:export` | 재현 키트 재생성 |
+| `/sboot-rehost:init [--clean] [--wipe-workspaces] [--replace-unmarked]` | **Once after install.** Clean old environment → QEMU 10.2.2 baseline build + dependencies + workspace root (about 18 min) |
+| **`/sboot-rehost:start [F1\|F2\|F3]`** | **Run.** Recognize firmware → detect family → workspace → derive → medium → build machine → round loop → verify → reproduction kit, autonomously |
+| `/sboot-rehost:status` | Progress · verification · stop summary (read-only) |
+| `/sboot-rehost:export` | Regenerate the reproduction kit |
 
-`init` 은 **옛 환경을 먼저 지운다.** 첫 단계는 옛 버전 캐시다. 캐시는 버전마다 폴더가 남고,
-옛 폴더가 있으면 어떤 경로로든 옛 스킬·에이전트가 다시 로드될 수 있다. 세션이 이미 로드한
-것은 캐시를 지워도 바뀌지 않으므로, 옛 버전을 로드 중이면 **거기서 멈추고 재시작을 요구한다**
-— 정리했다고 보고하면서 옛 코드로 계속 도는 것이 가장 나쁘다.
+`init` **deletes the old environment first**, starting with old version caches (an old folder can get old skills or
+agents loaded again). Deleting the cache does not change what the session already loaded: if an old version is loaded,
+**stop there and require a restart**; reporting "cleaned" while running old code is the worst outcome.
 
-정리 범위는 캐시에서 끝나지 않는다. 플러그인이 만든 **도구 체인과 파생물**이 옛 것으로
-남아 있으면 최신 플러그인으로 진행한다고 믿는 사용자가 옛 QEMU 로 돌기 때문이다.
-**옛 것인지의 판정은 플러그인 버전이 아니라 `env_manifest.json` 의 `env_revision` 으로 한다**
-(문서만 고쳐도 오르는 버전 때문에 18분을 들일 이유가 없다).
+Cleanup goes beyond the cache: an old **toolchain and derived artifacts** leave the user on an old QEMU. **Old is judged
+by `env_revision` in `env_manifest.json`, not plugin version** (doc-only edits raise the version; no reason to spend 18
+minutes).
 
-| 층 | 대상 | 기본 | `--clean` |
+| Layer | Target | Default | `--clean` |
 |---|---|---|---|
-| L1 플러그인 | 캐시의 옛 버전 폴더, `__pycache__` | 삭제 | 같음 |
-| L2 도구 체인 | `~/qemu-build` 의 트리·tarball, `~/.sboot/env.json`, init 이 설치한 pip 모듈 | **매니페스트와 어긋날 때만** 삭제 후 재구축 | 무조건 |
-| L3 임시·파생물 | `/tmp/sboot_*`, `~/rehost/_traces/run_*.log` | 마지막 수정이 1시간 이전인 것 | 전부 |
-| L4 워크스페이스 | `rehost_workspaces/<id>` | **보존.** 옛 버전이 만든 것을 보고만 | `--wipe-workspaces` 일 때만, **삭제가 아니라 `_archive/<id>_<시각>` 으로 이동** |
+| L1 plugin | old version folders in the cache, `__pycache__` | delete | same |
+| L2 toolchain | trees and tarballs in `~/qemu-build`, `~/.sboot/env.json`, pip modules `init` installed | **delete and rebuild only if they differ from the manifest** | always |
+| L3 temp · derived | `/tmp/sboot_*`, `~/rehost/_traces/run_*.log` | last modified over 1 hour ago | all |
+| L4 workspace | `rehost_workspaces/<id>` | **kept**; only reports what old versions made | only with `--wipe-workspaces`, **moved to `_archive/<id>_<timestamp>`, not deleted** |
 
-- **지우는 것은 이 플러그인이 만들었다는 표지가 있는 것뿐이다.** 표지 없는 QEMU 트리·tarball·
-  `env.json` 은 `--clean` 이어도 지우지 않고 이유와 함께 보고한다. `--replace-unmarked` 는
-  그 트리를 지우지 않고 **옆으로 옮긴** 뒤 새로 만든다.
-- `init` 은 **패치를 적용하지 않은 기준(pristine) QEMU** 만 만든다. 코어 패치는 계열마다
-  달라 Build 가 적용하며, 시작 때 `qemu_tree.sh reset` 으로 이전 펌웨어가 트리에 더한 것을
-  되돌린다. 그래서 패치 세트는 재구축 조건이 아니다.
-- 지운 것은 **경로와 크기**, 지우지 못한 것은 **이유**를 보고한다. 재구축(약 18분)은
-  시작 전에 알린다. `check_env.sh` 가 같은 비교를 하고 어긋나면 `BLOCKED_ENV` 로 `init` 을
-  안내한다.
-- **sudo 사전 점검.** `init` 은 백그라운드로 돌아 비밀번호에 답할 사람이 없다. 그래서 `setup_env.sh` 는
-  설치든 삭제든 시작하기 **전에**, apt 패키지가 실제로 필요하고(`dpkg-query` 로 가린다) root 가 아니면
-  `sudo -n true` 로 시험한다. 실패하면 아무것도 설치하거나 지우지 않고 종료코드 **7**(`BLOCKED_ENV`)로 멈추며,
-  실제로 없는 패키지만 적은 `sudo apt-get update && sudo apt-get install -y …` 줄을 낸다. 사용자가 터미널에서 한
-  번 실행하고 `init` 을 다시 부르면 이어진다. 묻지 않는다. `--dry-run` 이 같은 점검을 하고, 계획 JSON 의 `apt`
-  (`needed` · `checked` · `missing` · `sudo`)로 알린다.
+- **Delete only what carries a mark that this plugin made it.** Unmarked QEMU trees · tarballs · `env.json` are not
+  deleted even with `--clean`; they are reported with the reason. `--replace-unmarked` does not delete such a tree: it
+  **moves it aside** and builds a new one.
+- `init` builds only the **pristine QEMU, no patches.** Core patches differ per family and Build applies them; start
+  runs `qemu_tree.sh reset` to undo the previous firmware's additions. So the patch set is not a rebuild condition.
+- Report the **path and size** of what was deleted and the **reason** for what was not. Announce the rebuild (about 18
+  min) before starting. `check_env.sh` makes the same comparison; mismatch → `BLOCKED_ENV`, points to `init`.
+- **sudo preflight.** `init` runs in the background; nobody can answer a password. Before installing or deleting
+  anything, `setup_env.sh` checks: apt packages actually needed (`dpkg-query`) and not root → try `sudo -n true`. On
+  failure: installs and deletes nothing, stops with exit code **7** (`BLOCKED_ENV`), prints
+  `sudo apt-get update && sudo apt-get install -y …` with only the packages actually missing. The user runs it once in a
+  terminal, then calls `init` again. It never asks. `--dry-run` runs the same check and reports it in the plan JSON's
+  `apt` (`needed` · `checked` · `missing` · `sudo`).
 
-`init` 을 분리해 둔 이유는 **QEMU 빌드가 18분**이기 때문이다. 실행 명령 안에 넣으면
-리호스팅을 시작한 줄 아는 사용자를 그만큼 기다리게 한다. 환경은 펌웨어가 몇 개든
-한 번만 만들면 된다.
+`init` is separate because the **QEMU build takes 18 minutes**; inside the run command it would make a user who thinks
+rehosting started wait. Build the environment once, however many firmwares.
 
-`start` 는 **상태를 보고 스스로 다음을 정한다.**
+`start` **reads the state and picks the next step itself.**
 
-| 상태 | 동작 |
+| State | Action |
 |---|---|
-| 작업 폴더·의존성 없음 | `BLOCKED_ENV` 로 정지하고 **`init` 을 안내** |
-| `_inbox/` 비어 있음 | 펌웨어를 넣으라고 안내하고 **종료** |
-| 펌웨어 있음 | 인식 → 계열 판별 → 워크스페이스 → 언팩 → `INPUT.md` 슬롯표 → 끝까지 진행 |
-| 워크스페이스가 이미 있음 | 이어서 진행 (재개). `.sboot_version` 을 새로 쓰거나 덮어쓰지 않는다 |
+| no workspace root or dependencies | stop with `BLOCKED_ENV` and **point to `init`** |
+| `_inbox/` empty | tell the user to put firmware in, and **exit** |
+| firmware present | recognize → detect family → workspace → unpack → `INPUT.md` slot table → proceed to the end |
+| workspace already exists | continue (resume); do not write or overwrite `.sboot_version` |
 
-등급은 인자로만 받고 기본값은 **F2**. 질문하지 않는다.
+The grade comes only as an argument, default **F2**. No questions.
 
-새 워크스페이스는 만든 플러그인의 버전을 루트의 `.sboot_version` 에 적는다. 표지가 없거나
-다른 워크스페이스는 `init` 이 옛 버전이 만든 것으로 **보고만** 한다 (재개 때 임의로 채우지
-않는다).
+A new workspace writes the creating plugin's version into the root `.sboot_version`. A workspace with no mark or a
+different one is only **reported** by `init` as made by an old version (resume never fills it in).
 
-흐름: `init` → `_inbox/` 에 펌웨어 배치 → `start` → (필요하면) `export`
+Flow: `init` → put firmware in `_inbox/` → `start` → (if needed) `export`
 
-> `rehost-*` 접두가 붙은 옛 명령은 전부 삭제됐다. 명령 목록에 남아 있으면
-> 옛 버전이 로드된 것이다.
+> Old `rehost-*` commands are all deleted; one left in the command list means an old version is loaded.
 
-## 15. 작업 디렉터리
+## 15. Working directory
 
 ```
 <cwd>/rehost_workspaces/
-├── _inbox/                      펌웨어 배치 위치
-├── .active                      기본 대상 id (start 가 지금 진행하는 워크스페이스로 씀)
+├── _inbox/                      where firmware is placed
+├── .active                      default target id (start writes the workspace it is currently working on)
 └── <id>/
-    ├── .sboot_version           이 워크스페이스를 만든 플러그인 버전 (표지)
-    ├── INPUT.md                 입력 슬롯표 (start 가 씀: model · build · target · bootloader_path · has_super ·
-    │                            arch · bl_surface · soc_family 와 각 근거. 값마다 출처가 있고 없으면 unknown)
-    ├── STATIC.md                도출 기록 (추가 전용)
-    ├── stage_map.json           스테이지 지도 (도출, 스키마 v2)
-    ├── PROGRESS.md              회차 이력 (사람)
-    ├── JOURNAL.md               세션·경위 기록 (사람, 추가 전용)
-    ├── RESUME.md                정지 시 인계 문서 (자동 생성)
+    ├── .sboot_version           plugin version that made this workspace (mark)
+    ├── INPUT.md                 input slot table (written by start: model · build · target · bootloader_path · has_super ·
+    │                            arch · bl_surface · soc_family, each with its basis; every value has a source, unknown if none)
+    ├── STATIC.md                derivation record (append-only)
+    ├── stage_map.json           stage map (derived, schema v2)
+    ├── PROGRESS.md              round history (human)
+    ├── JOURNAL.md               session and history record (human, append-only)
+    ├── RESUME.md                handoff document on a stop (auto-generated)
     ├── metrics/rounds/blockers/prompts/resolutions.jsonl
-    ├── fingerprint.json         마지막 회차 지문
-    ├── observation.json         마지막 회차 관측 문서
-    ├── verdict_script.json      게이트 3항 + 참고 지표 + 검증 우회 보고 측정
-    ├── VERIFICATION.md          verifier 최종 판정
-    ├── ANALYSIS.md              소요·비용·해결 경위 분석
-    ├── milestone_tokens.txt     목표 단계별 관측 문자열 + 채널 (도출)
-    ├── memdump_plan.json        메모리 덤프 채널의 영역 (도출, 있을 때만)
-    ├── kernel_task_regex.txt    커널 줄의 태스크 접두 형식 (도출, 다른 형식일 때만. 첫 비어 있지 않은 줄이 정규식)
-    ├── input_plan.json          입력 게이트 패턴 (도출. 없으면 하니스는 패턴을 보내지 않는다)
-    ├── lu_manifest.json         매체 파티션 구성 (도출)
-    ├── stage_rungs.json         칸 → 스테이지 → 진입 PC (파이프라인이 씀. 말이 없는 스테이지의 진입을 실행된 PC 로 인정하는 근거. 첫 스테이지는 머신이 CPU 를 놓은 자리라 제외)
-    ├── status_tokens.txt        펌웨어 자신의 보안 상태 문자열 (도출, 검증 우회 보고가 찾는다. 없으면 찾지 않는다)
-    ├── kernel_patch_sites.json  커널 패치 사이트 (도출, 없으면 패치하지 않는다)
-    ├── 06_machine/              머신 소스 + bypasses.md
-    ├── 07_logs/                 회차별 로그: console_N(게스트 UART) · host_N(QEMU 호스트 줄, 줄이 있었던 회차마다) ·
-    │                            kernel_N.log(메모리 덤프 병합) · memdump_N.json · reset_N.json ·
-    │                            요약·최초 예외·입력 로그 · avb_negative.txt(음성 시험 콘솔)
-    ├── 08_docs/                 분석 메모 (커널 자산 적재 로그 assets_staging.txt 포함)
-    ├── fw/                      부팅 자산 (F2 이상은 파이프라인이 02_unpacked 에서 적재) + 합성 매체 (lu0.img) +
-    │                            lu_provenance.json (파티션별 출처 종류)
-    └── 10_reproduce/            재현 키트
+    ├── fingerprint.json         last round's fingerprint
+    ├── observation.json         last round's observation document
+    ├── verdict_script.json      3 gates + reference metrics + verification-bypass report measurement
+    ├── VERIFICATION.md          verifier's final verdict
+    ├── ANALYSIS.md              time · cost · resolution-history analysis
+    ├── milestone_tokens.txt     observed string + channel per goal rung (derived)
+    ├── memdump_plan.json        memdump channel region (derived, only when present)
+    ├── kernel_task_regex.txt    kernel-line task-prefix format (derived, only for another format; first non-empty line = regex)
+    ├── input_plan.json          input-gate pattern (derived; without it the harness sends no pattern)
+    ├── lu_manifest.json         medium partition layout (derived)
+    ├── stage_rungs.json         rung → stage → entry PC (pipeline writes it; lets a silent stage's entry count by an executed PC; first stage excluded: the machine places the CPU there)
+    ├── status_tokens.txt        firmware's own security-state strings (derived; verification-bypass report searches it; absent = not searched)
+    ├── kernel_patch_sites.json  kernel patch sites (derived; absent = no patching)
+    ├── 06_machine/              machine source + bypasses.md
+    ├── 07_logs/                 per-round logs: console_N (guest UART) · host_N (QEMU host lines, rounds that had lines) ·
+    │                            kernel_N.log (memdump merge) · memdump_N.json · reset_N.json ·
+    │                            summary · first exception · input log · avb_negative.txt (negative-test console)
+    ├── 08_docs/                 analysis notes (incl. assets_staging.txt, kernel asset loading log)
+    ├── fw/                      boot assets (F2+: pipeline loads them from 02_unpacked) + synthesized medium (lu0.img) +
+    │                            lu_provenance.json (provenance kind per partition)
+    └── 10_reproduce/            reproduction kit
 ```
 
-대용량 쓰기(실행 사본·전체 트레이스·메모리 덤프 원본 스냅샷)는 WSL ext4 에, 사용자가 읽는
-문서는 로컬에 둔다.
-세션은 어느 쪽에서 시작해도 되며, `wsl_bridge.sh` 가 필요할 때 전환한다.
+Large writes (run copies · full traces · raw memdump snapshots) go to WSL ext4; documents the user reads stay local.
+A session may start on either side; `wsl_bridge.sh` switches when needed.
 
 ---
 
-## 16. 회차 기록 형식 (`PROGRESS.md`)
+## 16. Round record format (`PROGRESS.md`)
 
 ```
 | run N | <정지점 신호> | <변경 1건> |
 ```
 
-회차 1건 = 변경 1건 = 1줄. 여러 변경을 묶지 않는다.
+1 round = 1 change = 1 line; never bundle changes.
 
-- 전문가 fixer 의 변경 1건은 소스 파일 하나 · `MAX_HUNKS`(기본 3) hunk 이내이고 `check_change.sh` 가 diff 로
-  센다.
-- 마지막 수단 `fixer-general` 은 **하나의 일관된 메커니즘**이 여러 곳 · 여러 파일에 걸쳐도 변경 1건이다
-  (`CHANGE_SCOPE=general`). 파일 수와 hunk 수는 전문가의 한계이고 이 fixer 에는 적용하지 않는다. 서로 다른
-  메커니즘을 한 회차에 묶지 않는 것은 둘 다 같고, 그것을 지키는 것은 diff 가 아니라 fixer 의 규칙이다. PROGRESS.md
-  에는 이때도 한 줄을 쓴다.
+- Specialist fixer's one change: one source file · within `MAX_HUNKS` (default 3) hunks, counted from the diff by
+  `check_change.sh`.
+- The last resort `fixer-general` counts as one change when **one coherent mechanism** spans several places and files
+  (`CHANGE_SCOPE=general`). File and hunk counts are specialist limits and do not apply to this fixer. Different
+  mechanisms are never bundled either way; the fixer's rules enforce that, not the diff. PROGRESS.md still gets one
+  line.

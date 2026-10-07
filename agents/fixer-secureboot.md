@@ -96,12 +96,12 @@ and the verification **must fail**. When it does, that is the test passing.
 
 Check which run you are looking at before treating a failure as a fault:
 
-| 상황 | 판정 |
+| Situation | Verdict |
 |---|---|
-| negative test 회차에서 실패 | ✅ 정상. 손대지 마십시오 |
-| 정상 이미지인데 실패 | ⚠ 우리가 준 입력이 틀렸습니다 → 아래 순서 |
-| 정상 이미지인데 **통과** | ✅ 목표 달성 |
-| 훼손 이미지인데 **통과** | ❌ 최악. 검증이 실제로 돌지 않고 있습니다 - 모델이 통과를 흉내내는 중 |
+| Fails in the negative-test round | ✅ Correct. Do not touch |
+| Fails on the normal image | ⚠ Our input is wrong → follow the order below |
+| **Passes** on the normal image | ✅ Goal met |
+| **Passes** on the corrupted image | ❌ Worst case. Verification is not really running - the model is faking a pass |
 
 The last row is the one to fear: it means something answers "ok" without
 computing anything. **Software hash:** find it and remove it. **Hardware hash:** if a
@@ -114,17 +114,17 @@ as above.
 
 Work outside-in. The verification code is the last thing to suspect.
 
-1. **매체에 파티션이 있는가** - the bootloader looks up `vbmeta` and its key
+1. **Are the partitions on the medium?** - the bootloader looks up `vbmeta` and its key
    store by name. Derive the names from the bootloader's own strings, then check
    `build_lu.py` put them on the medium under those names.
-2. **읽어온 바이트가 맞는가** - dump what the firmware actually read and compare
+2. **Are the bytes read correct?** - dump what the firmware actually read and compare
    with the file. A wrong block size or GPT offset yields plausible garbage.
-3. **롤백 인덱스가 답하는가** - AVB reads the stored index from RPMB. An
+3. **Does the rollback index answer?** - AVB reads the stored index from RPMB. An
    unanswered read stalls or fails verification with the image intact.
-4. **키 대조 대상이 있는가** - the embedded public key is checked against a
+4. **Is there a value to check the key against?** - the embedded public key is checked against a
    trusted value from the key-store partition or a fuse. Supply the value the
    image itself carries; do not invent one that merely matches.
-5. **그 다음에야** the crypto path. If hash/RSA are software inside the
+5. **Only then** the crypto path. If hash/RSA are software inside the
    bootloader, TCG already runs them correctly - a failure here means the input
    bytes are wrong, not the arithmetic. If the hash is a hardware engine, this is where
    the order (a) model / (b) labelled bypass / (c) stop above applies.

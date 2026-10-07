@@ -274,17 +274,16 @@ const GENERAL_FIXER = 'fixer-general'
 // writes one, so the rule lives in one place instead of being restated - and
 // drifting - in five.
 const DOC_STYLE =
-  `\n문서 서술 규칙 (사람이 읽는 모든 문서에 적용):\n` +
-  `- 자연스럽고 공식적인 한국어로 쓴다. 보고서에 쓰는 문장이면 되고, 구어체나 감탄은 쓰지 않는다.\n` +
-  `- **용어를 새로 만들지 않는다.** 현업에서 통용되는 용어, 또는 이 저장소가 이미 쓰는 용어\n` +
-  `  (정지점·회차·우회·마일스톤·부팅 깊이·도출)만 쓴다. 새 조어는 읽는 사람에게 뜻이\n` +
-  `  전달되지 않고, 같은 대상을 문서마다 다르게 부르게 만든다.\n` +
-  `- 영어 용어를 한국어로 억지로 옮기지 않는다. fastboot·UART·MemoryRegion 처럼 그대로\n` +
-  `  쓰는 것이 표준인 말은 그대로 쓴다.\n` +
-  `- **항목화한다.** 줄글 문단을 늘어놓지 말고 표·목록·소제목으로 나눈다. 비교할 값이\n` +
-  `  둘 이상이면 표, 순서가 있으면 번호 목록, 그 밖에는 굵은 표제어를 단 글머리표를 쓴다.\n` +
-  `- 수치에는 근거 파일을 붙인다. "오래 걸렸다"가 아니라 "1시간 40분 (rounds.jsonl)".\n` +
-  `- 확인하지 못한 것은 확인하지 못했다고 쓴다. 빈칸을 추측으로 채우지 않는다.\n`
+  `\nDocument style (every document a human reads):\n` +
+  `- All text addressed to the user (progress, reports, questions, summaries, documents) is natural, formal ` +
+  `Korean, as in a report: no colloquial tone, no exclamations.\n` +
+  `- **Do not coin terms.** Use standard industry terms or this repository's own: 정지점, 회차, 우회, ` +
+  `마일스톤, 부팅 깊이, 도출. A coined term tells the reader nothing and names one thing differently in each ` +
+  `document. Keep standard English terms such as fastboot, UART, MemoryRegion untranslated.\n` +
+  `- **Itemize.** No runs of prose: use tables, lists, subheadings. Two or more values to compare: a table; ` +
+  `a sequence: a numbered list; anything else: bullets with a bold lead.\n` +
+  `- Cite the source file for every number: not "오래 걸렸다" but "1시간 40분 (rounds.jsonl)".\n` +
+  `- Say what you could not confirm. Never fill a blank with a guess.\n`
 
 /* The rules every fixer shares - the six specialists and the last-resort fixer - written ONCE and appended
  * to every fixer prompt (the specialist loop and runGeneralFixer), the way DOC_STYLE is appended to a prompt
@@ -590,8 +589,8 @@ function fingerprintText(obs) {
     // with a moving kernel log is a boot in progress, not a quiet failure.
     ...(obs?.kernel_uniq != null
       ? { kernel_uniq: obs.kernel_uniq, kernel_last_time: obs.kernel_last_time } : {}),
-  }) + (obs?.origin_block ? `\n최초 예외 블록: ${obs.origin_block}` : '') +
-  `\n(last_far/last_elr 는 storm 의 마지막 지점입니다. 진단은 origin 으로 하세요.)`
+  }) + (obs?.origin_block ? `\nOrigin exception block: ${obs.origin_block}` : '') +
+  `\n(last_far/last_elr are where the exception storm stopped. Diagnose from origin.)`
 }
 
 /* Which observation channels this run has. The memory-dump channel is on only when
@@ -2797,7 +2796,7 @@ function applyChangeCmd(c) {
     `bash "${PLUGIN}/scripts/sync_machine.sh" "${workdir}" ${machine}; SYNC=$?\n` +
     `# 3) Rebuild. Report build errors verbatim; never guess a fix.\n` +
     `if [ $SYNC -eq 0 ]; then cd ~/qemu-build/qemu-10.2.2/build && ninja qemu-system-aarch64; ` +
-    `else echo "SYNC FAILED - 빌드를 건너뜁니다 (sync_ok=false 로 보고하세요)"; fi\n` +
+    `else echo "SYNC FAILED - build skipped (report sync_ok=false)"; fi\n` +
     `# 4) Human-readable one-line history\n` +
     `echo ${shq(c.progress ?? '')} >> "${workdir}/PROGRESS.md"\n` +
     `# 5) Journal entry\n` +
@@ -2929,12 +2928,11 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
       `${shq(`회차 ${round} qemu_abort: ${obs?.run_fault_line ?? ''}`)}`,
       OK_SCHEMA)
     const fix = await runGeneralFixer(round, goal,
-      'QEMU 가 비정상 종료했습니다. 게스트가 이미 출력을 냈으므로 환경 문제가 아니라 ' +
-      '머신 소스 결함입니다. assert 줄이 QEMU 소스 파일과 함수를 지목하므로 위치는 ' +
-      '이미 특정돼 있습니다.\n' +
-      `assert: ${obs?.run_fault_line ?? '(stderr 에 없음)'}\n` +
-      '전형적인 사례: blk_by_name() 으로 빌려온 BlockBackend 에 blk_set_perm() 을 ' +
-      '호출하지 않아 읽기는 되고 첫 쓰기에서 assert 로 죽는 경우.',
+      'QEMU aborted after the guest had already printed: a machine-source defect, not an environment ' +
+      'problem. The assert line names the QEMU source file and function, so the place is already located.\n' +
+      `assert: ${obs?.run_fault_line ?? '(not in stderr)'}\n` +
+      'Typical case: a BlockBackend borrowed with blk_by_name() and never given blk_set_perm() - reads ' +
+      'work, the first write dies on the assert.',
       null, obs, { category: 'qemu_abort', evidence: { assert: obs?.run_fault_line } }, '')
 
     // A decline ends the run here (nothing is left to derive a QEMU abort from); a change goes through
@@ -3172,8 +3170,8 @@ while (goalIndex < goals.length && !stopped && round - roundBase < ROUND_CAP) {
   let derivedRows = (derived?.stop_points ?? [])
   const renderDerived = rows => rows.length
     ? rows.map(r => `- ${r.signature}: ${r.observation} → ${r.mechanism} ` +
-                    `[담당 ${r.fixer}] 시도: ${r.treatment}`).join('\n')
-    : '(아직 도출된 정지점 없음)'
+                    `[owner ${r.fixer}] try: ${r.treatment}`).join('\n')
+    : '(no stop points derived yet)'
   let derivedTable = renderDerived(derivedRows)
 
   // The mechanical routes (stop / verify / next_goal) are already decided by
@@ -4206,7 +4204,7 @@ phase('Package')
 // and where the time went are all arithmetic on rounds.jsonl / metrics.jsonl.
 const analysis = await shell('analyze-run', 'Package',
   `bash "${PLUGIN}/scripts/py.sh" analyze_run.py "${workdir}"\n` +
-  `# Writes ${workdir}/ANALYSIS.md (읽는 문서) and analysis.json (수치).\n` +
+  `# Writes ${workdir}/ANALYSIS.md (for people) and analysis.json (numbers).\n` +
   `# Report the JSON it prints.`,
   {
     type: 'object',
@@ -4239,10 +4237,10 @@ await agent(
   `  07_logs/avb_negative.txt when the negative test ran)\n\n` +
   `README.md must carry a "실행 비용과 소요" section built FROM ${workdir}/ANALYSIS.md -\n` +
   `not a re-estimate. Quote its figures and point to it for the detail:\n` +
-  `  - 총 회차 ${analysis?.rounds ?? '?'}회, 총 소요, 총 토큰\n` +
-  `  - 가장 오래 머문 정지점과 그 비용 (ANALYSIS.md 4절)\n` +
-  `  - 정체 구간 ${analysis?.stall_stretches ?? '?'}개와 무엇이 각 구간을 끝냈는지 (5절)\n` +
-  `  - 실제로 부팅을 전진시킨 변경 (7절)\n` +
+  `  - total rounds (${analysis?.rounds ?? '?'}), total elapsed time, total tokens\n` +
+  `  - the stop point that held longest, and its cost (ANALYSIS.md section 4)\n` +
+  `  - the ${analysis?.stall_stretches ?? '?'} stall stretches and what ended each (section 5)\n` +
+  `  - the changes that actually moved the boot forward (section 7)\n` +
   `Do not restate a number ANALYSIS.md does not contain, and do not soften one it does.\n` +
   `The section also states the cost of the verification itself: ${negative.performed
       ? `the negative test ran one extra round (round number ${NEG_RUN}, up to ${RUN_TIMEOUT}s) on a copy of the medium and verify.py was measured twice`

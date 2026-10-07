@@ -4,74 +4,69 @@ description: 설치 후 1회 실행하는 환경 구축 명령. 옛 환경(플�
 disable-model-invocation: true
 ---
 
-당신은 **환경 구축** 오케스트레이터. 이 명령은 **한 번만** 부르면 된다.
+You are the **environment setup** orchestrator. Run once.
 
 ```
 /sboot-rehost:init [--clean] [--wipe-workspaces] [--replace-unmarked]
 ```
 
-| 인자 | 뜻 |
+All text addressed to the user (progress, reports, questions, summaries, documents) is natural, formal Korean. Do not coin terms: use 정지점, 회차, 우회, 마일스톤, 도출; keep standard English terms such as fastboot, UART, MemoryRegion untranslated. The report templates below are Korean output: fill them with real values.
+
+| Arg | Meaning |
 |---|---|
-| (없음) | **옛 것으로 입증된 것만** 정리한다. 환경이 매니페스트와 일치하면 검사만 하고 끝난다 |
-| `--clean` | L1~L3 를 **조건 없이** 지우고 처음부터 다시 만든다 (표지 없는 것은 그래도 지우지 않는다) |
-| `--wipe-workspaces` | L4: `rehost_workspaces/<id>` 를 **삭제하지 않고** `rehost_workspaces/_archive/<id>_<시각>` 으로 옮긴다 |
-| `--replace-unmarked` | 표지 없는 QEMU 트리를 지우지 않고 **옆으로 옮긴** 뒤 새로 만든다 |
+| (none) | Clean only what is **proven old**; if the environment matches the manifest, check and finish |
+| `--clean` | Delete L1~L3 **unconditionally** and rebuild (unmarked items are still never deleted) |
+| `--wipe-workspaces` | L4: **move** (not delete) `rehost_workspaces/<id>` to `rehost_workspaces/_archive/<id>_<timestamp>` |
+| `--replace-unmarked` | **Move aside** (not delete) an unmarked QEMU tree, then build fresh |
 
-## 왜 실행 명령과 분리돼 있나
+## Why it is separate from the run command
 
-QEMU 10.2.2 빌드가 **약 18 분** 걸린다. 이걸 `start` 안에 넣으면 리호스팅을 시작한
-줄 알았던 사용자가 20 분을 기다리게 되고, 그동안 무엇이 진행 중인지도 흐려진다.
-환경은 한 번 만들면 펌웨어가 몇 개든 재사용되므로 분리하는 편이 맞다.
+The QEMU 10.2.2 build takes **about 18 minutes**; inside `start` the user would wait 20 minutes blind. The
+environment is built once and reused for every firmware, so it is split off. **No need to call it again from the
+second firmware on**: a matching environment is only checked, then it finishes.
 
-**두 번째 펌웨어부터는 부를 필요가 없다.** 매니페스트와 일치하면 검사만 하고 끝난다.
+## What "clean and current" means
 
-## 무엇이 "깨끗한 최신 상태"인가
+Stops runs on a stale environment (old QEMU, tools, cache). Judge by the **environment revision**, not the plugin
+version: the version rises on doc-only edits, and an 18-minute rebuild each time is unwarranted.
 
-옛 QEMU, 옛 도구, 옛 캐시가 남아 **최신 플러그인이 아닌 환경**으로 진행하는 일을 막는다.
-판정은 플러그인 버전이 아니라 **환경 개정 번호**로 한다 — 플러그인 버전은 문서만 고쳐도
-오르는데 그때마다 18 분을 들일 이유가 없다.
-
-| 파일 | 위치 | 내용 |
+| File | Location | Content |
 |---|---|---|
-| 요구 `env_manifest.json` | 플러그인 안 | `env_revision`, QEMU 버전, pip 최소 버전, 필수 도구 |
-| 현재 `~/.sboot/env.json` | 사용자 Linux 쪽 | 만들 때의 `env_revision`·QEMU·pip 버전·시각·플러그인 버전, **`created_by: sboot-rehost`** |
+| Required `env_manifest.json` | inside the plugin | `env_revision`, QEMU version, pip minimum versions, required tools |
+| Current `~/.sboot/env.json` | user's Linux side | at build: `env_revision`, QEMU and pip versions, timestamp, plugin version, **`created_by: sboot-rehost`** |
 
-| 층 | 대상 | 기본 | `--clean` |
+| Layer | Target | Default | `--clean` |
 |---|---|---|---|
-| **L1** 플러그인 | 캐시의 옛 버전 폴더, `__pycache__` | 삭제 (최신 하나만 남김) | 같음 |
-| **L2** 도구 체인 | `~/qemu-build` 의 트리·tarball, `env.json`, init 이 설치한 pip 모듈 | **매니페스트와 어긋날 때만** 삭제 후 재구축 | 무조건 삭제 |
-| **L3** 임시·파생물 | `/tmp/sboot_*`, `~/rehost/_traces/run_*.log` | 마지막 수정이 1 시간 이전인 것만 | 전부 |
-| **L4** 워크스페이스 | `rehost_workspaces/<id>` | **보존.** 옛 버전이 만든 것(`.sboot_version` 이 다르거나 없음)을 보고만 | `--wipe-workspaces` 일 때만 보관 이동 |
+| **L1** plugin | old version folders in the cache, `__pycache__` | delete (keep only the latest) | same |
+| **L2** toolchain | tree and tarball in `~/qemu-build`, `env.json`, pip modules init installed | delete and rebuild **only on manifest mismatch** | delete unconditionally |
+| **L3** temp/derived | `/tmp/sboot_*`, `~/rehost/_traces/run_*.log` | only those last modified over 1 hour ago | all |
+| **L4** workspace | `rehost_workspaces/<id>` | **keep.** Only report old-version ones (`.sboot_version` differs or missing) | move to archive only with `--wipe-workspaces` |
 
-**표지가 있는 것만 지운다.** 트리는 `.sboot_created`, tarball 은 `<tarball>.sboot_created`,
-`env.json` 은 `created_by`. 표지가 없으면 `skipped_no_marker` 로 보고하고 **어떤 인자로도
-지우지 않는다** — 사용자가 따로 설치한 QEMU 를 init 이 지우면 안 된다.
+**Delete only what has a marker:** tree `.sboot_created`, tarball `<tarball>.sboot_created`, `env.json`
+`created_by`. No marker: report `skipped_no_marker` and **never delete, whatever the args** (a user-installed QEMU
+must survive).
 
 ---
 
-## Step 0 — 옛 버전을 먼저 없앤다 (L1, 건너뛰지 않는다)
+## Step 0 — Remove old versions first (L1, never skip)
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/purge_cache.sh"
 ```
 
-캐시는 버전마다 폴더가 남는다. 옛 폴더가 있으면 어떤 경로로든 옛 스킬·에이전트·
-스크립트가 다시 로드될 수 있고, 그러면 회차·로그·판정이 전부 옛 규칙을 따른다.
-이 저장소에서 실제로 `0.2.0` 과 `0.17.0` 이 남아 있었고 세션은 `0.17.0` 을 로드하고
-있었다 — 저장소가 `0.24.0` 인데도.
+The cache keeps a folder per version. An old one can reload old skills, agents and scripts, and then rounds, logs
+and verdicts follow old rules (seen here: `0.2.0` and `0.17.0` left over, the session loaded `0.17.0` while the
+repo was `0.24.0`). The script **keeps only the latest, deletes the rest** and also deletes `__pycache__`.
 
-이 명령은 **최신 하나만 남기고 전부 지우고**, `__pycache__` 도 지운다.
-
-| 종료코드 | 뜻 | 할 일 |
+| Exit code | Meaning | Action |
 |---|---|---|
-| `0` | 최신으로 정리됨 | Step 1 로 진행 |
-| **`1`** | **세션이 옛 버전을 로드 중** | **여기서 정지.** 아래 안내 후 종료 |
-| `2` | 판정 불가 (개발 체크아웃 등) | 사실을 밝히고 진행 |
+| `0` | cleaned to latest | go to Step 1 |
+| **`1`** | **session is loading an old version** | **Stop here.** Show the notice below, then end |
+| `2` | cannot decide (dev checkout, etc.) | state the fact and proceed |
 
-> **이미 로드된 것은 캐시를 지워도 바뀌지 않는다.** 세션은 시작 시점의 사본을 계속
-> 쓴다. 그래서 종료코드 1 이면 **반드시 여기서 멈춘다** — 정리했다고 보고하면서
-> 옛 코드로 계속 도는 것이 가장 나쁘다. 지운 것이 지금 세션이 쓰던 버전이면 재시작
-> 전까지 명령이 동작하지 않을 수 있다는 점도 함께 알린다.
+> **Deleting the cache does not change what is already loaded** (the session keeps its start-time copy). On exit
+> code 1 you **must stop here**: reporting "cleaned" while running old code is the worst outcome. Also warn that
+> if the deleted version is the one this session uses, commands may not work until restart.
 
 ```
 == 옛 버전을 지웠습니다 — 재시작이 필요합니다 ==
@@ -84,39 +79,36 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/purge_cache.sh"
   → Claude Code 재시작 후 /sboot-rehost:init 을 다시 부르세요
 ```
 
-## Step 1 — 버전 게이트
+## Step 1 — Version gate
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_version.sh"
 ```
 
-## Step 2 — 환경 비교와 사전 점검 (읽기 전용, 지우기 전에)
+## Step 2 — Environment comparison and preflight (read-only, before deleting)
 
-**멈출 일은 지우기 전에 알아낸다.** Step 3 은 L2·L3·L4 를 실제로 지우고, 그 뒤에 sudo 나
-표지 없는 트리로 막히면 사용자는 트리와 `env.json` 을 잃은 채 멈춘다. 그래서 설치가 막힐지
-여부를 이 단계에서 먼저 확인하고, 막히면 **Step 3 을 시작하지 않는다.** 이 단계는 아무것도
-바꾸지 않는다 (Step 0 의 L1 은 이미 끝났다).
+**Find blockers before deleting.** Step 3 really deletes L2·L3·L4; a later sudo or unmarked-tree block would
+leave the user without the tree and `env.json`. So check here, and if blocked **do not start Step 3.** This step
+changes nothing (Step 0's L1 is already done).
 
-### 2a. 매니페스트 비교
+### 2a. Manifest comparison
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --status
 ```
 
-`status` 로 무엇이 일어날지 정해진다.
-
-| `status` | 뜻 | 이후 |
+| `status` | Meaning | Then |
 |---|---|---|
-| `ok` | 표지·`env.json` 이 요구와 일치하고 빌드 산출물이 있음 | 재구축 없음 (검사만) |
-| `incomplete` | 표지는 맞고 빌드가 끝나지 않음 | 그 트리에서 **이어서** 빌드 |
-| `stale` | 표지는 있으나 `env_revision`·QEMU 버전이 어긋나거나 산출물이 없음 | 삭제 후 **재구축** |
-| `missing` | 트리가 없음 | **새로 구축** |
-| `unmarked` | 표지 없는 트리가 있음 (사용자가 설치했거나 옛 `setup_env.sh` 가 만든 것) | **지우지 않는다.** 2c 의 안내 |
+| `ok` | marker and `env.json` match the requirement, build output exists | no rebuild (check only) |
+| `incomplete` | marker matches, build unfinished | **resume** the build in that tree |
+| `stale` | marker present but `env_revision` or QEMU version mismatch, or no output | delete, then **rebuild** |
+| `missing` | no tree | **build fresh** |
+| `unmarked` | tree without marker (user-installed, or made by an old `setup_env.sh`) | **do not delete.** See 2c |
 
-`pip_outdated` 가 있으면 그 모듈만 다시 설치된다 (QEMU 는 그대로).
-`--clean` 을 받았으면 `status` 가 `ok` 여도 Step 3 이 트리를 지우므로 **재구축한다.**
+If `pip_outdated` is present, only those modules are reinstalled (QEMU stays). With `--clean`, Step 3 deletes the
+tree even when `status` is `ok`, so **rebuild.**
 
-**재구축이 일어나면(`ok` 가 아니거나 `--clean` 이면) 시작 전에 알린다.**
+**Announce a rebuild before starting** (`status` not `ok`, or `--clean`).
 
 ```
 == QEMU 를 다시 만듭니다 ==
@@ -124,40 +116,39 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --status
 | 소요   | 약 18 분 (백그라운드) |
 ```
 
-### 2b. 설치 단계가 돌 것인가
+### 2b. Will the install step run?
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
 ```
 
-| 조건 | 2c 의 사전 점검 |
+| Condition | Preflight of 2c |
 |---|---|
-| `--clean` 을 받았다 · `status` 가 `ok` 가 아니다 · `check_env.sh` 가 `ok: false` | **한다** (Step 4 에서 `setup_env.sh` 가 돈다) |
-| 셋 다 아니다 (환경이 이미 맞다) | 건너뛴다. 설치할 것이 없으므로 sudo 도 필요 없다 |
+| `--clean` given · `status` not `ok` · `check_env.sh` says `ok: false` | **do it** (`setup_env.sh` runs in Step 4) |
+| none of the three (environment already matches) | skip: nothing to install, so no sudo needed |
 
-### 2c. 사전 점검 (설치하지 않는다)
+### 2c. Preflight (installs nothing)
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" --dry-run [--replace-unmarked]
 ```
 
-| 종료코드 | 뜻 | 할 일 |
+| Exit code | Meaning | Action |
 |---|---|---|
-| `0` | `action` 이 `reuse`·`resume`·`rebuild`·`fresh` | Step 3 으로 |
-| **`4`** | **표지 없는 QEMU 트리** (`blocked_unmarked`) | **여기서 정지.** 아래 안내 후 종료. **Step 3 을 하지 않는다** |
-| **`7`** | **apt 설치가 필요한데 `sudo` 가 비밀번호 없이 동작하지 않음** (`BLOCKED_ENV`) | **여기서 정지.** 아래 안내 후 종료. **Step 3 을 하지 않는다** |
+| `0` | `action` is `reuse`·`resume`·`rebuild`·`fresh` | go to Step 3 |
+| **`4`** | **unmarked QEMU tree** (`blocked_unmarked`) | **Stop here.** Show the notice below, then end. **Do not run Step 3** |
+| **`7`** | **apt install needed but `sudo` does not work without a password** (`BLOCKED_ENV`) | **Stop here.** Show the notice below, then end. **Do not run Step 3** |
 
-- 이 점검은 **지우기 전 상태**를 본다. 정지 여부(종료코드 4·7)와 `apt` 만 쓴다. 계획 JSON 의
-  `action` · `rebuild_minutes` 는 아직 지우기 전의 값이라 `--clean` 이면 실제 재구축과 다를
-  수 있으므로, 재구축 여부와 시간은 위 2a 의 고지와 Step 3 뒤의 `l2.rebuild_needed` 로 알린다.
-- 정지하면 **정리(L2·L3·L4)도 설치도 시작하지 않은 채** 끝난다. 사용자가 막힌 것을 풀고
-  같은 인자로 `init` 을 다시 부르면 처음부터 같은 순서로 진행한다.
-- **정지 보고의 "지운 것" 칸은 고정 문장이 아니라 실제 출력을 옮긴다.** 정지해도 Step 0 의 L1
-  (옛 플러그인 캐시)은 이미 지워졌을 수 있다 — `purge_cache.sh` 출력의 `removed_detail` ·
-  `pycache_detail` 이 그 경로와 크기다. Step 3 이 어떤 이유로든 이미 돈 뒤라면 그 JSON 의
-  `removed` · `archived` 도 함께 싣는다. 지운 것이 없을 때만 "없음" 이라고 쓴다.
+- Use only the stop decision (exit code 4·7) and `apt` from this pre-delete check. Plan JSON `action` ·
+  `rebuild_minutes` can differ from the real rebuild under `--clean`; report rebuild and time from the 2a
+  announcement and `l2.rebuild_needed` after Step 3.
+- On stop, **no cleanup (L2·L3·L4) or install has started.** After clearing the blocker the user calls `init`
+  again with the same args; it restarts in the same order.
+- **The "지운 것" row of a stop report is real output, not a fixed sentence.** Step 0's L1 may already be deleted:
+  `removed_detail` · `pycache_detail` of `purge_cache.sh` give paths and sizes. If Step 3 already ran, add its
+  `removed` · `archived`. Write "없음" only if nothing was deleted.
 
-종료코드 4 는 그 트리를 이 플러그인이 만들었다는 증거가 없다는 뜻이다. 지우지 않고 보고한다.
+Exit code 4: no evidence this plugin made the tree. Report it, do not delete it.
 
 ```
 == 출처 불명의 QEMU 트리가 있습니다 ==
@@ -170,17 +161,13 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" --dry-run [--replace-unmarked]
 옮긴 트리는 ~/qemu-build/qemu-10.2.2.unmarked.<시각> 에 그대로 남습니다.
 ```
 
-사용자가 `--replace-unmarked` 를 주지 않았다면 **스스로 옮기지 않는다.** 그것을 줬다면
-`setup_env.sh --replace-unmarked` 로 진행한다.
+Without `--replace-unmarked`, **do not move it yourself**; with it, continue with `setup_env.sh --replace-unmarked`.
 
-종료코드 7 은 init 이 **백그라운드로 돌기 때문에** 있다. 비밀번호를 묻는 `sudo` 는 대답할
-사람이 없어 18 분 동안 아무에게도 안 보인 채 멈춘다. 그래서 `setup_env.sh` 는 설치든 삭제든
-시작하기 전에, 루트가 아니고 apt 패키지가 실제로 필요할 때(`dpkg-query` 로 가려낸다)
-`sudo -n true` 로 먼저 시험하고, 막히면 **그 스크립트 안에서는 아무것도 설치하거나 지우지
-않고** 멈춘다. init 전체로는 이 점검을 Step 3 의 삭제보다 **앞에** 두므로 L2·L3·L4 도 건드리지
-않는다. `--dry-run` 이 같은 점검을 하므로 백그라운드를 띄우기 **전에** 여기서 알게 된다.
-이 정지는 `AskUserQuestion` 으로 묻지 않는다 — 사용자가 터미널에서 한 번 실행하고 init 을
-다시 부르면 이어진다 (이미 설치된 apt 패키지는 sudo 없이 건너뛴다).
+Exit code 7 exists because init **runs in the background**: a password-asking `sudo` would hang unseen for 18
+minutes. Before any install or delete, when not root and apt packages are needed (`dpkg-query`), `setup_env.sh`
+tests `sudo -n true`; if blocked it stops with exit code 7 **before installing or deleting anything**. init runs this
+check before Step 3's deletion, so L2, L3 and L4 stay untouched. `--dry-run` runs the same check. Do not ask via `AskUserQuestion`: the user runs one terminal
+command and calls init again (installed apt packages are skipped without sudo).
 
 ```
 == sudo 가 비밀번호를 요구합니다 — 정리도 설치도 시작하지 않았습니다 ==
@@ -192,98 +179,93 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" --dry-run [--replace-unmarked]
   sudo apt-get update && sudo apt-get install -y <setup_env.sh 가 출력한 패키지 목록>
 ```
 
-출력의 apt-get 줄은 `setup_env.sh` 가 **실제로 없는 패키지만** 적은 것이므로 그대로 옮긴다.
-`sudo -v` 로 비밀번호를 미리 입력해 두는 방법은 `sudo` 설정(`timestamp_type`)에 따라 다른
-터미널에는 통하지 않을 수 있으니 apt-get 줄을 직접 실행하는 쪽이 확실하다.
+Copy the apt-get line as is (it lists **only missing packages**). Pre-entering a password with `sudo -v` may not
+carry to another terminal (`timestamp_type`), so run the apt-get line directly.
 
-## Step 3 — 정리 (L2 · L3 · L4)
+## Step 3 — Cleanup (L2 · L3 · L4)
 
-**Step 2 가 정지하지 않았을 때만 온다.** 여기서부터는 실제로 지운다.
-
-`--clean` 이나 `--wipe-workspaces` 를 받았으면 **지우기 전에 목록과 크기를 먼저 보인다.**
+**Only if Step 2 did not stop.** From here it really deletes. With `--clean` or `--wipe-workspaces`, **show the
+list and sizes first.**
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" --dry-run [--clean] [--wipe-workspaces] \
      --workspaces-root "<cwd>/rehost_workspaces"
 ```
 
-그다음 실제로 실행한다 (같은 인자, `--dry-run` 만 뺀다).
+Then run for real (same args minus `--dry-run`).
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/clean_env.sh" [--clean] [--wipe-workspaces] \
      --workspaces-root "<cwd>/rehost_workspaces"
 ```
 
-JSON 한 개가 나온다. 이것이 보고의 근거다 — 응답에 적은 것이 아니라 **이 출력**을 옮긴다.
+It prints one JSON, the basis of the report: copy **this output**, not what you wrote in a reply.
 
-| 키 | 내용 |
+| Key | Content |
 |---|---|
-| `removed` | 지운 것 `{path, bytes, layer}` (pip 모듈은 `pip:<이름>`, bytes 는 `null`) |
-| `kept` | 남긴 것과 이유 |
-| `skipped_no_marker` | **표지가 없어 지우지 않은 것**과 이유 |
-| `workspaces_old` | 옛 버전이 만든 워크스페이스 (보고만) |
-| `archived` | `--wipe-workspaces` 로 옮긴 것 `{from, to, bytes}` |
-| `failed` | 지우지 못한 것 — **숨기지 않고 보고한다** |
-| `l2` | 매니페스트 비교 결과 (`status_after`, `rebuild_needed`) |
+| `removed` | deleted `{path, bytes, layer}` (pip module: `pip:<name>`, bytes `null`) |
+| `kept` | kept, with reason |
+| `skipped_no_marker` | **not deleted for lack of a marker**, with reason |
+| `workspaces_old` | workspaces made by an old version (report only) |
+| `archived` | moved by `--wipe-workspaces` `{from, to, bytes}` |
+| `failed` | could not delete: **report, never hide** |
+| `l2` | manifest comparison result (`status_after`, `rebuild_needed`) |
 
-- 종료코드 `1` 이고 `needs_restart` 이면 Step 0 의 재시작 안내와 같다. 멈춘다.
-- L4 는 **삭제가 아니라 이동**이다. `_inbox/` 와 `_archive/` 는 건드리지 않는다.
-- **이 단계는 재구축을 시작하기 전에 끝낸다.** 백그라운드 빌드의 로그(`/tmp/sboot_setup.log`)를
-  L3 정리가 지우지 않게 하려는 순서다.
+- Exit code `1` with `needs_restart`: same as Step 0's restart notice. Stop.
+- L4 is a **move, not a delete.** Leave `_inbox/` and `_archive/` alone.
+- **Finish before starting the rebuild**, so L3 cleanup cannot delete the background build log
+  (`/tmp/sboot_setup.log`).
 
-## Step 4 — 재구축 (필요할 때만)
+## Step 4 — Rebuild (only when needed)
 
-Step 3 이 끝난 뒤의 환경을 **다시** 본다 (정리로 트리가 사라졌을 수 있다).
+Re-check after Step 3 (cleanup may have removed the tree).
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/check_env.sh"
 ```
 
-| 결과 | 할 일 |
+| Result | Action |
 |---|---|
-| `ok: true` | "환경 OK" 보고하고 Step 5 로 |
-| 문제 있음 | 아래 순서로 `setup_env.sh` 를 실행 |
+| `ok: true` | report "환경 OK" and go to Step 5 |
+| problem found | run `setup_env.sh` as below |
 
-**종료코드 4·7 의 사전 점검은 Step 2c 에서 이미 했다.** 여기서 `--dry-run` 을 되풀이하지
-않는다. Step 2c 가 `0` 이었다면 apt 와 sudo 는 막히지 않는다. `setup_env.sh` 는 시작할 때
-같은 점검을 한 번 더 하는데 그것은 안전망일 뿐이고, 그 사이에 sudo 상태가 바뀌어 거기서
-멈추면(종료코드 7, `/tmp/sboot_setup.log` 에 남는다) 그때는 Step 3 이 이미 지운 뒤이므로
-**Step 3 의 `removed` · `archived` 를 그대로 보고에 싣는다.** Step 2b 가 사전 점검을 건너뛰었는데
-여기서 문제가 나오면(정리가 환경을 바꿨다는 뜻이라 정상 흐름에는 없다) `setup_env.sh --dry-run`
-을 지금 하고, 종료코드 4·7 이면 Step 2c 처럼 멈추되 보고에 Step 3 이 지운 것을 싣는다.
+**The exit 4·7 preflight was done in Step 2c;** do not repeat `--dry-run`. `setup_env.sh` re-checks at start as a
+safety net only. If sudo changed meanwhile and it stops (exit 7, in `/tmp/sboot_setup.log`), Step 3 has already
+deleted, so **put Step 3's `removed` · `archived` in the report as is.** If Step 2b skipped the preflight and a
+problem shows here (not the normal flow), run `setup_env.sh --dry-run` now; on exit 4 or 7 stop as in Step 2c and
+include what Step 3 deleted.
 
-그 외에는 **18 분이 걸린다는 것을 알리고** `setup_env.sh` 를 **백그라운드**로 실행하고
-**진짜 PID** 를 보고한다.
+Otherwise **announce the 18 minutes**, run `setup_env.sh` in the **background**, and report the **real PID**.
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup_env.sh" [--replace-unmarked] > /tmp/sboot_setup.log 2>&1 &
 echo "PID $!"
 ```
 
-`setup_env.sh` 가 하는 것:
+What `setup_env.sh` does:
 
-| 단계 | 내용 |
+| Phase | Content |
 |---|---|
-| 판정 | `clean_env.sh --status` 와 같은 판정 — `ok` 면 QEMU 를 다시 만들지 않는다 |
-| 설치 | apt (없는 패키지만, 루트가 아니면 `sudo` — 비밀번호가 필요하면 **시작 전에** 종료코드 7), pip (매니페스트의 최소 버전 지정 후 **실제 버전을 다시 읽어 강제**) |
-| QEMU | **패치 없는 기준(pristine) 빌드.** 코어 패치는 계열마다 달라 `start` 의 Build 가 적용한다 |
-| tarball | 트리 옆에 둔다. Build 가 트리를 되돌릴 때의 원본이다 (`qemu_tree.sh reset`) |
-| 기록 | 트리에 `.sboot_created`, 끝나면 `~/.sboot/env.json` |
+| Decide | same decision as `clean_env.sh --status`: on `ok`, QEMU is not rebuilt |
+| Install | apt (missing packages only; `sudo` if not root, exit code 7 **before starting** if a password is needed), pip (install at the manifest minimum, then **re-read the real version and enforce it**) |
+| QEMU | **pristine build, no patches.** Core patches differ per family; Build in `start` applies them |
+| tarball | beside the tree; source for Build's tree reset (`qemu_tree.sh reset`) |
+| Record | `.sboot_created` in the tree; `~/.sboot/env.json` at the end |
 
-설치되는 것:
+What gets installed:
 
-| 도구 | 쓰임 |
+| Tool | Use |
 |---|---|
-| `qemu-system-aarch64` 10.2.2 | 머신 실행 |
-| `ninja` · `meson` | 머신 재빌드 (회차마다) |
-| `capstone` | 디스어셈블 — 주소·구조 도출 |
-| `dtc` / `fdtdump` | DTB 파싱 (F2 이상) |
-| `lz4` | BL 패키지의 `.lz4` 해제 |
-| `simg2img` | AP 의 sparse 이미지를 raw 로 (F2 이상) |
+| `qemu-system-aarch64` 10.2.2 | run the machine |
+| `ninja` · `meson` | rebuild the machine (every round) |
+| `capstone` | disassembly: derive addresses and structure |
+| `dtc` / `fdtdump` | parse DTB (F2 and up) |
+| `lz4` | unpack the BL package's `.lz4` |
+| `simg2img` | AP sparse image to raw (F2 and up) |
 
-셸이 Windows 면 `wsl_bridge.sh` 가 WSL 로 전환한다. 대용량 쓰기는 WSL ext4 에 둔다.
+On a Windows shell, `wsl_bridge.sh` switches to WSL; bulk writes go to WSL ext4.
 
-## Step 5 — 작업 폴더
+## Step 5 — Work folder
 
 ```bash
 mkdir -p <cwd>/rehost_workspaces/_inbox
@@ -291,16 +273,15 @@ cp "${CLAUDE_PLUGIN_ROOT}/scripts/inbox_readme.txt" \
    <cwd>/rehost_workspaces/_inbox/DROP_FIRMWARE_HERE.txt
 ```
 
-- 작업 루트는 **현재 폴더(cwd) 밑**이다. 경로를 지어내지 않는다.
-- **이미 있으면 덮어쓰지 않는다.** 다른 펌웨어의 작업물이 들어 있을 수 있다.
-- `--wipe-workspaces` 로 워크스페이스를 옮긴 뒤에도 `_inbox/` 는 그대로 있다.
-- 전부 `.gitignore` 대상이므로 플러그인 저장소 안에서 실행해도 git 에 섞이지 않는다.
+- The work root is **under the current folder (cwd).** Do not invent a path.
+- **Do not overwrite if it exists** (it may hold other firmware's work).
+- `_inbox/` stays after `--wipe-workspaces` moves workspaces.
+- All of it is `.gitignore`d, so running inside the plugin repo does not mix it into git.
 
-## Step 6 — 완료 보고
+## Step 6 — Completion report
 
-**지운 것은 경로와 크기로, 지우지 못한 것은 이유와 함께, 남긴 것은 한 줄로** 보고한다.
-Step 0 의 `removed_detail` · `pycache_detail`(L1 은 Step 0 이 이미 지웠으므로 Step 3 의 JSON 에는
-다시 나오지 않는다)과 Step 3 의 JSON 을 옮기고, 응답에만 있는 사실을 만들어 넣지 않는다.
+Report **deleted (path, size), not deleted (reason), kept (one line).** Copy Step 0's `removed_detail` ·
+`pycache_detail` (L1 was deleted in Step 0, so Step 3's JSON omits it) and Step 3's JSON; invent nothing.
 
 ```
 == 환경 준비 완료 ==
@@ -325,25 +306,24 @@ Step 0 의 `removed_detail` · `pycache_detail`(L1 은 Step 0 이 이미 지웠�
   2) /sboot-rehost:start          (목표 등급 기본 F2)
 ```
 
-설치가 백그라운드로 도는 중이면 **그 사실을 명시**한다. `start` 는 환경이 준비되지
-않았으면 `BLOCKED_ENV` 로 정지하므로, 설치가 끝난 뒤 부르면 된다.
+If the install still runs in the background, **say so.** `start` stops with `BLOCKED_ENV` on an unready
+environment, so call it after the install ends.
 
 ---
 
-## 정직성
+## Honesty
 
-- **폴더는 실제 cwd 밑에 만든다.** 만들었다고 보고한 경로는 실제로 존재해야 한다.
-- **PID 는 진짜 PID 다.** 백그라운드로 돌렸다고만 말하고 붙이지 않으면 사용자가
-  진행 여부를 확인할 수 없다.
-- **옛 캐시 삭제를 보고만 하고 넘어가지 않는다.** 종료코드 1 이면 멈춘다.
-- **표지가 없는 것을 지우지 않는다.** `--clean` 이어도 그렇다. 지우지 못한 것은 이유와 함께 보고한다.
-- **작업 기록을 조용히 지우지 않는다.** L4 는 보고가 기본이고, `--wipe-workspaces` 도 삭제가 아니라 이동이다.
-- **재구축은 시작 전에 알린다.** 18 분을 말없이 쓰지 않는다.
-- **비밀번호를 기다리는 백그라운드를 만들지 않는다.** `--dry-run` 이 종료코드 7 이면 설치를
-  띄우지 않고 사용자가 실행할 명령을 알려 준 뒤 끝낸다. 묻지 않는다.
-- **막힐 일은 지우기 전에 확인한다.** 사전 점검(Step 2c)은 Step 3 의 삭제보다 앞선다. 정지
-  보고는 그때까지 **실제로 지운 것**(Step 0 의 옛 캐시, Step 3 이 돌았다면 그 `removed` · `archived`)
-  을 출력 그대로 옮기고, "아무것도 지우지 않았습니다" 라는 고정 문장을 쓰지 않는다.
-- **이 명령은 워크스페이스도 `INPUT.md` 도 만들지 않는다.** 그건 펌웨어를 받은
-  `start` 의 일이다. 펌웨어 없이 만들면 무엇을 대상으로 하는지 없는 껍데기가 남는다.
-  (워크스페이스의 `.sboot_version` 표지도 `start` 가 쓴다 — L4 가 옛 것을 가리는 근거다.)
+- **Create folders under the real cwd;** a reported path must exist.
+- **The PID is real.** Without it the user cannot check progress.
+- **Do not report the old-cache deletion and move on.** Exit code 1 stops.
+- **Never delete what has no marker**, even with `--clean`; report it with the reason.
+- **Never silently delete work records.** L4 is report-only by default; `--wipe-workspaces` moves.
+- **Announce a rebuild before it starts.** Never spend 18 minutes silently.
+- **Never start a background job that waits for a password.** On `--dry-run` exit code 7, do not launch the
+  install: tell the user the command, then finish. Do not ask.
+- **Find blockers before deleting** (Step 2c precedes Step 3). A stop report copies what was **actually
+  deleted** (Step 0's old cache; Step 3's `removed` · `archived` if it ran), never the fixed sentence
+  "아무것도 지우지 않았습니다".
+- **Create neither a workspace nor `INPUT.md`.** That is `start`'s job once it has firmware; without it you leave
+  a target-less shell. (`start` also writes the workspace's `.sboot_version` marker, which L4 uses to spot old
+  ones.)

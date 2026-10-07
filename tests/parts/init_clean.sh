@@ -714,10 +714,10 @@ for icf in purge_cache.sh setup_env.sh check_env.sh sync_machine.sh qemu_tree.sh
 done
 ICSK="$REPO/skills/init/SKILL.md"
 chk "SKILL: --clean 과 --wipe-workspaces 를 문서화"   "$(grep -c -e '--clean' "$ICSK" | awk '{print ($1>0)}')$(grep -c -e '--wipe-workspaces' "$ICSK" | awk '{print ($1>0)}')" "11"
-chk "SKILL: L1 정리가 첫 단계이고 옛 버전 로드 시 정지" "$(grep -n 'purge_cache.sh' "$ICSK" | head -1 | cut -d: -f1 | awk '{print ($1>0)}')$(grep -c '반드시 여기서 멈춘다' "$ICSK" | awk '{print ($1>0)}')" "11"
+chk "SKILL: L1 정리가 첫 단계이고 옛 버전 로드 시 정지" "$(grep -n 'purge_cache.sh' "$ICSK" | head -1 | cut -d: -f1 | awk '{print ($1>0)}')$(grep -c 'you \*\*must stop here\*\*' "$ICSK" | awk '{print ($1>0)}')" "11"
 chk "SKILL: 매니페스트 비교와 18 분 사전 고지"          "$(grep -c 'env_manifest' "$ICSK" | awk '{print ($1>0)}')$(grep -c '18 분' "$ICSK" | awk '{print ($1>1)}')" "11"
 chk "SKILL: 표지 없는 것은 지우지 않는다고 명시"         "$(grep -c 'skipped_no_marker' "$ICSK" | awk '{print ($1>0)}')" "1"
-chk "SKILL: 지운 것의 경로와 크기 보고"                 "$(grep -c '지운 것은 경로와 크기' "$ICSK" | awk '{print ($1>0)}')" "1"
+chk "SKILL: 지운 것의 경로와 크기 보고"                 "$(grep -c 'deleted (path, size), not deleted (reason)' "$ICSK" | awk '{print ($1>0)}')" "1"
 chk "SKILL: 작업 기록은 보고가 기본, 이동은 보관 폴더"   "$(grep -c '_archive' "$ICSK" | awk '{print ($1>0)}')" "1"
 chk "SKILL: 종료코드 7(sudo 비밀번호)을 문서화하고 묻지 않는다고 명시" \
     "$(grep -c 'sudo -n' "$ICSK" | awk '{print ($1>0)}')$(grep -c -e '\*\*`7`\*\*' "$ICSK" | awk '{print ($1>0)}')$(grep -c 'AskUserQuestion' "$ICSK" | awk '{print ($1>0)}')" "111"
@@ -725,7 +725,7 @@ chk "SKILL: 종료코드 7(sudo 비밀번호)을 문서화하고 묻지 않는�
 chk "SKILL: '아무것도 설치하거나 지우지 않았습니다' 고정 문장이 없다 (Step 0 의 L1 삭제가 있을 수 있다)" \
     "$(grep -c '아무것도 설치하거나 지우지 않았습니다' "$ICSK")" "0"
 chk "SKILL: 정지 보고가 Step 0 의 removed_detail 을 옮기고 Step 3 을 하지 않는다고 쓴다" \
-    "$(grep -c 'removed_detail' "$ICSK" | awk '{print ($1>=2)}')$(grep -c 'Step 3 을 하지 않는다' "$ICSK" | awk '{print ($1>=2)}')" "11"
+    "$(grep -c 'removed_detail' "$ICSK" | awk '{print ($1>=2)}')$(grep -c 'Do not run Step 3' "$ICSK" | awk '{print ($1>=2)}')" "11"
 chk "setup_env.sh 머리말이 종료코드 7 을 문서화" "$(grep -c '7 apt 설치가 필요한데 sudo' "$REPO/scripts/setup_env.sh" | awk '{print ($1>0)}')" "1"
 
 rm -rf "$IC"

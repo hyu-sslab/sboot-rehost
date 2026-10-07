@@ -277,7 +277,7 @@ async function main() {
     const ctx = p => { const a = p.indexOf('Classification: '), b = p.indexOf('Already attempted: '); return a < 0 || b < 0 ? null : p.slice(a, p.indexOf('\n', b) + 1) }
     const cs = sp && ctx(sp.prompt), cg = gn && ctx(gn.prompt)
     check('V5: the specialist\'s and the general fixer\'s prompts carry the very same context block (classification, fingerprint, logs, derived facts, family, channels, sources, record)', !!cs && cs === cg && cs.length > 600, cs ? cs.slice(0, 300) + ' <> ' + (cg || '').slice(0, 300) : 'no context block')
-    const need = ['Classification: mmc_partition_scan_failed', '"why":"ev"', 'Fingerprint: ', '최초 예외 블록: ORIGIN-BLOCK-TEXT', 'Console: /c-1', 'Summary: /s-1', 'Full trace: /t-1.log',
+    const need = ['Classification: mmc_partition_scan_failed', '"why":"ev"', 'Fingerprint: ', 'Origin exception block: ORIGIN-BLOCK-TEXT', 'Console: /c-1', 'Summary: /s-1', 'Full trace: /t-1.log',
       'Derived facts: /wd/STATIC.md', 'Stop points derived for this firmware:', 'Family knowledge: ', 'Runbook: ', 'kernel log: /wd/07_logs/kernel_1.log',
       'Machine sources: /wd/06_machine/', 'Bypass record: /wd/06_machine/bypasses.md', 'Already attempted: /wd/rounds.jsonl - never repeat an existing change_key']
     check('V5: ... and it holds each of those pieces (fingerprint with the origin block, console / summary / trace, STATIC.md, derived table, family kit, channels, sources, ledger, rounds.jsonl)', !!cs && need.every(t => has(cs, t)), cs && need.filter(t => !has(cs, t)).join(' | '))

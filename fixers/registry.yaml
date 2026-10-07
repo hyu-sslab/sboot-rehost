@@ -21,10 +21,11 @@
 #     The pipeline asks up to three candidates in order (supervisor's pick, then
 #     the ranking, then the owner named in STATIC.md); the first one that makes a
 #     change runs and the rest are not asked, so one round is still one change.
-#   - **A fault that is not listed here goes to no fixer at all.** It goes to
-#     static-analyzer for derivation. There is deliberately no catch-all fixer,
-#     because a wrong guess here produces something that boots plausibly but is
-#     fake (honesty rule 1).
+#   - **A fault that is not listed here goes to no fixer at first.** It goes to
+#     static-analyzer for derivation. There is deliberately no catch-all
+#     SPECIALIST: fixer-general is reached only after every ranked specialist has
+#     declined (reached_by: decline_only), never as a first guess, because a wrong
+#     guess here produces something that boots plausibly but is fake (honesty rule 1).
 #
 # The split is by **owned faults plus the tools used**, not by layer or track.
 # smc_undef shows up on both tracks, but the repair is identical, so fixer-el3
@@ -121,7 +122,7 @@ fixers:
     edits: [any]
     reached_by: decline_only
 
-# No owner -> static-analyzer. There is no fallback fixer by design.
+# No owner -> static-analyzer first. fixer-general (above) is the last resort after every specialist declined; it is never the first answer.
 unmapped_policy: escalate_to_static_analyzer
 
 # Named faults that belong to no fixer because they are not about the firmware.

@@ -865,7 +865,7 @@ chk "머신이 RX 를 채우면 게이트 3 불통과" \
     "$(echo "$V4" | python3 -c 'import json,sys;print(json.load(sys.stdin)["items"][2]["pass"])')" "False"
 
 # 실행 명령이 하나이고, 그 문서에 범위가 못박혀 있는가
-grep -q "리셋 PC" "$REPO/skills/start/SKILL.md"
+grep -q "reset PC" "$REPO/skills/start/SKILL.md"
 chk "start SKILL 에 실행 범위 명시"  "$?" "0"
 chk "파이프라인을 부르는 스킬은 하나" \
     "$(grep -l 'pipeline.js' "$REPO"/skills/*/SKILL.md | wc -l | tr -d ' ')" "1"
